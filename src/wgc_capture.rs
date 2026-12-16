@@ -1,8 +1,7 @@
 use crate::app_detect;
 use crate::capture::{
     apply_vp_input_colorspace, clamp_crop_rect, compute_aspect_fit_rect, create_nv12_output_view,
-    create_video_processor, nv12_pool_size_for_fps, CaptureError, FrameFreshness, SlotLease,
-    TrackedNv12Frame,
+    create_video_processor, nv12_pool_size_for_fps, CaptureError, SlotLease, TrackedNv12Frame,
 };
 use crate::compat::{self, GpuVendor};
 use crate::devices::resolve_target_window;
@@ -824,7 +823,7 @@ impl WgcCapture {
             Ok(Some(TrackedNv12Frame {
                 texture: self.nv12_pool[idx].clone(),
                 lease: SlotLease::acquire(&self.nv12_readers[idx]),
-                freshness: FrameFreshness::Full,
+                is_fresh: true,
             }))
         }
     }
@@ -837,7 +836,7 @@ impl WgcCapture {
         Some(TrackedNv12Frame {
             texture: self.nv12_pool[idx].clone(),
             lease: SlotLease::acquire(&self.nv12_readers[idx]),
-            freshness: FrameFreshness::Static,
+            is_fresh: false,
         })
     }
 }

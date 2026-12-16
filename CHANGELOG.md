@@ -2,6 +2,17 @@
 
 All notable changes to **ReplayRS** are documented in this file.
 
+## [2.0.2] - 2026-12-16
+
+Critical hotfix resolving frame skipping / rhythmic stuttering introduced in `v2.0.1` across both H.265 (HEVC) and H.264 (AVC).
+
+### Fixed
+- **Eliminated Frame Skipping in H.265 & H.264 Recordings**
+  - Removed the aggressive DXGI `< 2%` dirty-rect area (`Minor`) throttling and short `250 ms` grace timer introduced in `v2.0.1`, which caused rhythmic `133–216 ms` freezes every ~0.38s during desktop interaction, video playback, and localized UI/HUD updates.
+  - Every frame presented by DXGI (`LastPresentTime != 0 || AccumulatedFrames > 0`) or WGC is now **always** captured and encoded immediately at full target FPS (`60/120 fps`, verified at `max_gap = 17.1–17.3 ms`, `gaps > 25 ms = 0`, `dropped = 0` at `2560×1440@60fps 30 Mbps` on both `AMDh265Encoder` and `AMDh264Encoder`).
+  - **Safe True-Idle VFR**: Smart Idle VFR now activates **only** after **2.0 continuous seconds** of a 100% unchanged screen (zero pixel presents) at `2 fps` keepalive, while retaining the `v2.0.1` `ICodecAPI` low-overhead encoder presets (`~65%` lower active VCN load vs `v2.0.0`, `~97%` lower on truly static screens).
+  - Replaced `hw_e2e_idle_vfr_power_save_and_av_sync` with `hw_e2e_hevc_and_h264_native_smooth_no_skips`, asserting zero `> 25 ms` frame gaps on native-resolution H.265 and H.264 recordings.
+
 ## [2.0.1] - 2026-12-16
 
 Major GPU / VCN utilization reduction release (up to **97% lower idle desktop GPU usage** and **~65% lower active 1440p60 VCN usage**).

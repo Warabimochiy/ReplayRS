@@ -1,5 +1,5 @@
 use crate::audio::{AudioPipeline, AudioSharedState};
-use crate::capture::{CaptureError, CaptureSource, FrameFreshness, GpuCapture};
+use crate::capture::{CaptureError, CaptureSource, GpuCapture};
 use crate::config::{
     AppConfig, AudioTrackMode, CaptureBackend, CaptureTargetMode, ResolutionPreset,
 };
@@ -220,10 +220,9 @@ impl ReplayEngine {
                         let frame_dur_100ns: i64 = (frame_dur_ns / 100) as i64;
                         let idle_vfr = cfg_clone.idle_vfr_power_save;
                         let gop_100ns: i64 =
-                            (cfg_clone.keyframe_interval_sec.max(1) as i64) * 10_000_000;
-                        let idle_grace_100ns: i64 = 2_500_000; // 250ms full-rate grace after last active screen update
-                        let minor_keepalive_100ns: i64 = 2_000_000; // 5 fps for tiny localized UI repaints (<2% area)
-                        let idle_keepalive_100ns: i64 = 10_000_000; // 1 fps keepalive when screen is static
+                            (cfg_clone.keyframe_interval_sec.max(2) as i64) * 10_000_000;
+                        let idle_grace_100ns: i64 = 20_000_000; // 2.0s full-rate grace after ANY screen change
+                        let idle_keepalive_100ns: i64 = 5_000_000; // 2 fps keepalive ONLY when screen is 100% static for >=2s
                         let mut frame_idx: u64 = 0;
                         let mut last_pts_100ns: i64 = -1;
                         let mut last_fresh_pts_100ns: i64 = -1;
@@ -340,17 +339,7 @@ impl ReplayEngine {
                             last_pts_100ns = pts_100ns;
                             frame_idx += 1;
 
-                            let in_grace = last_fresh_pts_100ns >= 0
-                                && pts_100ns.saturating_sub(last_fresh_pts_100ns)
-                                    < idle_grace_100ns;
-                            let allow_minor_now = !idle_vfr
-                                || force_submit_once
-                                || last_submitted_pts_100ns < 0
-                                || in_grace
-                                || pts_100ns.saturating_sub(last_submitted_pts_100ns)
-                                    >= minor_keepalive_100ns;
-
-                            match cap.capture_nv12(0, !allow_minor_now) {
+                            match cap.capture_nv12(0) {
                                 Ok(Some(tracked)) => {
                                     consecutive_transient_errs = 0;
 
@@ -411,52 +400,34 @@ impl ReplayEngine {
                                             }
                                         }
                                     }
-                                    let should_submit = match tracked.freshness {
-                                        FrameFreshness::Full => {
-                                            last_fresh_pts_100ns = pts_100ns;
-                                            true
+                                    let in_grace = last_fresh_pts_100ns >= 0
+                                        && pts_100ns.saturating_sub(last_fresh_pts_100ns)
+                                            < idle_grace_100ns;
+
+                                    // EVERY real screen update (`is_fresh == true`) is ALWAYS encoded at full target FPS.
+                                    // Smart Idle VFR ONLY throttles when ZERO pixels have changed for >= 2.0 continuous seconds.
+                                    let should_submit = if tracked.is_fresh {
+                                        last_fresh_pts_100ns = pts_100ns;
+                                        true
+                                    } else if !idle_vfr
+                                        || force_submit_once
+                                        || last_submitted_pts_100ns < 0
+                                        || in_grace
+                                    {
+                                        true
+                                    } else if pts_100ns.saturating_sub(last_submitted_pts_100ns)
+                                        >= idle_keepalive_100ns
+                                    {
+                                        if last_idle_kf_pts_100ns < 0
+                                            || pts_100ns.saturating_sub(last_idle_kf_pts_100ns)
+                                                >= gop_100ns
+                                        {
+                                            enc.request_keyframe();
+                                            last_idle_kf_pts_100ns = pts_100ns;
                                         }
-                                        FrameFreshness::Minor => {
-                                            if allow_minor_now {
-                                                if idle_vfr
-                                                    && !in_grace
-                                                    && (last_idle_kf_pts_100ns < 0
-                                                        || pts_100ns
-                                                            .saturating_sub(last_idle_kf_pts_100ns)
-                                                            >= gop_100ns)
-                                                {
-                                                    enc.request_keyframe();
-                                                    last_idle_kf_pts_100ns = pts_100ns;
-                                                }
-                                                true
-                                            } else {
-                                                false
-                                            }
-                                        }
-                                        FrameFreshness::Static => {
-                                            if !idle_vfr
-                                                || force_submit_once
-                                                || last_submitted_pts_100ns < 0
-                                                || in_grace
-                                            {
-                                                true
-                                            } else if pts_100ns
-                                                .saturating_sub(last_submitted_pts_100ns)
-                                                >= idle_keepalive_100ns
-                                            {
-                                                if last_idle_kf_pts_100ns < 0
-                                                    || pts_100ns
-                                                        .saturating_sub(last_idle_kf_pts_100ns)
-                                                        >= gop_100ns
-                                                {
-                                                    enc.request_keyframe();
-                                                    last_idle_kf_pts_100ns = pts_100ns;
-                                                }
-                                                true
-                                            } else {
-                                                false
-                                            }
-                                        }
+                                        true
+                                    } else {
+                                        false
                                     };
 
                                     if should_submit {

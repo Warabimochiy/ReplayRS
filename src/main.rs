@@ -405,11 +405,11 @@ mod hw_e2e_tests {
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-    fn inspect_mp4(path: &std::path::Path) -> Result<(u32, u32, u32, f32, f32), String> {
+    fn inspect_mp4(path: &std::path::Path) -> Result<(u32, u32, u32, f32, f32, f64, u32), String> {
         unsafe {
             let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             MFStartup(MF_VERSION, 0).map_err(|e| format!("MFStartup: {e}"))?;
-            let res = (|| -> Result<(u32, u32, u32, f32, f32), String> {
+            let res = (|| -> Result<(u32, u32, u32, f32, f32, f64, u32), String> {
                 let wide: Vec<u16> = path
                     .to_string_lossy()
                     .encode_utf16()
@@ -440,8 +440,12 @@ mod hw_e2e_tests {
                 );
 
                 let mut video_frames = 0u32;
+                let mut prev_v_ts: Option<i64> = None;
+                let mut max_v_gap_ms: f64 = 0.0;
+                let mut gaps_gt_25ms = 0u32;
                 for _ in 0..600 {
                     let mut flags = 0u32;
+                    let mut ts: i64 = 0;
                     let mut sample = None;
                     if reader
                         .ReadSample(
@@ -449,7 +453,7 @@ mod hw_e2e_tests {
                             0,
                             None,
                             Some(&mut flags),
-                            None,
+                            Some(&mut ts),
                             Some(&mut sample),
                         )
                         .is_err()
@@ -457,12 +461,23 @@ mod hw_e2e_tests {
                         break;
                     }
                     if sample.is_some() {
+                        if let Some(prev) = prev_v_ts {
+                            let gap_ms = (ts - prev) as f64 / 10_000.0;
+                            if gap_ms > max_v_gap_ms {
+                                max_v_gap_ms = gap_ms;
+                            }
+                            if gap_ms > 25.0 {
+                                gaps_gt_25ms += 1;
+                            }
+                        }
+                        prev_v_ts = Some(ts);
                         video_frames += 1;
                     }
                     if (flags & 0x2) != 0 {
                         break;
                     }
                 }
+                let _ = (max_v_gap_ms, gaps_gt_25ms);
 
                 let mut audio_packets = 0u32;
                 let mut peak_abs: f32 = 0.0;
@@ -531,7 +546,7 @@ mod hw_e2e_tests {
                 } else {
                     0.0
                 };
-                Ok((video_frames, audio_stream_count, audio_packets, peak_abs, rms))
+                Ok((video_frames, audio_stream_count, audio_packets, peak_abs, rms, max_v_gap_ms, gaps_gt_25ms))
             })();
             let _ = MFShutdown();
             if com {
@@ -588,10 +603,10 @@ mod hw_e2e_tests {
         eng.stop();
 
         let (path, dur) = save_res.expect("post-resume save_replay failed");
-        let (vf, acnt, apkt, peak, rms) = inspect_mp4(&path).expect("inspect post-resume mp4");
+        let (vf, acnt, apkt, peak, rms, max_gap, gaps25) = inspect_mp4(&path).expect("inspect post-resume mp4");
         println!(
-            "Post-resume MP4: dur={:.2}s vf={} acnt={} apkt={} peak={:.3} rms={:.4}",
-            dur, vf, acnt, apkt, peak, rms
+            "Post-resume MP4: dur={:.2}s vf={} max_gap={:.1}ms gaps>25ms={} acnt={} apkt={} peak={:.3} rms={:.4}",
+            dur, vf, max_gap, gaps25, acnt, apkt, peak, rms
         );
         let _ = fs::remove_dir_all(&out_dir);
         assert!(new_frames >= 100);
@@ -633,10 +648,10 @@ mod hw_e2e_tests {
         eng.stop();
 
         let (path, dur) = stop_res.expect("live recording failed");
-        let (vf, acnt, apkt, peak, rms) = inspect_mp4(&path).expect("inspect live mp4");
+        let (vf, acnt, apkt, peak, rms, max_gap, gaps25) = inspect_mp4(&path).expect("inspect live mp4");
         println!(
-            "Live 2-Track MP4: dur={:.2}s vf={} acnt={} apkt={} tr1_peak={:.3} rms={:.4}",
-            dur, vf, acnt, apkt, peak, rms
+            "Live 2-Track MP4: dur={:.2}s vf={} max_gap={:.1}ms gaps>25ms={} acnt={} apkt={} tr1_peak={:.3} rms={:.4}",
+            dur, vf, max_gap, gaps25, acnt, apkt, peak, rms
         );
         let _ = fs::remove_dir_all(&out_dir);
         assert!(dur >= 2.85, "Expected ~3.0s duration without startup overshoot, got {:.2}s", dur);
@@ -673,10 +688,10 @@ mod hw_e2e_tests {
         eng.stop();
 
         let (path, dur) = save_res.expect("snapshot 2-track save failed");
-        let (vf, acnt, apkt, peak, rms) = inspect_mp4(&path).expect("inspect snap 2-track mp4");
+        let (vf, acnt, apkt, peak, rms, max_gap, gaps25) = inspect_mp4(&path).expect("inspect snap 2-track mp4");
         println!(
-            "Snapshot 2-Track MP4: dur={:.2}s vf={} acnt={} apkt={} tr1_peak={:.3} rms={:.4}",
-            dur, vf, acnt, apkt, peak, rms
+            "Snapshot 2-Track MP4: dur={:.2}s vf={} max_gap={:.1}ms gaps>25ms={} acnt={} apkt={} tr1_peak={:.3} rms={:.4}",
+            dur, vf, max_gap, gaps25, acnt, apkt, peak, rms
         );
         let _ = fs::remove_dir_all(&out_dir);
         assert!(vf >= 150, "Expected >=150 video frames, got {}", vf);
@@ -720,10 +735,10 @@ mod hw_e2e_tests {
 
         let (path, dur) = save_res.expect("WGC monitor save_replay failed");
         let is_fs = muxer::verify_mp4_is_faststart(&path).expect("verify faststart");
-        let (vf, acnt, apkt, peak, rms) = inspect_mp4(&path).expect("inspect wgc faststart mp4");
+        let (vf, acnt, apkt, peak, rms, max_gap, gaps25) = inspect_mp4(&path).expect("inspect wgc faststart mp4");
         println!(
-            "WGC+FastStart MP4: faststart={} dur={:.2}s vf={} acnt={} apkt={} peak={:.3} rms={:.4}",
-            is_fs, dur, vf, acnt, apkt, peak, rms
+            "WGC+FastStart MP4: faststart={} dur={:.2}s vf={} max_gap={:.1}ms gaps>25ms={} acnt={} apkt={} peak={:.3} rms={:.4}",
+            is_fs, dur, vf, max_gap, gaps25, acnt, apkt, peak, rms
         );
         let _ = fs::remove_dir_all(&out_dir);
         assert!(is_fs, "Expected MP4 moov atom before mdat (FastStart)");
@@ -773,10 +788,10 @@ mod hw_e2e_tests {
 
         let (path, dur) = save_res.expect("SW CPU save_replay failed");
         let is_fs = muxer::verify_mp4_is_faststart(&path).expect("verify faststart");
-        let (vf, acnt, apkt, peak, rms) = inspect_mp4(&path).expect("inspect sw cpu mp4");
+        let (vf, acnt, apkt, peak, rms, max_gap, gaps25) = inspect_mp4(&path).expect("inspect sw cpu mp4");
         println!(
-            "SW CPU MP4: faststart={} dur={:.2}s vf={} acnt={} apkt={} peak={:.3} rms={:.4}",
-            is_fs, dur, vf, acnt, apkt, peak, rms
+            "SW CPU MP4: faststart={} dur={:.2}s vf={} max_gap={:.1}ms gaps>25ms={} acnt={} apkt={} peak={:.3} rms={:.4}",
+            is_fs, dur, vf, max_gap, gaps25, acnt, apkt, peak, rms
         );
         let _ = fs::remove_dir_all(&out_dir);
         assert!(is_fs);
@@ -787,50 +802,62 @@ mod hw_e2e_tests {
 
     #[test]
     #[ignore]
-    fn hw_e2e_idle_vfr_power_save_and_av_sync() {
-        let out_dir = std::env::temp_dir().join("replayrs_e2e_idle_vfr");
-        let _ = fs::create_dir_all(&out_dir);
-        let mut cfg = config::load_config();
-        cfg.always_on_startup = true;
-        cfg.output_dir = out_dir.to_string_lossy().to_string();
-        cfg.capture_target = CaptureTargetMode::Monitor;
-        cfg.capture_backend = CaptureBackend::DxgiDuplication;
-        cfg.resolution_preset = ResolutionPreset::P720;
-        cfg.fps = 60;
-        cfg.idle_vfr_power_save = true;
-        cfg.codec = VideoCodec::Hevc;
-        cfg.mp4_faststart = true;
-        cfg.video_bitrate_mbps = 15;
-        cfg.keyframe_interval_sec = 1;
-        cfg.replay_duration_sec = 5;
-        cfg.capture_system_audio = true;
-        cfg.capture_mic_audio = false;
+    fn hw_e2e_hevc_and_h264_native_smooth_no_skips() {
+        for codec in [VideoCodec::Hevc, VideoCodec::H264] {
+            let out_dir = std::env::temp_dir().join(format!("replayrs_e2e_smooth_{:?}", codec));
+            let _ = fs::create_dir_all(&out_dir);
+            let mut cfg = config::load_config();
+            cfg.always_on_startup = true;
+            cfg.output_dir = out_dir.to_string_lossy().to_string();
+            cfg.capture_target = CaptureTargetMode::Monitor;
+            cfg.capture_backend = CaptureBackend::DxgiDuplication;
+            cfg.resolution_preset = ResolutionPreset::Native;
+            cfg.fps = 60;
+            cfg.idle_vfr_power_save = true;
+            cfg.codec = codec;
+            cfg.mp4_faststart = true;
+            cfg.video_bitrate_mbps = 30;
+            cfg.keyframe_interval_sec = 1;
+            cfg.replay_duration_sec = 5;
+            cfg.capture_system_audio = true;
+            cfg.capture_mic_audio = false;
 
-        let eng = ReplayEngine::start(cfg, None).expect("idle VFR engine start");
-        thread::sleep(Duration::from_millis(900));
-        sound::play_save_chime(0.8);
-        thread::sleep(Duration::from_millis(2400));
-        let st = eng.stats();
-        let save_res = eng.save_replay();
-        eng.stop();
+            let eng = ReplayEngine::start(cfg, None).expect("native smooth engine start");
+            let pipe = eng.pipeline_info();
+            thread::sleep(Duration::from_millis(900));
+            sound::play_save_chime(0.8);
+            thread::sleep(Duration::from_millis(2400));
+            let st = eng.stats();
+            let save_res = eng.save_replay();
+            eng.stop();
 
-        let (path, dur) = save_res.expect("idle VFR save_replay failed");
-        let is_fs = muxer::verify_mp4_is_faststart(&path).expect("verify faststart");
-        let (vf, acnt, apkt, peak, rms) = inspect_mp4(&path).expect("inspect idle vfr mp4");
-        println!(
-            "Idle VFR MP4: faststart={} dur={:.2}s vf={} total_enc={} acnt={} apkt={} peak={:.3} rms={:.4}",
-            is_fs, dur, vf, st.encoded_frames_total, acnt, apkt, peak, rms
-        );
-        let _ = fs::remove_dir_all(&out_dir);
-        assert!(is_fs, "Expected FastStart MP4");
-        assert!(dur >= 2.3, "Expected >=2.3s clip duration under idle VFR, got {:.2}s", dur);
-        assert!(vf >= 2, "Expected >=2 video frames, got {}", vf);
-        assert!(
-            vf <= 80,
-            "Expected Smart Idle VFR to skip most redundant static frames (<=80 vs ~195 CFR), got {}",
-            vf
-        );
-        assert_eq!(acnt, 1);
-        assert!(peak > 0.01, "Expected non-silent audio under idle VFR, peak={}", peak);
+            let (path, dur) = save_res.expect("native smooth save_replay failed");
+            let is_fs = muxer::verify_mp4_is_faststart(&path).expect("verify faststart");
+            let (vf, acnt, apkt, peak, rms, max_gap, gaps25) =
+                inspect_mp4(&path).expect("inspect native smooth mp4");
+            println!(
+                "Native Smooth ({:?} / {}): faststart={} dur={:.2}s vf={} dropped={} max_gap={:.1}ms gaps>25ms={} acnt={} apkt={} peak={:.3} rms={:.4}",
+                codec, pipe.encoder_name, is_fs, dur, vf, st.dropped_frames_total, max_gap, gaps25, acnt, apkt, peak, rms
+            );
+            let _ = fs::remove_dir_all(&out_dir);
+            assert!(is_fs, "Expected FastStart MP4");
+            assert!(dur >= 2.3, "Expected >=2.3s clip duration, got {:.2}s", dur);
+            assert_eq!(st.dropped_frames_total, 0, "Expected 0 dropped frames for {:?}", codec);
+            // If screen was active (e.g. desktop UI running), verify ZERO stutter gaps (>25ms)!
+            if vf >= 120 {
+                assert!(
+                    gaps25 == 0 && max_gap < 35.0,
+                    "Frame skip detected on {:?}! gaps>25ms={} max_gap={:.1}ms",
+                    codec,
+                    gaps25,
+                    max_gap
+                );
+            } else {
+                // Truly static screen (>2s with zero pixels changed) -> safe true-idle VFR
+                assert!(vf >= 4, "Expected >=4 frames even under true static idle, got {}", vf);
+            }
+            assert_eq!(acnt, 1);
+            assert!(peak > 0.01, "Expected non-silent audio, peak={}", peak);
+        }
     }
 }

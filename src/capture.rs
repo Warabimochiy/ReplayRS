@@ -35,7 +35,6 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutput6,
     IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
     DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    DXGI_OUTDUPL_MOVE_RECT,
 };
 use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
 
@@ -71,20 +70,12 @@ impl Drop for SlotLease {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameFreshness {
-    /// Active / full screen update (games, video, scrolling, window motion) -> full target FPS
-    Full,
-    /// Tiny localized desktop UI update (< 2% of captured area, e.g. spinner/caret/clock) -> 5 fps
-    Minor,
-    /// No pixel change (timeout, cursor-only, or outside cropped region) -> 1 fps keepalive
-    Static,
-}
-
 pub struct TrackedNv12Frame {
     pub texture: ID3D11Texture2D,
     pub lease: SlotLease,
-    pub freshness: FrameFreshness,
+    /// True whenever the capture source presented a new frame (`LastPresentTime != 0` or WGC frame);
+    /// false ONLY when no pixels changed at all (DXGI timeout / cursor-only metadata / WGC static).
+    pub is_fresh: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -230,13 +221,9 @@ impl CaptureSource {
         }
     }
 
-    pub fn capture_nv12(
-        &mut self,
-        timeout_ms: u32,
-        skip_minor_copy: bool,
-    ) -> Result<Option<TrackedNv12Frame>, CaptureError> {
+    pub fn capture_nv12(&mut self, timeout_ms: u32) -> Result<Option<TrackedNv12Frame>, CaptureError> {
         match self {
-            CaptureSource::Dxgi(c) => c.capture_nv12(timeout_ms, skip_minor_copy),
+            CaptureSource::Dxgi(c) => c.capture_nv12(timeout_ms),
             CaptureSource::Wgc(c) => c.capture_nv12(),
         }
     }
@@ -561,15 +548,11 @@ impl GpuCapture {
         None
     }
 
-    /// Acquire a desktop frame (or reuse last GPU NV12 texture if screen is static or cursor-only update).
-    pub fn capture_nv12(
-        &mut self,
-        timeout_ms: u32,
-        skip_minor_copy: bool,
-    ) -> Result<Option<TrackedNv12Frame>, CaptureError> {
+    /// Acquire a desktop frame (or reuse last GPU NV12 texture if screen is completely static).
+    pub fn capture_nv12(&mut self, timeout_ms: u32) -> Result<Option<TrackedNv12Frame>, CaptureError> {
         if self.duplication.is_none() {
             if self.last_dup_retry.elapsed() < Duration::from_millis(250) {
-                return Ok(self.last_nv12_texture(FrameFreshness::Static));
+                return Ok(self.last_nv12_texture());
             }
             self.last_dup_retry = Instant::now();
             if let Err(e) = self.ensure_duplication() {
@@ -579,7 +562,7 @@ impl GpuCapture {
                         e
                     )));
                 }
-                return Ok(self.last_nv12_texture(FrameFreshness::Static));
+                return Ok(self.last_nv12_texture());
             }
         }
 
@@ -599,35 +582,14 @@ impl GpuCapture {
                     let dup_ref = self.duplication.as_ref().unwrap();
                     let frame_guard = DxgiFrameGuard { dup: dup_ref };
 
-                    // Skip GPU CopyResource + VideoProcessorBlt on cursor-only metadata updates
+                    // Skip GPU CopyResource + VideoProcessorBlt ONLY on cursor-only metadata updates
+                    // (zero desktop pixels changed). Every real present is ALWAYS captured at full FPS!
                     if frame_info.LastPresentTime == 0
                         && frame_info.AccumulatedFrames == 0
                         && self.has_valid_frame
                     {
                         drop(frame_guard);
-                        return Ok(self.last_nv12_texture(FrameFreshness::Static));
-                    }
-
-                    // Classify DXGI dirty/move rects (zero-allocation stack check) to avoid
-                    // encoding 60 full 1440p frames/sec for a tiny blinking cursor or UI spinner.
-                    let freshness = if self.has_valid_frame && self.src_width > 0 && self.src_height > 0 {
-                        classify_dxgi_dirty_update(
-                            dup_ref,
-                            &frame_info,
-                            self.src_width,
-                            self.src_height,
-                            self.crop_rect,
-                        )
-                    } else {
-                        FrameFreshness::Full
-                    };
-
-                    if self.has_valid_frame
-                        && (freshness == FrameFreshness::Static
-                            || (freshness == FrameFreshness::Minor && skip_minor_copy))
-                    {
-                        drop(frame_guard);
-                        return Ok(self.last_nv12_texture(freshness));
+                        return Ok(self.last_nv12_texture());
                     }
 
                     let acquired_tex: ID3D11Texture2D = desktop_res
@@ -725,7 +687,7 @@ impl GpuCapture {
 
                     // Pick an NV12 pool texture that is NOT currently being read by the async HW MFT
                     let Some(idx) = self.select_free_pool_slot() else {
-                        return Ok(self.last_nv12_texture(FrameFreshness::Static));
+                        return Ok(self.last_nv12_texture());
                     };
 
                     let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
@@ -769,17 +731,15 @@ impl GpuCapture {
                     Ok(Some(TrackedNv12Frame {
                         texture: self.nv12_pool[idx].clone(),
                         lease: SlotLease::acquire(&self.nv12_readers[idx]),
-                        freshness,
+                        is_fresh: true,
                     }))
                 }
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    Ok(self.last_nv12_texture(FrameFreshness::Static))
-                }
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(self.last_nv12_texture()),
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST || e.code() == E_ACCESSDENIED => {
                     self.duplication = None;
                     self.last_dup_retry = Instant::now();
                     let _ = self.ensure_duplication();
-                    Ok(self.last_nv12_texture(FrameFreshness::Static))
+                    Ok(self.last_nv12_texture())
                 }
                 Err(e)
                     if e.code() == DXGI_ERROR_DEVICE_REMOVED
@@ -802,7 +762,7 @@ impl GpuCapture {
         }
     }
 
-    fn last_nv12_texture(&self, freshness: FrameFreshness) -> Option<TrackedNv12Frame> {
+    fn last_nv12_texture(&self) -> Option<TrackedNv12Frame> {
         if !self.has_valid_frame {
             return None;
         }
@@ -810,89 +770,8 @@ impl GpuCapture {
         Some(TrackedNv12Frame {
             texture: self.nv12_pool[idx].clone(),
             lease: SlotLease::acquire(&self.nv12_readers[idx]),
-            freshness,
+            is_fresh: false,
         })
-    }
-}
-
-fn rect_intersect_area(a: RECT, b: RECT) -> u64 {
-    let l = a.left.max(b.left);
-    let t = a.top.max(b.top);
-    let r = a.right.min(b.right);
-    let bt = a.bottom.min(b.bottom);
-    if r > l && bt > t {
-        ((r - l) as u64) * ((bt - t) as u64)
-    } else {
-        0
-    }
-}
-
-/// Zero-allocation classification of DXGI frame dirty/move metadata.
-/// - Fullscreen / DirectFlip / MPO presents (`TotalMetadataBufferSize == 0`) always return `Full`.
-/// - Active games, video playback, scrolling, or window motion (>= 2% area) return `Full`.
-/// - Tiny localized UI repaints (< 2% area, e.g. blinking caret, clock, spinner) return `Minor`.
-/// - Updates completely outside `crop_rect` (Region mode) return `Static`.
-unsafe fn classify_dxgi_dirty_update(
-    dup: &IDXGIOutputDuplication,
-    frame_info: &DXGI_OUTDUPL_FRAME_INFO,
-    screen_w: u32,
-    screen_h: u32,
-    crop_rect: Option<RECT>,
-) -> FrameFreshness {
-    if frame_info.TotalMetadataBufferSize == 0 || screen_w == 0 || screen_h == 0 {
-        return FrameFreshness::Full;
-    }
-
-    let bounds = clamp_crop_rect(crop_rect, screen_w, screen_h);
-    let total_pixels = ((bounds.right - bounds.left).max(1) as u64)
-        * ((bounds.bottom - bounds.top).max(1) as u64);
-    let minor_threshold = (total_pixels / 50).max(256); // 2.0% of captured area
-
-    let mut moved = [DXGI_OUTDUPL_MOVE_RECT::default(); 16];
-    let mut move_req: u32 = 0;
-    if dup
-        .GetFrameMoveRects(
-            std::mem::size_of_val(&moved) as u32,
-            moved.as_mut_ptr(),
-            &mut move_req,
-        )
-        .is_err()
-    {
-        return FrameFreshness::Full;
-    }
-    let move_count = (move_req as usize) / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
-    let mut changed_pixels: u64 = 0;
-    for mr in &moved[..move_count] {
-        changed_pixels = changed_pixels.saturating_add(rect_intersect_area(mr.DestinationRect, bounds));
-        if changed_pixels >= minor_threshold {
-            return FrameFreshness::Full;
-        }
-    }
-
-    let mut dirty = [RECT::default(); 32];
-    let mut dirty_req: u32 = 0;
-    if dup
-        .GetFrameDirtyRects(
-            std::mem::size_of_val(&dirty) as u32,
-            dirty.as_mut_ptr(),
-            &mut dirty_req,
-        )
-        .is_err()
-    {
-        return FrameFreshness::Full;
-    }
-    let dirty_count = (dirty_req as usize) / std::mem::size_of::<RECT>();
-    for r in &dirty[..dirty_count] {
-        changed_pixels = changed_pixels.saturating_add(rect_intersect_area(*r, bounds));
-        if changed_pixels >= minor_threshold {
-            return FrameFreshness::Full;
-        }
-    }
-
-    if changed_pixels == 0 {
-        FrameFreshness::Static
-    } else {
-        FrameFreshness::Minor
     }
 }
 
