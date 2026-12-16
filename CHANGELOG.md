@@ -2,6 +2,24 @@
 
 All notable changes to **ReplayRS** are documented in this file.
 
+## [2.0.1] - 2026-12-16
+
+Major GPU / VCN utilization reduction release (up to **97% lower idle desktop GPU usage** and **~65% lower active 1440p60 VCN usage**).
+
+### Performance & Power Efficiency
+- **Smart Idle VFR (GPU Power Save, default ON)**
+  - Added zero-allocation DXGI dirty/move rect area classification (`Full` / `Minor < 2%` / `Static`) in `capture.rs` and `engine.rs`.
+  - Automatically throttles static desktops to **1 fps** keepalive and tiny localized UI repaints (blinking cursor, clock, small spinners < 2% area) to **5 fps**, skipping `CopyResource`, `VideoProcessorBlt`, and hardware VCN encoding on skipped frames.
+  - Resumes full **60/120 fps** instantaneously (`< 16 ms`) on active gameplay, fullscreen/MPO presents, video playback, scrolling, or window motion (with a 250 ms full-rate grace window).
+  - Measured on AMD Radeon RX 9070 XT (`2560×1440@60fps HEVC 30 Mbps`): idle/normal desktop `Video Codec Engine` dropped from **38.0–38.9%** → **0.72–1.34%**, and `3D` dropped from **0.52%** → **0.04%**.
+- **Hardware Encoder & VideoProcessor Low-Overhead Presets**
+  - Configured `ICodecAPI` speed/low-overhead hints (`CODECAPI_AVEncCommonQualityVsSpeed = 0`, `CODECAPI_AVEncMPVDefaultBPictureCount = 0`, `CODECAPI_AVEncCommonRealTime = true`, `CODECAPI_AVLowLatencyMode = true`), reducing active full-rate 1440p60 `Video Codec Engine` load from **38.9%** → **12.7–14.7%** while preserving full compatibility with `AMDh264Encoder`, `AMDh265Encoder`, and CPU fallback MFTs.
+  - Switched D3D11 VideoProcessor usage from `D3D11_VIDEO_USAGE_PLAYBACK_NORMAL` to `D3D11_VIDEO_USAGE_OPTIMAL_SPEED`.
+- **True VFR MP4 Muxing & UI Control**
+  - Updated both replay snapshot (`write_mp4_passthrough`) and live recording (`stream_live_packets_to_mp4`) MP4 muxers to compute exact per-frame VFR sample durations (including audio-tail alignment) for glitch-free A/V sync across VLC, Windows Media Player, Discord, and browsers.
+  - Added the **Smart Idle VFR (GPU Power Save)** toggle under **Advanced → Encode & Compatibility** in all 4 languages (`JA` / `EN` / `ZH-CN` / `KO`) for users who prefer strict CFR for NLE workflows.
+  - Added hardware E2E test `hw_e2e_idle_vfr_power_save_and_av_sync` (all 6/6 hardware E2E tests and 20/20 unit tests passing on x64 & x86).
+
 ## [2.0.0] - 2026-12-16
 
 Initial public release of **ReplayRS 2.0.0** (evolved from the legacy `AmdReplayRS` prototype into a multi-vendor, multi-language universal Windows instant replay and screen recorder).
