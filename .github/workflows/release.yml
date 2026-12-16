@@ -55,9 +55,16 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           }
-          & $iscc /DX64ExePath="..\target\x86_64-pc-windows-msvc\release\ReplayRS.exe" `
-                  /DX86ExePath="..\target\i686-pc-windows-msvc\release\ReplayRS.exe" `
-                  installer\ReplayRS.iss
+          $tag = "${{ github.ref_name }}"
+          $isccArgs = @(
+            '/DX64ExePath=..\target\x86_64-pc-windows-msvc\release\ReplayRS.exe',
+            '/DX86ExePath=..\target\i686-pc-windows-msvc\release\ReplayRS.exe'
+          )
+          $ver = $tag.TrimStart('v')
+          if ($ver -match '^\d+\.\d+\.\d+$') {
+            $isccArgs += "/DMyAppVersion=$ver"
+          }
+          & $iscc @isccArgs installer\ReplayRS.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package Portable ZIPs & SHA256SUMS
@@ -78,10 +85,13 @@ jobs:
 
           Copy-Item dist\ReplayRS-Setup.exe release_out\ReplayRS-Setup.exe
 
-          Get-ChildItem release_out\* -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name | ForEach-Object {
+          $sumLines = Get-ChildItem release_out\* -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$h  $($_.Name)"
-          } | Set-Content -Path release_out\SHA256SUMS.txt -Encoding UTF8
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $sumPath = Join-Path (Resolve-Path release_out).Path 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllText($sumPath, (($sumLines -join "`n") + "`n"), $utf8NoBom)
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3

@@ -66,12 +66,14 @@
 ## インストールとクイックスタート
 
 ### 1. インストーラー版（推奨）
-1. [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) から **`ReplayRS-Setup.exe`**（`5.62 MB`）をダウンロードして実行します。
+1. [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) から **`ReplayRS-Setup.exe`**（`v2.0.0`: `5.49 MiB`）をダウンロードして実行します。
 2. 管理者権限不要で導入でき、OS に合わせて 64-bit / 32-bit バイナリを自動選択します。
 3. 起動後はシステムトレイに常駐し、トレイアイコンを **左クリック 1 回** で設定画面が開きます。
 
 ### 2. ポータブル版（レジストリ無変更）
-`ReplayRS.exe` と同じフォルダに空ファイル **`portable.txt`** を置くだけで有効化されます。設定 (`config.toml`) と診断ログ (`diagnostic.log`) が同フォルダに完結し、Windows レジストリを一切変更しません。
+[GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) のポータブル ZIP（`portable.txt` 同梱）を展開するか、`ReplayRS.exe` と同じフォルダに空ファイル **`portable.txt`** を置くだけで有効化されます。設定 (`config.toml`) と診断ログ (`diagnostic.log`) が同フォルダに完結し、Windows レジストリを一切変更しません。
+
+> **ランタイム / サイズ補足**: GitHub Releases の公式ビルド（Windows MSVC）は `VCRUNTIME140.dll` を動的リンクするため、未導入のクリーン環境では [Microsoft Visual C++ 再頒布可能パッケージ (2015–2022)](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) が必要です。`v2.0.0` インストーラーの実サイズは `5.49 MiB`（`5,753,861 B`）で、上記ベンチマーク表・SVG の `5.62 MB` はローカル `llvm-mingw` 計測ビルド値です。
 
 ### デフォルトホットキー
 - **`Ctrl + Shift + F10`**: インスタントリプレイを即座に保存
@@ -98,7 +100,7 @@
 - **レート制御 & リングバッファ (`src/ring_buffer.rs`)**: Peak-Constrained `VBR` / `CBR` / `Quality`、`2–150 Mbps`（デフォルト `25 Mbps`）、GOP `1–5 秒`（デフォルト `2 秒`）、保持時間 `5–600 秒`（デフォルト `60 秒`）＋推定 RAM リアルタイム表示。O(1) 償却 GOP アライン削除＆O(log N) 二分探索スナップショット。
 - **オーディオ詳細 (`src/audio.rs`)**: AAC-LC `96 / 128 / 160 / 192 kbps`、システム音／マイク独立ゲイン（`0–200%`）、ロックフリー共有メモリ (`Local\ReplayRS_Telemetry_V3`) 経由のリアルタイムステレオピーク VU メーター、位相連続リサンプラー (`NativeResamplerState`) ＆サラウンドダウンミックス内蔵。
 - **出力 & FastStart (`src/muxer.rs` / `src/app_detect.rs`)**: `{出力先}/{AppName}/{AppName}_YYYY-MM-DD_HH-MM-SS.mp4` 形式で保存（Windows 予約語 `CON`/`NUL` や不正文字・同名衝突を安全処理）。Discord / X / YouTube / ブラウザでの即座のストリーミング再生に対応。
-- **設定 UI & 診断 (`src/ui.rs` / `src/overlay.rs` / `src/sound.rs`)**: Overview (Bento Grid・最近保存したクリップ一覧) + Basic (3 画面) + Advanced (3 画面)。システム互換性プリフライト、レポートコピー、設定エクスポート/インポート、保存先・ホットキー保持リセット、512 KB ローテーション診断ログビューア、Direct2D 透過ガラス HUD（ホールド中再描画 0 回）、外部 WAV 不要のプロシージャル 48 kHz ステレオ PCM 効果音。
+- **設定 UI & 診断 (`src/ui.rs` / `src/overlay.rs` / `src/sound.rs`)**: Overview (Bento Grid・最近保存したクリップ一覧) + Basic (3 画面) + Advanced (3 画面)。システム互換性プリフライト、レポートコピー、設定エクスポート/インポート、保存先・ホットキー・言語保持リセット、512 KB ローテーション診断ログビューア、Direct2D 透過ガラス HUD（ホールド中再描画 0 回）、外部 WAV 不要のプロシージャル 48 kHz ステレオ PCM 効果音。
 
 </details>
 

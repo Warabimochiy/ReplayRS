@@ -66,12 +66,14 @@
 ## 설치 및 빠른 시작
 
 ### 1. 통합 설치 파일 (권장)
-1. [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases)에서 **`ReplayRS-Setup.exe`**(`5.62 MB`)를 다운로드해 실행합니다.
+1. [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases)에서 **`ReplayRS-Setup.exe`**(`v2.0.0`: `5.49 MiB`)를 다운로드해 실행합니다.
 2. 관리자 권한 없이 설치할 수 있으며, OS에 맞춰 64비트 또는 32비트 바이너리를 자동으로 설치합니다.
 3. 실행 후 시스템 트레이에 상주하며, 트레이 아이콘을 **왼쪽 한 번 클릭**하면 설정 화면이 열립니다.
 
 ### 2. 포터블 모드 (레지스트리 변경 없음)
-`ReplayRS.exe`와 같은 폴더에 빈 파일 **`portable.txt`**를 두기만 하면 활성화됩니다. 설정(`config.toml`)과 진단 로그(`diagnostic.log`)가 해당 폴더 안에 저장되며 Windows 레지스트리를 일절 수정하지 않습니다.
+[GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases)의 포터블 ZIP(`portable.txt` 포함)을 압축 해제하거나, `ReplayRS.exe`와 같은 폴더에 빈 파일 <strong><code>portable.txt</code></strong>를 두기만 하면 활성화됩니다. 설정(`config.toml`)과 진단 로그(`diagnostic.log`)가 해당 폴더 안에 저장되며 Windows 레지스트리를 일절 수정하지 않습니다.
+
+> **런타임 및 크기 안내**: GitHub Releases 공식 빌드(Windows MSVC)는 `VCRUNTIME140.dll`을 동적 링크하므로, 미설치된 클린 Windows 환경에서는 [Microsoft Visual C++ 재배포 가능 패키지 (2015–2022)](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)가 필요합니다. `v2.0.0` 설치 파일은 `5.49 MiB`(`5,753,861 B`)이며, 위 벤치마크 표·SVG의 `5.62 MB`는 로컬 `llvm-mingw` 측정 빌드 기준입니다.
 
 ### 기본 단축키
 - **`Ctrl + Shift + F10`**: 인스턴트 리플레이 즉시 저장

@@ -66,12 +66,14 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete benchmark methodol
 ## Installation & Quick Start
 
 ### 1. Universal Installer (Recommended)
-1. Download and run **`ReplayRS-Setup.exe`** (`5.62 MB`) from [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases).
+1. Download and run **`ReplayRS-Setup.exe`** (`v2.0.0`: `5.49 MiB`) from [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases).
 2. Requires no administrator privileges and automatically installs the native x64 or x86 binary for your OS.
 3. ReplayRS stays unobtrusively in the system tray—**single-click** the tray icon to open Settings.
 
 ### 2. Portable Mode (Zero Registry Writes)
-Place an empty **`portable.txt`** file beside `ReplayRS.exe`. Configuration (`config.toml`) and logs (`diagnostic.log`) stay self-contained in that folder with zero Windows Registry modifications.
+Extract a Portable ZIP from [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) (`portable.txt` pre-included), or place an empty **`portable.txt`** file beside `ReplayRS.exe`. Configuration (`config.toml`) and logs (`diagnostic.log`) stay self-contained in that folder with zero Windows Registry modifications.
+
+> **Runtime & Size Note**: Official GitHub Releases builds (Windows MSVC) dynamically link `VCRUNTIME140.dll`; bare Windows installs without it require the [Microsoft Visual C++ Redistributable (2015–2022)](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist). The CI-built `v2.0.0` installer is `5.49 MiB` (`5,753,861 B`); the `5.62 MB` figure in the benchmark table/SVG reflects the local `llvm-mingw` profiling build.
 
 ### Default Hotkeys
 - **`Ctrl + Shift + F10`**: Save instant replay immediately
@@ -98,7 +100,7 @@ Place an empty **`portable.txt`** file beside `ReplayRS.exe`. Configuration (`co
 - **Rate Control & Ring Buffer (`src/ring_buffer.rs`)**: Peak-Constrained `VBR` / `CBR` / `Quality`, `2–150 Mbps` (default `25 Mbps`), GOP `1–5 s` (default `2 s`), Replay Duration `5–600 s` (default `60 s`) with live RAM estimation. O(1) amortized GOP-aligned trimming and O(log N) binary-search snapshots.
 - **Audio Details (`src/audio.rs`)**: AAC-LC `96 / 128 / 160 / 192 kbps`, independent `0–200%` system/mic gain sliders, live stereo peak VU meters over lock-free shared memory (`Local\ReplayRS_Telemetry_V3`), and stateful phase-continuous Rust resampler (`NativeResamplerState`) + surround downmixer.
 - **Output & FastStart (`src/muxer.rs` / `src/app_detect.rs`)**: Saves to `{OutputDir}/{AppName}/{AppName}_YYYY-MM-DD_HH-MM-SS.mp4` with safe reserved-name/Unicode sanitization and collision numbering. FastStart enables instant streaming playback on Discord, X, YouTube, and browsers.
-- **Settings UI & Diagnostics (`src/ui.rs` / `src/overlay.rs` / `src/sound.rs`)**: Overview Bento Grid (status, live VU meters, recent clips) + Basic (3 pages) + Advanced (3 pages), Compatibility Preflight, Export/Import config, path/hotkey-preserving reset, 512 KB UTF-8-safe rotating `diagnostic.log` viewer, zero-idle-redraw Direct2D Acrylic HUD, and procedural 48 kHz stereo PCM audio cues with zero external WAV assets.
+- **Settings UI & Diagnostics (`src/ui.rs` / `src/overlay.rs` / `src/sound.rs`)**: Overview Bento Grid (status, live VU meters, recent clips) + Basic (3 pages) + Advanced (3 pages), Compatibility Preflight, Export/Import config, path/hotkey/language-preserving reset, 512 KB UTF-8-safe rotating `diagnostic.log` viewer, zero-idle-redraw Direct2D Acrylic HUD, and procedural 48 kHz stereo PCM audio cues with zero external WAV assets.
 
 </details>
 

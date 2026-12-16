@@ -66,12 +66,14 @@
 ## 安装与快速上手
 
 ### 1. 通用安装版（推荐）
-1. 前往 [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) 下载并运行 **`ReplayRS-Setup.exe`**（`5.62 MB`）。
+1. 前往 [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) 下载并运行 **`ReplayRS-Setup.exe`**（`v2.0.0`：`5.49 MiB`）。
 2. 无需管理员权限，安装程序会根据系统自动部署原生 64 位或 32 位可执行文件。
 3. 启动后静默常驻系统托盘，**左键单击** 托盘图标即可打开设置界面。
 
 ### 2. 便携版（不写入注册表）
-在 `ReplayRS.exe` 所在目录中放置一个名为 **`portable.txt`** 的空文件即可启用。配置文件（`config.toml`）与诊断日志（`diagnostic.log`）将全部保存在同目录内，不修改任何 Windows 注册表项。
+解压 [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) 中的便携版 ZIP（已内置 `portable.txt`），或在 `ReplayRS.exe` 所在目录中放置一个名为 **`portable.txt`** 的空文件即可启用。配置文件（`config.toml`）与诊断日志（`diagnostic.log`）将全部保存在同目录内，不修改任何 Windows 注册表项。
+
+> **运行库与体积说明**：GitHub Releases 官方构建版（Windows MSVC）动态链接 `VCRUNTIME140.dll`；若在未预装的纯净 Windows 上运行，需安装 [Microsoft Visual C++ 可再发行程序包 (2015–2022)](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)。`v2.0.0` 安装包为 `5.49 MiB`（`5,753,861 B`）；基准表与 SVG 中的 `5.62 MB` 为本地 `llvm-mingw` 测试构建体积（安装向导界面支持 EN / JA / KO，应用界面本身支持简体中文）。
 
 ### 默认快捷键
 - **`Ctrl + Shift + F10`**：立即保存即时回放
@@ -98,7 +100,7 @@
 - **码率控制与环形缓冲（`src/ring_buffer.rs`）**：峰值受限 `VBR` / `CBR` / `Quality`，`2–150 Mbps`（默认 `25 Mbps`），GOP `1–5 秒`（默认 `2 秒`），回放缓冲时长 `5–600 秒`（默认 `60 秒`）并实时估算 RAM 占用。采用均摊 O(1) GOP 对齐淘汰与 O(log N) 二分查找快照切片。
 - **音频细节（`src/audio.rs`）**：AAC-LC `96 / 128 / 160 / 192 kbps`，系统声音 / 麦克风独立增益（`0–200%`），基于无锁共享内存（`Local\ReplayRS_Telemetry_V3`）的实时立体声峰值 VU 表，内置相位连续重采样器（`NativeResamplerState`）与多声道混缩。
 - **输出与 FastStart（`src/muxer.rs` / `src/app_detect.rs`）**：按 `{输出目录}/{AppName}/{AppName}_YYYY-MM-DD_HH-MM-SS.mp4` 保存（安全过滤 Windows 保留名 `CON`/`NUL`、非法字符并自动处理重名冲突）。支持在 Discord / X / YouTube 及浏览器中即点即播。
-- **设置 UI 与诊断（`src/ui.rs` / `src/overlay.rs` / `src/sound.rs`）**：概览（Bento Grid 与最近保存片段列表）+ 基本设置（3 页）+ 高级设置（3 页）。内置系统兼容性预检、报告复制、配置导出/导入、保留路径与快捷键的重置、512 KB UTF-8 安全轮转诊断日志查看器、Direct2D 亚克力透明浮层（停留期间 0 次重绘），以及无需外部 WAV 文件的程序化 48 kHz 立体声 PCM 提示音。
+- **设置 UI 与诊断（`src/ui.rs` / `src/overlay.rs` / `src/sound.rs`）**：概览（Bento Grid 与最近保存片段列表）+ 基本设置（3 页）+ 高级设置（3 页）。内置系统兼容性预检、报告复制、配置导出/导入、保留路径、快捷键与语言的重置、512 KB UTF-8 安全轮转诊断日志查看器、Direct2D 亚克力透明浮层（停留期间 0 次重绘），以及无需外部 WAV 文件的程序化 48 kHz 立体声 PCM 提示音。
 
 </details>
 

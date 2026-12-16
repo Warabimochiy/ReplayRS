@@ -46,8 +46,9 @@ VersionInfoProductName={#MyAppName}
 VersionInfoDescription={#MyAppName} Setup (x64 / x86 Universal)
 
 [Languages]
-Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
+; List English first so unmatched OS UI languages (e.g., ZH-CN) default to English when ShowLanguageDialog=auto
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 
 [CustomMessages]
