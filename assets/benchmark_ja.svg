@@ -59,7 +59,7 @@
 
   <!-- Metric 1 -->
   <text x="502" y="144" class="sans" font-size="11.5" fill="#A1A1AA">設定 UI アイドル CPU</text>
-  <text x="814" y="144" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#30D158">~9.3% → 0.000%</text>
+  <text x="814" y="144" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#30D158">~9.3% (1C) → 0.000%</text>
   <text x="502" y="160" class="sans" font-size="10.5" fill="#71717A">適応リペイントで 10 秒間の消費 CPU 0.0000s</text>
   <line x1="502" y1="173" x2="814" y2="173" stroke="#2A2A31" stroke-width="1" />
 

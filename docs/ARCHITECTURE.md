@@ -88,7 +88,7 @@ ReplayRS is deliberately designed to avoid every behavior flagged by kernel-leve
 
 - **Display Capture**: Uses standard Windows compositor APIs (`DXGI Desktop Duplication` / `Windows Graphics Capture`). Never injects overlay DLLs or hooks `Present()` / `SwapChain` inside game processes.
 - **Audio Capture**: Uses standard user-mode `WASAPI` loopback and microphone capture.
-- **Per-App Folder Naming (`src/app_detect.rs`)**: Queries foreground/target window metadata via `GetForegroundWindow`, `GetWindowTextW`, `GetWindowThreadProcessId`, and `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, ...)` → `QueryFullProcessImageNameW`. If a protected process denies even limited query access, ReplayRS degrades gracefully to the window title or fallback label. Never requests `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, or debugging privileges.
+- **Per-App Folder Naming (`src/app_detect.rs`)**: Queries foreground/target window metadata via `GetForegroundWindow`, `GetWindowTextW`, `GetWindowThreadProcessId`, and `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, ...)` → `QueryFullProcessImageNameW`. If a protected process denies even limited query access, ReplayRS degrades gracefully to the `"Desktop"` fallback label. Never requests `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, or debugging privileges.
 - **Zero Network & Zero Telemetry**: `Cargo.toml` contains no HTTP, socket, or telemetry dependencies; all configuration, logs, and recordings stay strictly local.
 
 ---

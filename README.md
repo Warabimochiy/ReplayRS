@@ -7,11 +7,12 @@
 **Windows 向け 超軽量・ゼロコピー GPU ハードウェア インスタントリプレイ＆画面録画ツール**
 
 [![CI](https://github.com/Warabimochiy/ReplayRS/actions/workflows/ci.yml/badge.svg)](https://github.com/Warabimochiy/ReplayRS/actions/workflows/ci.yml)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0A84FF?style=flat-square&logo=windows)](https://www.microsoft.com/windows)
-[![Arch](https://img.shields.io/badge/Arch-x64%20%7C%20x86-26262C?style=flat-square)](docs/ARCHITECTURE.md)
-[![Rust](https://img.shields.io/badge/Rust-2021-DEA584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![UI](https://img.shields.io/badge/UI-JA%20%7C%20EN%20%7C%20ZH--CN%20%7C%20KO-30D158?style=flat-square)](#主な機能まとめ)
-[![License](https://img.shields.io/badge/License-MIT-A1A1AA?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0A84FF?style=flat)](https://www.microsoft.com/windows)
+[![Arch](https://img.shields.io/badge/Arch-x64%20%7C%20x86-26262C?style=flat)](docs/ARCHITECTURE.md)
+[![Rust](https://img.shields.io/badge/Rust-2021-DEA584?style=flat&logo=rust)](https://www.rust-lang.org/)
+[![UI](https://img.shields.io/badge/UI-JA%20%7C%20EN%20%7C%20ZH--CN%20%7C%20KO-30D158?style=flat)](#主な機能まとめ)
+[![Dev](https://img.shields.io/badge/Dev-Human%20%2B%20AI-5E5CE6?style=flat)](#ai-の活用について)
+[![License](https://img.shields.io/badge/License-MIT-A1A1AA?style=flat)](LICENSE)
 
 **日本語** · [English](README.en.md) · [ベンチマーク詳細](docs/BENCHMARKS.md) · [アーキテクチャ](docs/ARCHITECTURE.md) · [更新履歴](CHANGELOG.md)
 
@@ -19,22 +20,11 @@
 
 ---
 
-## 一目でわかる ReplayRS
+## 従来方式より約 16 倍軽量な常駐パフォーマンス
 
-**ReplayRS** は、ゲームプレイやデスクトップ操作の決定的瞬間を **常駐負荷ほぼゼロ・アイドル時 SSD 書き込み完全ゼロ・アンチチート安全** で保存できる、Rust 製ネイティブ Windows インスタントリプレイ＆手動録画ツールです。
+**ReplayRS** は、ゲームやデスクトップの決定的瞬間を **常駐負荷ほぼゼロ・アイドル時 SSD 書き込み完全ゼロ・アンチチート安全** で保存できる、Rust 製ネイティブ Windows インスタントリプレイ＆手動録画ツールです。
 
-キャプチャから NV12 変換・HW エンコードまでを GPU メモリ（VRAM）上でゼロコピー完結させ、ビットストリームのみを `Arc<[u8]>` RAM リングバッファに保持。設定 UI は別プロセスに完全分離しているため、**UI を閉じて常駐している間の CPU 使用率は 0.214%**（従来の AMD Adrenalin 常駐サービス比で **約 16 倍軽量**）です。
-
-| 指標 | 実測値 (`ReplayRS v2.0.0`) | ポイント |
-| --- | :---: | --- |
-| **従来比 CPU 負荷** | **約 1/16**（`0.214%` 全コア / `3.42%` 1 コア換算） | 同一 PC 上の `AMDRSServ`（約 `55.6%` 1 コア換算）と比較 |
-| **アイドル時 SSD 書き込み** | **`0 ops / 0 B`** | 100% RAM 完結。保存・手動録画時以外ディスク無接触 |
-| **スナップショット切出し** | **`< 1 ms`**（`~0 MB` メモリスパイク） | `Arc<[u8]>` ゼロコピー＋再エンコードなし FastStart MP4 |
-| **UI メモリ / 配布サイズ** | **UI 終了時 `0 MB`** / セットアップ **`5.62 MB`** | プロセス完全分離 · x64 + x86 ユニバーサルインストーラー |
-
----
-
-## 従来方式との実測パフォーマンス比較
+キャプチャ〜NV12 変換〜HW エンコードを GPU メモリ（VRAM）上でゼロコピー完結させ、符号化ビットストリームのみを `Arc<[u8]>` RAM リングバッファに保持。設定 UI は別プロセスへ完全分離しているため、UI 終了時の常駐 CPU は **0.214%**（同一 PC 上の AMD Adrenalin `AMDRSServ` 比で **約 16 倍軽量**）に抑えています。
 
 <div align="center">
   <img src="assets/benchmark_ja.svg" alt="ReplayRS v2.0.0 vs AMDRSServ パフォーマンス比較チャート" width="100%" />
@@ -74,7 +64,7 @@
 ## インストールとクイックスタート
 
 ### 1. インストーラー版（推奨）
-1. GitHub Releases から **`ReplayRS-Setup.exe`**（`5.62 MB`）をダウンロードして実行します。
+1. [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) から **`ReplayRS-Setup.exe`**（`5.62 MB`）をダウンロードして実行します。
 2. 管理者権限不要で導入でき、OS に合わせて 64-bit / 32-bit バイナリを自動選択します。
 3. 起動後はシステムトレイに常駐し、トレイアイコンを **左クリック 1 回** で設定画面が開きます。
 
@@ -117,7 +107,7 @@
 競技系 FPS のカーネルレベル・アンチチート（**Vanguard / Ricochet / Easy Anti-Cheat / BattlEye** 等）環境でも安心して常駐できるよう、**読み取り専用の標準 Windows API のみ** で設計しています。
 
 - **DLL インジェクション 0 / API フック 0**: ゲームプロセスへのオーバーレイ注入や DirectX `Present()` フックを一切行いません。映像取得は Windows コンポジタ標準の `DXGI Desktop Duplication` / `WGC`、音声取得は `WASAPI` のみを使用します。
-- **ゲームメモリ読み取り 0 / カーネルドライバ 0**: アプリ別フォルダ自動整理では `GetForegroundWindow` と最小権限 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW` による実行ファイル名取得のみを行い、保護プロセスで拒否された場合も安全にフォールバックします（`PROCESS_VM_READ` 等は一切要求しません）。
+- **ゲームメモリ読み取り 0 / カーネルドライバ 0**: アプリ別フォルダ自動整理では `GetForegroundWindow` と最小権限 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW` による実行ファイル名取得のみを行い、保護プロセスで拒否された場合は安全に `"Desktop"` へフォールバックします（`PROCESS_VM_READ` 等は一切要求しません）。
 - **完全オフライン・テレメトリ 0**: `Cargo.toml` に HTTP / ネットワーク / 解析系クレートを一切含まず、外部通信を行いません。
 - **録画映り込み防止（デフォルト ON）**: 設定ウィンドウ・通知 HUD・`● REC` ピルすべてに `WDA_EXCLUDEFROMCAPTURE` を適用し、録画や画面共有に映り込みません。
 
@@ -126,27 +116,26 @@
 ## アーキテクチャ & ビジュアルアイデンティティ
 
 ```mermaid
-flowchart LR
+flowchart TB
   subgraph Daemon["ReplayRS.exe (常駐デーモン · CPU 0.214%)"]
-    direction TB
     CAP["DXGI / WGC Capture<br/>(BGRA / HDR fp16 / 10-bit PQ)"]
     VP["D3D11 VideoProcessor<br/>(GPU Crop / Scale / HDR→SDR → NV12 Pool 8–12)"]
     ENC["Async HW MFT Encoder<br/>(AMD / NVIDIA / Intel / DX12 · SW Fallback)"]
-    RING["RAM Ring Buffer (Arc&lt;[u8]&gt;)<br/>0 ops / 0 B Idle SSD Writes"]
     AUDIO["WASAPI Loopback & Mic<br/>(2048-frame AAC-LC 1/2-Track)"]
+    RING["RAM Ring Buffer (Arc&lt;[u8]&gt;)<br/>0 ops / 0 B Idle SSD Writes"]
     MUX["Passthrough MP4 Muxer<br/>+ Web/SNS FastStart (moov/stco/co64)"]
     CAP -->|"VRAM Zero-Copy"| VP -->|"SlotLease / IMFTrackedSample"| ENC
     ENC --> RING
     AUDIO --> RING
-    ENC -.->|"LivePacket Tap (追加GPU負荷ゼロ)"| MUX
-    RING -->|"Save Hotkey (&lt; 1 ms)"| MUX
+    RING -->|"Save Hotkey (&lt; 1 ms Zero-Copy)"| MUX
+    RING -.->|"LivePacket Tap (追加GPU負荷ゼロ · 映像+音声)"| MUX
   end
 
   subgraph UI["ReplayRS.exe --settings (分離 UI 子プロセス · 終了時 0 MB)"]
     GUI["eframe / egui 7-Page Dark UI<br/>Bento Grid · VU Meters · Logs"]
   end
 
-  Daemon <-->|"Win32 IPC (WM_APP+*) +<br/>Lock-Free Shared Memory"| UI
+  Daemon <-->|"Win32 IPC (WM_APP+*) + Lock-Free Shared Memory"| UI
 ```
 
 アイコンは外部ラスタ画像を使わず、Rust 内の **スーパーサンプリング SDF（超楕円 `n = 4.6`）レンダラー** (`src/brand_icon.rs`) で全サイズ・3 状態をプロシージャル生成しています。
@@ -183,7 +172,7 @@ flowchart LR
 | **出力 / 配布** | MP4 FastStart & Universal Installer | ✅ 実機検証済 | `moov`/`stco`/`co64` 検証＆Inno Setup 6.7.3 導入・削除確認 |
 | **対象外** | Windows 7/8/8.1・macOS/Linux・RTMP 配信 | ❌ 非対応 | Windows 10/11 ネイティブ録画専用設計 |
 
-> **実機レポート歓迎**: NVIDIA / Intel GPU、HDR モニター、Windows 10、Bluetooth / サラウンド環境での動作報告を [Hardware Compatibility Report](.github/ISSUE_TEMPLATE/compat_report.yml) からお寄せください（`ReplayRS.exe --compat-report` で診断テキストを自動出力できます）。
+> **実機レポート歓迎**: NVIDIA / Intel GPU、HDR モニター、Windows 10、Bluetooth / サラウンド環境での動作報告を [Hardware Compatibility Report](https://github.com/Warabimochiy/ReplayRS/issues/new?template=compat_report.yml) からお寄せください（`ReplayRS.exe --compat-report` で診断テキストを自動出力できます）。
 
 ---
 
@@ -212,10 +201,9 @@ ISCC.exe /DX64ExePath="..\target\x86_64-pc-windows-msvc\release\ReplayRS.exe" `
 | オプション | 説明 |
 | --- | --- |
 | `ReplayRS.exe` | 常駐デーモン（システムトレイ）を起動 |
-| `ReplayRS.exe --settings [--tab <page>] [--search <query>] [--lang <auto\|ja\|en\|zh\|ko>] [--allow-capture]` | 設定 UI を直接起動（タブ・検索語・言語・録画除外解除を指定可） |
-| `ReplayRS.exe --lang <auto\|ja\|en\|zh\|ko>` | 実行時の表示言語を一時指定 |
-| `ReplayRS.exe --compat-report [--out <path>]` | OS・GPU・MFT エンコーダ・空き容量のシステム互換性レポートを出力 |
-| `ReplayRS.exe --test-overlay [--with-pill] [--allow-capture]` | Acrylic HUD トースト（および `● REC` ピル）の表示テスト |
+| `ReplayRS.exe --settings [--tab <page>] [--search <query>] [--lang <auto\|ja\|en\|zh\|ko>] [--allow-capture]` | 設定 UI を直接起動（タブ・検索語・一時言語・録画除外解除を指定可） |
+| `ReplayRS.exe --compat-report [--out <path>] [--lang <auto\|ja\|en\|zh\|ko>]` | OS・GPU・MFT エンコーダ・空き容量のシステム互換性レポートを出力 |
+| `ReplayRS.exe --test-overlay [--with-pill] [--allow-capture] [--lang <auto\|ja\|en\|zh\|ko>]` | Acrylic HUD トースト（および `● REC` ピル）の表示テスト |
 | `ReplayRS.exe --test-record [h264\|hevc\|av1] [secs] [out_dir] [report]` | 指定コーデックでの自動リプレイ録画＆MP4 保存 E2E テスト |
 | `ReplayRS.exe --test-targets [out_dir] [report]` | Region ＆ WGC Window キャプチャの自動テスト |
 | `ReplayRS.exe --gen-icons [out_dir]` | ブランドアイコン（`.ico` / プレビュー PNG）を再生成 |

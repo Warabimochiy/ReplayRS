@@ -7,11 +7,12 @@
 **Ultra-Lightweight Zero-Copy GPU Hardware Instant Replay & Screen Recorder for Windows**
 
 [![CI](https://github.com/Warabimochiy/ReplayRS/actions/workflows/ci.yml/badge.svg)](https://github.com/Warabimochiy/ReplayRS/actions/workflows/ci.yml)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0A84FF?style=flat-square&logo=windows)](https://www.microsoft.com/windows)
-[![Arch](https://img.shields.io/badge/Arch-x64%20%7C%20x86-26262C?style=flat-square)](docs/ARCHITECTURE.md)
-[![Rust](https://img.shields.io/badge/Rust-2021-DEA584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![UI](https://img.shields.io/badge/UI-JA%20%7C%20EN%20%7C%20ZH--CN%20%7C%20KO-30D158?style=flat-square)](#features-at-a-glance)
-[![License](https://img.shields.io/badge/License-MIT-A1A1AA?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0A84FF?style=flat)](https://www.microsoft.com/windows)
+[![Arch](https://img.shields.io/badge/Arch-x64%20%7C%20x86-26262C?style=flat)](docs/ARCHITECTURE.md)
+[![Rust](https://img.shields.io/badge/Rust-2021-DEA584?style=flat&logo=rust)](https://www.rust-lang.org/)
+[![UI](https://img.shields.io/badge/UI-JA%20%7C%20EN%20%7C%20ZH--CN%20%7C%20KO-30D158?style=flat)](#features-at-a-glance)
+[![Dev](https://img.shields.io/badge/Dev-Human%20%2B%20AI-5E5CE6?style=flat)](#ai-assisted-development)
+[![License](https://img.shields.io/badge/License-MIT-A1A1AA?style=flat)](LICENSE)
 
 [日本語](README.md) · **English** · [Benchmarks](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
 
@@ -19,22 +20,11 @@
 
 ---
 
-## ReplayRS at a Glance
+## ~16× Lighter Than Conventional Instant Replay
 
 **ReplayRS** is a native Windows instant replay and live screen recorder written in Rust, engineered for **near-zero background overhead**, **zero idle SSD writes**, and **anti-cheat-safe read-only capture**.
 
 Frames travel from capture through NV12 conversion and hardware encoding entirely inside GPU memory (VRAM), storing only encoded bitstreams in an `Arc<[u8]>` RAM ring buffer. Because the settings UI runs in an isolated child process, the background daemon runs at **0.214% total CPU** when the UI is closed—**~16× lighter** than AMD Adrenalin's conventional `AMDRSServ` background replay service on the same PC.
-
-| Metric | Measured (`ReplayRS v2.0.0`) | Highlight |
-| --- | :---: | --- |
-| **CPU vs. Conventional Replay** | **~16× lighter** (`0.214%` total / `3.42%` of 1 core) | Compared against `AMDRSServ` (`~55.6%` of 1 core) on the same PC |
-| **Idle SSD / Disk Writes** | **`0 ops / 0 B`** | 100% in-RAM ring buffer; zero disk touches while idling |
-| **Snapshot Slice Time** | **`< 1 ms`** (`~0 MB` RAM spike) | `Arc<[u8]>` zero-copy slice + passthrough FastStart MP4 |
-| **UI RAM / Installer Size** | **`0 MB`** when UI closed / **`5.62 MB`** setup | Isolated UI child process · Universal x64 + x86 installer |
-
----
-
-## Measured Performance vs. Conventional Instant Replay
 
 <div align="center">
   <img src="assets/benchmark_en.svg" alt="ReplayRS v2.0.0 vs AMDRSServ Performance Benchmark Chart" width="100%" />
@@ -74,7 +64,7 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete benchmark methodol
 ## Installation & Quick Start
 
 ### 1. Universal Installer (Recommended)
-1. Download and run **`ReplayRS-Setup.exe`** (`5.62 MB`) from GitHub Releases.
+1. Download and run **`ReplayRS-Setup.exe`** (`5.62 MB`) from [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases).
 2. Requires no administrator privileges and automatically installs the native x64 or x86 binary for your OS.
 3. ReplayRS stays unobtrusively in the system tray—**single-click** the tray icon to open Settings.
 
@@ -117,7 +107,7 @@ Place an empty **`portable.txt`** file beside `ReplayRS.exe`. Configuration (`co
 Designed from day one to coexist safely with kernel-level competitive anti-cheat systems (**Vanguard, Ricochet, Easy Anti-Cheat, BattlEye**):
 
 - **Zero DLL Injection & Zero API Hooking**: Never injects overlay DLLs or hooks DirectX `Present()` inside game processes. Capture relies exclusively on standard Windows compositor APIs (`DXGI Desktop Duplication`, `WGC`) and user-mode `WASAPI`.
-- **Zero Game Memory Reads & Zero Kernel Drivers**: Per-app folder naming uses only `GetForegroundWindow` and minimal-privilege `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW` (gracefully falling back to the window title if a protected process denies access). Never requests `PROCESS_VM_READ` or debugging privileges.
+- **Zero Game Memory Reads & Zero Kernel Drivers**: Per-app folder naming uses only `GetForegroundWindow` and minimal-privilege `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW` (gracefully falling back to `"Desktop"` if a protected process denies access). Never requests `PROCESS_VM_READ` or debugging privileges.
 - **100% Offline & Zero Telemetry**: `Cargo.toml` has zero HTTP, socket, or analytics dependencies—everything stays local.
 - **Capture Exclusion (Default ON)**: `WDA_EXCLUDEFROMCAPTURE` keeps the settings window, notification HUD, and `● REC` pill invisible to recordings and screen shares.
 
@@ -126,27 +116,26 @@ Designed from day one to coexist safely with kernel-level competitive anti-cheat
 ## Architecture & Visual Identity
 
 ```mermaid
-flowchart LR
+flowchart TB
   subgraph Daemon["ReplayRS.exe (Background Daemon · 0.214% CPU)"]
-    direction TB
     CAP["DXGI / WGC Capture<br/>(BGRA / HDR fp16 / 10-bit PQ)"]
     VP["D3D11 VideoProcessor<br/>(GPU Crop / Scale / HDR→SDR → NV12 Pool 8–12)"]
     ENC["Async HW MFT Encoder<br/>(AMD / NVIDIA / Intel / DX12 · SW Fallback)"]
-    RING["RAM Ring Buffer (Arc&lt;[u8]&gt;)<br/>0 ops / 0 B Idle SSD Writes"]
     AUDIO["WASAPI Loopback & Mic<br/>(2048-frame AAC-LC 1/2-Track)"]
+    RING["RAM Ring Buffer (Arc&lt;[u8]&gt;)<br/>0 ops / 0 B Idle SSD Writes"]
     MUX["Passthrough MP4 Muxer<br/>+ Web/SNS FastStart (moov/stco/co64)"]
     CAP -->|"VRAM Zero-Copy"| VP -->|"SlotLease / IMFTrackedSample"| ENC
     ENC --> RING
     AUDIO --> RING
-    ENC -.->|"LivePacket Tap (Zero Extra GPU Cost)"| MUX
-    RING -->|"Save Hotkey (&lt; 1 ms)"| MUX
+    RING -->|"Save Hotkey (&lt; 1 ms Zero-Copy)"| MUX
+    RING -.->|"LivePacket Tap (Zero Extra GPU Cost · Video + Audio)"| MUX
   end
 
   subgraph UI["ReplayRS.exe --settings (Isolated UI Child · 0 MB Closed)"]
     GUI["eframe / egui 7-Page Dark UI<br/>Bento Grid · VU Meters · Logs"]
   end
 
-  Daemon <-->|"Win32 IPC (WM_APP+*) +<br/>Lock-Free Shared Memory"| UI
+  Daemon <-->|"Win32 IPC (WM_APP+*) + Lock-Free Shared Memory"| UI
 ```
 
 All icons are generated procedurally in Rust via a supersampled SDF squircle renderer (`superellipse n = 4.6`, `src/brand_icon.rs`) with zero external raster assets:
@@ -183,7 +172,7 @@ We explicitly distinguish **live-verified hardware** from **implemented but not 
 | **Output** | MP4 FastStart & Universal Installer | ✅ Verified Live | Verified `moov`/`stco`/`co64` & Inno Setup 6.7.3 install/uninstall |
 | **Out of Scope** | Windows 7/8/8.1, Linux/macOS, RTMP | ❌ Not Supported | Windows 10/11 native recorder only |
 
-> **Hardware reports welcome**: If you test on NVIDIA, Intel, HDR monitors, Windows 10, or Bluetooth/surround devices, please share a quick report via [Hardware Compatibility Report](.github/ISSUE_TEMPLATE/compat_report.yml) (`ReplayRS.exe --compat-report`).
+> **Hardware reports welcome**: If you test on NVIDIA, Intel, HDR monitors, Windows 10, or Bluetooth/surround devices, please share a quick report via [Hardware Compatibility Report](https://github.com/Warabimochiy/ReplayRS/issues/new?template=compat_report.yml) (`ReplayRS.exe --compat-report`).
 
 ---
 
@@ -213,9 +202,8 @@ ISCC.exe /DX64ExePath="..\target\x86_64-pc-windows-msvc\release\ReplayRS.exe" `
 | --- | --- |
 | `ReplayRS.exe` | Launch the background tray daemon |
 | `ReplayRS.exe --settings [--tab <page>] [--search <query>] [--lang <auto\|ja\|en\|zh\|ko>] [--allow-capture]` | Launch the isolated Settings UI directly |
-| `ReplayRS.exe --lang <auto\|ja\|en\|zh\|ko>` | Temporarily override UI/CLI display language |
-| `ReplayRS.exe --compat-report [--out <path>]` | Print or save OS, GPU, MFT encoder & free-disk compatibility report |
-| `ReplayRS.exe --test-overlay [--with-pill] [--allow-capture]` | Preview Acrylic HUD toast (and optional `● REC` pill) |
+| `ReplayRS.exe --compat-report [--out <path>] [--lang <auto\|ja\|en\|zh\|ko>]` | Print or save OS, GPU, MFT encoder & free-disk compatibility report |
+| `ReplayRS.exe --test-overlay [--with-pill] [--allow-capture] [--lang <auto\|ja\|en\|zh\|ko>]` | Preview Acrylic HUD toast (and optional `● REC` pill) |
 | `ReplayRS.exe --test-record [h264\|hevc\|av1] [secs] [out_dir] [report]` | Run automated replay capture & MP4 save E2E test |
 | `ReplayRS.exe --test-targets [out_dir] [report]` | Run automated Region & WGC Window capture test |
 | `ReplayRS.exe --gen-icons [out_dir]` | Regenerate procedural `.ico` and preview PNG assets |
