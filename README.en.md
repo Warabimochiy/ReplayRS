@@ -29,33 +29,34 @@
 Frames travel from capture through NV12 conversion and hardware encoding entirely inside GPU memory (VRAM), storing only encoded bitstreams in an `Arc<[u8]>` RAM ring buffer. Because the settings UI runs in an isolated child process, the background daemon runs at **0.214% total CPU** when the UI is closed—**~16× lighter** than AMD Adrenalin's conventional `AMDRSServ` background replay service on the same PC.
 
 <div align="center">
-  <img src="assets/benchmark_en.svg" alt="ReplayRS v2.0.0 vs AMDRSServ Performance Benchmark Chart" width="100%" />
+  <img src="assets/benchmark_en.svg" alt="ReplayRS v2.1.1 vs AMDRSServ Performance Benchmark Chart" width="100%" />
 </div>
 
 > **Testbed (same host, 10-second profiling)**: Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / Dual DisplayPort (`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` Portrait)  
 > **Capture Profile**: `2560×1440@60fps`, HEVC `30 Mbps`, `1 s` GOP, `360 s` RAM buffer, System Audio ON
 
-| Metric | Conventional (`AMDRSServ`) | `ReplayRS v2.0.0` (UI Closed) | `ReplayRS v2.0.0` (UI Visible-Silent) |
+| Metric | Conventional (`AMDRSServ`) | `ReplayRS v2.1.1` (UI Closed) | `ReplayRS v2.1.1` (UI Visible-Silent) |
 | --- | :---: | :---: | :---: |
 | **Daemon CPU (1-Core Equiv.)** | `~55.6%` | **`3.42%`** (~16× lighter) | `5.43%` |
 | **Daemon CPU (Total 16T)** | `~3.5%` | **`0.214%`** | `0.339%` |
+| **GPU `Video Codec Engine` (1440p60 HEVC)** | — | **`12.9–13.2%`** (Active) / **`0.72–1.34%`** (5 s Static) | **`-66%` to `-97%`** vs. `v2.0.0` (`38.9%`) |
+| **GPU `3D` Engine Overhead** | — | **`0.01%`** (Active capture) | **`-98%`** vs. `v2.0.0` (`0.52%`) |
+| **6-Min Live Gameplay MP4 Pacing (`stts`)** | — | **`16.667 ms` exact (`stts=1` · `60.0000 fps`)** | **0 gaps >17 ms** across 21,640 frames |
 | **Idle SSD Writes (10 s)** | — | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
 | **Settings UI CPU / Working Set** | — | **`0.000%` / `0 MB`** (not running) | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
-| **Daemon Handle Count** | — | — | **`1,333`** (`-63` vs. pre-v2.0) |
 
 <details>
-<summary><strong>Expand version-by-version optimization history (Prototype → v1.0 → Pre-v2.0 → v2.0.0)</strong></summary>
+<summary><strong>Expand version-by-version optimization history (Prototype → v1.0 → v2.0.0 → v2.1.1)</strong></summary>
 
-| Metric | Previous / Baseline | `ReplayRS v2.0.0` | Improvement |
+| Metric | Previous / Baseline | `ReplayRS v2.1.1` | Improvement |
 | --- | :---: | :---: | :---: |
-| Capture Daemon CPU (Spin-loop → `v1.0` → `v2.0.0`) | `~20%` (1C) → `7.20%` (`0.45%` total) | **`3.42%`** (`0.214%` total) | **`-52.4%` vs. `v1.0`** |
-| Idle Disk Writes (`v1.0` initial → `v2.0.0`) | `5 ops / 5 s` (status file writes) | **`0 ops / 0 B`** | **Zero idle SSD writes** |
-| Daemon CPU (Pre-v2.0 `AmdReplayRS`, UI visible-silent) | `0.405%` (`6.48%` 1C) | **`0.339%`** (`5.43%` 1C) | **`-16.3%`** |
-| Daemon Handle Count (Pre-v2.0 → `v2.0.0`) | `1,396` | **`1,333`** | **`-63` handles** |
-| Settings UI Idle CPU (Before adaptive repaint → `v2.0.0`) | `~9.3%` (1C) | **`0.000%`** (`0.0000s / 10s`) | **Zero idle repaints** |
-| Settings UI Working Set (Zero-copy mmap system fonts) | JA `144.3 MB` / ZH-CN `212.7 MB` | **JA `88.7–98.0 MB`** / **ZH-CN `91.1 MB`** | **JA `-32.1%` / ZH-CN `-57.2%`** |
+| Capture Daemon CPU (Spin-loop → `v1.0` → `v2.1.1`) | `~20%` (1C) → `7.20%` (`0.45%` total) | **`3.42%`** (`0.214%` total) | **`-52.4%` vs. `v1.0`** |
+| Idle Disk Writes (`v1.0` initial → `v2.1.1`) | `5 ops / 5 s` (status file writes) | **`0 ops / 0 B`** | **Zero idle SSD writes** |
+| 1440p60 HEVC Active / Static VCN (`v2.0.0` → `v2.1.1`) | `38.0–38.9%` (constant) | **Active `12.9–13.2%` / 5 s Static `0.72–1.34%`** | **`-66%` to `-97%`** |
+| 6-Min Gameplay MP4 `stts` Entries (`v2.0.0` → `v2.1.1`) | `20,951` entries (`10.5–23.0 ms` wobble) | **`1` entry (`21,640 × 16.667 ms`)** | **Exact rational frame-grid PTS** |
+| Settings UI Idle CPU / Working Set | `~9.3%` (1C) / JA `144.3 MB` · ZH `212.7 MB` | **`0.000%`** / **JA `88.7–98.0 MB`** · **ZH `91.1 MB`** | **Zero idle repaints / `-32%` to `-57%`** |
 | 360 s Snapshot Slice (Worst case) | `~1.35 GB` deep-clone `memcpy` | **`Arc<[u8]>` zero-copy (`< 1 ms` lock)** | **No memcpy or RAM spike** |
-| Binary / Installer Size | x64 `5,468,160 B` | **x64 `5,437,952 B`** / x86 `5,359,616 B` / Setup **`5.62 MB`** | **`-30.2 KB`** |
+| Audio 2048f Chunk Cushion (`v2.0.0` → `v2.1.1`) | `0 ms` cushion (`2048 mod 480` underruns) | **`20 ms` pre-buffer + sync AAC init** | **Eliminates periodic underrun clicks** |
 
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete benchmark methodology and architectural breakdown.
 
@@ -66,14 +67,14 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete benchmark methodol
 ## Installation & Quick Start
 
 ### 1. Universal Installer (Recommended)
-1. Download and run **`ReplayRS-Setup.exe`** (`v2.0.0`: `5.49 MiB`) from [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases).
+1. Download and run **`ReplayRS-Setup.exe`** (`~5.54 MiB`) from [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases).
 2. Requires no administrator privileges and automatically installs the native x64 or x86 binary for your OS.
 3. ReplayRS stays unobtrusively in the system tray—**single-click** the tray icon to open Settings.
 
 ### 2. Portable Mode (Zero Registry Writes)
 Extract a Portable ZIP from [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) (`portable.txt` pre-included), or place an empty **`portable.txt`** file beside `ReplayRS.exe`. Configuration (`config.toml`) and logs (`diagnostic.log`) stay self-contained in that folder with zero Windows Registry modifications.
 
-> **Runtime & Size Note**: Official GitHub Releases builds (Windows MSVC) dynamically link `VCRUNTIME140.dll`; bare Windows installs without it require the [Microsoft Visual C++ Redistributable (2015–2022)](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist). The CI-built `v2.0.0` installer is `5.49 MiB` (`5,753,861 B`); the `5.62 MB` figure in the benchmark table/SVG reflects the local `llvm-mingw` profiling build.
+> **Runtime & Auto-Update Note**: Official GitHub Releases builds (Windows MSVC) dynamically link `VCRUNTIME140.dll`; bare Windows installs without it require the [Microsoft Visual C++ Redistributable (2015–2022)](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist). Starting with `v2.1.0`, ReplayRS includes built-in version checking and one-click SHA-256-verified updates under **Advanced → System & Diagnostics**.
 
 ### Default Hotkeys
 - **`Ctrl + Shift + F10`**: Save instant replay immediately
@@ -86,10 +87,10 @@ Extract a Portable ZIP from [GitHub Releases](https://github.com/Warabimochiy/Re
 | Area | Highlights |
 | --- | --- |
 | **Capture** | Full Monitor (`DXGI` + automatic `WGC` fallback on hybrid GPUs) · Per-Window (`WGC` borderless & auto re-attach) · Multi-monitor mixed-DPI interactive Region crop · Hardware HDR→SDR tone mapping · `15–120 fps` |
-| **Encoding & Buffer** | **AV1 / HEVC / H.264** · Multi-vendor HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · Automatic codec & CPU software fallback · `5–600 s` RAM ring buffer (`768 MB` ceiling + `/LARGEADDRESSAWARE` on x86) |
-| **Audio** | Event-driven **WASAPI** (system loopback + mic) · 48 kHz / 2048-frame AAC-aligned chunking · Automatic default-device switching (`IMMNotificationClient`) · Built-in BT HFP & 5.1/7.1 resampler/downmixer · 1-track Mixed or 2-track Separate AAC-LC |
+| **Encoding & Buffer** | **AV1 / HEVC / H.264** · Multi-vendor HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · Low-overhead Speed/B=0/VBV presets · **Smart Idle VFR (2 fps after 5 s static)** · Exact rational `60.000 fps` grid pacing · Auto codec & CPU fallback · `5–600 s` RAM buffer (`768 MB` cap + LAA on x86) |
+| **Audio** | Event-driven **WASAPI** (system loopback + mic) · 48 kHz / 2048f AAC-aligned + **20 ms jitter cushion** · Automatic default-device switching (`IMMNotificationClient`) · Built-in BT HFP & 5.1/7.1 resampler/downmixer · 1-track Mixed or 2-track Separate AAC-LC |
 | **Saving & Live Rec** | Zero-reencode passthrough MP4 remuxer · **Web/SNS FastStart** (`moov` before `mdat` + `stco`/`co64` patching) · Per-app subfolder organization · Pre-write free-space guard · Zero-extra-GPU-cost live manual recording |
-| **UI, HUD, Tray & Sound** | 7-page Apple HIG × Fluent 2 × Linear dark UI (`Ctrl+K` multilingual search & live non-disruptive config reload) · Direct2D Acrylic HUD toast & `● REC` pill (`WDA_EXCLUDEFROMCAPTURE` default ON) · Self-healing 3-state tray · Synthesized "Velvet Double Tap" chime |
+| **UI, HUD, Tray & Updates** | 7-page Apple HIG × Fluent 2 × Linear dark UI (`Ctrl+K` multilingual search & live non-disruptive config reload) · **Built-in version display & WinHTTP + SHA-256 auto-updater** · Direct2D Acrylic HUD toast & `● REC` pill (`WDA_EXCLUDEFROMCAPTURE` default ON) · Self-healing 3-state tray · Synthesized "Velvet Double Tap" chime |
 | **i18n & Migration** | **4-language runtime hot-reload** (`Auto` / `JA` / `EN` / `ZH-CN` / `KO`) · Portable mode · Transparent legacy `AmdReplayRS` config & autostart migration |
 
 <details>
@@ -112,7 +113,7 @@ Designed from day one to coexist safely with kernel-level competitive anti-cheat
 
 - **Zero DLL Injection & Zero API Hooking**: Never injects overlay DLLs or hooks DirectX `Present()` inside game processes. Capture relies exclusively on standard Windows compositor APIs (`DXGI Desktop Duplication`, `WGC`) and user-mode `WASAPI`.
 - **Zero Game Memory Reads & Zero Kernel Drivers**: Per-app folder naming uses only `GetForegroundWindow` and minimal-privilege `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW` (gracefully falling back to `"Desktop"` if a protected process denies access). Never requests `PROCESS_VM_READ` or debugging privileges.
-- **100% Offline & Zero Telemetry**: `Cargo.toml` has zero HTTP, socket, or analytics dependencies—everything stays local.
+- **Zero Telemetry & Zero Third-Party HTTP Crates**: Zero analytics or tracking of any kind. The only optional network request is checking/downloading official GitHub Releases via native Windows **WinHTTP (TLS 1.3, HTTPS-only redirects)** with fail-closed streaming **SHA-256** verification—disable *"Automatically check for updates"* in Settings for 100% offline operation.
 - **Capture Exclusion (Default ON)**: `WDA_EXCLUDEFROMCAPTURE` keeps the settings window, notification HUD, and `● REC` pill invisible to recordings and screen shares.
 
 ---
@@ -149,7 +150,7 @@ All icons are generated procedurally in Rust via a supersampled SDF squircle ren
 | <img src="assets/app_preview_256.png" alt="Active Icon" width="68" /> | <img src="assets/icon_rec_preview_128.png" alt="Live Recording Icon" width="68" /> | <img src="assets/icon_pause_preview_128.png" alt="Paused Icon" width="68" /> |
 | Obsidian + Ruby Core | Glowing Ruby Rim + Core | Muted Graphite + Pause Bars |
 
-For full color tokens, synchronization invariants, and all 21 module specs, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+For full color tokens, synchronization invariants, and all 22 module specs, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -164,7 +165,7 @@ We explicitly distinguish **live-verified hardware** from **implemented but not 
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ Verified Live | Tested on Windows 11 Pro 26H2 (Build 26300) |
 | **OS** | Windows 10 (1809–22H2) | 🧪 Implemented / Unverified on HW | Build checks & API fallbacks implemented; physical Win10 host untested |
-| **Arch** | x64 (`x86_64`) & x86 (`i686`) | ✅ Verified Live | CI + 20/20 unit tests on both targets; x64 5/5 HW E2E; x86 live HEVC capture |
+| **Arch** | x64 (`x86_64`) & x86 (`i686`) | ✅ Verified Live | CI + 24/24 unit tests on both targets; x64 7/7 live E2E (6 HW + 1 WinHTTP); x86 live HEVC capture |
 | **Arch** | ARM64 (`aarch64`) | ⚠️ Unverified | Runs under Win11 x64 emulation; native ARM64 build untested |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ Verified Live | Verified H.264 / HEVC / AV1 HW capture on Radeon RX 9070 XT |
 | **GPU** | NVIDIA (NVENC) & Intel (QSV) | 🧪 Implemented / Unverified on HW | PCI ID & MFT vendor selection implemented & unit-tested; physical HW untested |
@@ -189,7 +190,7 @@ Prerequisites: **Rust (stable, edition 2021)** + **Visual Studio Build Tools (Wi
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# Run 20 hardware-independent unit tests / 5 live hardware E2E tests
+# Run 24 hardware-independent unit tests / 7 live HW + WinHTTP E2E tests
 cargo test
 cargo test -- --ignored --test-threads=1
 

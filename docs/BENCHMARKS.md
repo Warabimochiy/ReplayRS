@@ -1,6 +1,6 @@
 # ReplayRS Benchmarks & Optimization Log
 
-This document records all live hardware measurements collected during the development of **ReplayRS v2.0.0**, including direct head-to-head comparisons against conventional instant replay (`AMDRSServ`) and the version-by-version optimization progression.
+This document records all live hardware measurements collected during the development of **ReplayRS v2.0.0 – v2.1.1**, including direct head-to-head comparisons against conventional instant replay (`AMDRSServ`) and the version-by-version CPU, GPU/VCN, and frame-pacing optimization progression.
 
 ---
 
@@ -60,15 +60,29 @@ Measured under identical `360 s @ 30 Mbps` buffering conditions:
 | **Snapshot Slice (360 s worst case)** | Deep clone (`~1.35 GB` `memcpy` + lock stall) | **`Arc<[u8]>` zero-copy (`< 1 ms` lock hold, `~0 MB` RAM spike)** | **Zero-copy + FastStart passthrough** |
 | **x64 Binary Size (`ReplayRS.exe`)** | `5,468,160 B` | **`5,437,952 B`** | **`-30.2 KB`** |
 | **x86 Binary Size (`ReplayRS.exe`)** | — | **`5,359,616 B`** | `/LARGEADDRESSAWARE` + `768 MB` ring cap |
-| **Universal Installer (`ReplayRS-Setup.exe`)** | — | **`5.62 MB`** | Both x64 & x86 binaries (LZMA2/ultra64) |
+| **Universal Installer (`ReplayRS-Setup.exe`)** | — | **`5.54 MiB`** (CI MSVC `v2.1.x`) | Both x64 & x86 binaries (LZMA2/ultra64) |
+
+### C. `v2.0.0` → `v2.1.1` GPU/VCN, Frame-Pacing & Audio Hardening
+
+Measured on the exact same `2560×1440 @ 60 fps` HEVC `30 Mbps` / RX 9070 XT testbed (including a live 6-minute `Muse Dash` gameplay capture):
+
+| Metric | `v2.0.0` | `v2.1.1` | Improvement |
+| --- | :---: | :---: | :---: |
+| **Active 1440p60 HEVC `Video Codec Engine`** | `37.98%` (Max `38.88%`) | **`12.9% – 13.2%`** | **`-66%` VCN load** |
+| **Active 1440p60 H.264 `Video Codec Engine`** | `~39%` | **`16.9% – 17.6%`** | **`-55%` VCN load** |
+| **Static Idle Desktop (5 s+) `Video Codec Engine`** | `37.98%` (Max `38.88%`) | **`0.72% – 1.34%`** | **`-97%` idle GPU load** |
+| **`3D` Engine Utilization (Active 1440p60)** | `0.52%` | **`0.01%`** | **`-98%` 3D overhead** |
+| **6-Min Gameplay Clip MP4 `stts` Entries** | `20,951` (jitter `10.5–23.0 ms`) | **`1` entry (`21,640 × 16.667 ms`)** | **Exact `60.0000 fps` CFR grid** |
+| **6-Min Gameplay Clip Peak IDR Keyframe** | `2,156 KB` (`v2.0.2` pre-VBV) | **`1,355 KB`** (`avg 623 KB`) | **`-37%` peak decoder spike** |
+| **Audio Underrun Protection** | `0 ms` cushion (`2048 mod 480`) | **`20 ms` pre-buffer cushion + sync AAC init** | **Eliminates periodic underrun clicks** |
 
 ---
 
 ## 4. Key Architectural Levers Behind These Numbers
 
-1. **Zero-Copy VRAM Pipeline**: Frames travel `DXGI / WGC → D3D11 VideoProcessor (NV12 Pool) → Async HW MFT` without ever touching CPU RAM, synchronized by lock-free `IMFTrackedSample` / `SlotLease` callbacks.
-2. **High-Resolution Waitable Timers**: `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` replaces spin loops while keeping 60–120 fps pacing tight.
-3. **AAC-Aligned WASAPI Chunking**: Capturing `2048` stereo frames (`42.67 ms` @ 48 kHz = exact `2×` AAC-LC 1024-frame blocks) halves thread wakeups, COM calls, and mutex contention compared to 20 ms buffers.
-4. **`Arc<[u8]>` Zero-Copy Ring Snapshots**: Saving a 360 s / 30 Mbps clip clones only reference-counted slice handles (`< 1 ms` mutex hold, `~0 MB` transient RAM spike) instead of copying up to `~1.35 GB` of bitstream bytes.
-5. **Process Isolation & Adaptive UI Repaint**: The `--settings` child process uses zero-copy memory-mapped Windows system fonts (`-32%` to `-57%` Working Set), skips redraws when audio/metrics are silent (`0.000%` idle CPU), and releases **100% of UI memory (`0 MB`)** when closed.
-6. **Zero-Extra-GPU-Cost Live Recording**: Manual live recording taps the already-running replay encoder via a bounded `SyncSender<LivePacket>`, avoiding a second GPU encode session.
+1. **Zero-Copy VRAM Pipeline**: Frames travel `DXGI / WGC → D3D11 VideoProcessor (OPTIMAL_SPEED, NV12 Pool) → Async HW MFT` without ever touching CPU RAM, synchronized by lock-free `IMFTrackedSample` / `SlotLease` callbacks.
+2. **Low-Overhead HW Encoder Presets & VBV Smoothing**: Sets `CODECAPI_AVEncCommonQualityVsSpeed = 0` (Speed preset), `CODECAPI_AVEncMPVDefaultBPictureCount = 0` (IPPP), `CODECAPI_AVLowLatencyMode = true`, and a 1.0 s VBV buffer (`CODECAPI_AVEncCommonBufferSize`), cutting active 1440p60 VCN load by ~66% and smoothing single-IDR spikes.
+3. **Exact Rational Frame-Grid PTS + `AcquireNextFrame(2)` + Safe 5 s Idle VFR**: Anchors video PTS to `(frame_idx * 10_000_000) / fps` locked to the WASAPI audio epoch (collapsing thousands of jittery `stts` entries to `1` uniform `16.667 ms` entry), uses a 2 ms active acquire timeout to avoid VSync near-miss duplicates, and drops to 2 fps keepalive only after 5 continuous seconds of a 100% static screen (`~0.7–1.3%` idle GPU).
+4. **AAC-Aligned WASAPI Chunking + 20 ms Jitter Cushion**: Capturing `2048` stereo frames (`42.67 ms` @ 48 kHz = exact `2×` AAC-LC 1024-frame blocks) with a 20 ms pre-buffer cushion halves thread wakeups while preventing 10 ms WASAPI cadence underruns.
+5. **`Arc<[u8]>` Zero-Copy Ring Snapshots**: Saving a 360 s / 30 Mbps clip clones only reference-counted slice handles (`< 1 ms` mutex hold, `~0 MB` transient RAM spike) instead of copying up to `~1.35 GB` of bitstream bytes.
+6. **Process Isolation, Adaptive UI Repaint & Zero-Extra-GPU Live Recording**: The `--settings` child process uses zero-copy mmap Windows fonts (`-32%` to `-57%` Working Set), skips redraws when silent (`0.000%` idle CPU), releases `0 MB` when closed, and manual live recording taps the active replay encoder via `SyncSender<LivePacket>`.

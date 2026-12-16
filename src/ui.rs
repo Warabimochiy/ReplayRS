@@ -651,14 +651,19 @@ impl SettingsApp {
         if self.update_checking {
             return;
         }
-        self.update_checking = true;
-        self.update_error = None;
         let (tx, rx) = std::sync::mpsc::channel();
-        self.update_check_rx = Some(rx);
-        std::thread::spawn(move || {
-            let outcome = updater::check_latest_release();
-            let _ = tx.send(outcome);
-        });
+        if std::thread::Builder::new()
+            .name("update_check".to_string())
+            .spawn(move || {
+                let outcome = updater::check_latest_release();
+                let _ = tx.send(outcome);
+            })
+            .is_ok()
+        {
+            self.update_checking = true;
+            self.update_error = None;
+            self.update_check_rx = Some(rx);
+        }
     }
 
     fn trigger_update_download(&mut self) {
@@ -669,17 +674,22 @@ impl SettingsApp {
             return;
         };
         let is_portable = self.is_portable;
-        self.update_error = None;
-        self.update_dl_done_msg = None;
-        self.update_dl_verifying = false;
-        self.update_dl_progress = Some((0, 1));
         let (tx, rx) = std::sync::mpsc::channel();
-        self.update_dl_rx = Some(rx);
-        std::thread::spawn(move || {
-            updater::download_and_launch_update(&info, is_portable, |ev| {
-                let _ = tx.send(ev);
-            });
-        });
+        if std::thread::Builder::new()
+            .name("update_download".to_string())
+            .spawn(move || {
+                updater::download_and_launch_update(&info, is_portable, |ev| {
+                    let _ = tx.send(ev);
+                });
+            })
+            .is_ok()
+        {
+            self.update_error = None;
+            self.update_dl_done_msg = None;
+            self.update_dl_verifying = false;
+            self.update_dl_progress = Some((0, 1));
+            self.update_dl_rx = Some(rx);
+        }
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -884,77 +894,107 @@ impl eframe::App for SettingsApp {
         }
 
         if let Some(ref rx) = self.region_rx {
-            if let Ok(picked) = rx.try_recv() {
-                self.region_rx = None;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                if let Some(reg) = picked {
-                    self.cfg.capture_target = CaptureTargetMode::Region;
-                    self.cfg.monitor_index = reg.monitor_index;
-                    self.cfg.region_x = reg.x;
-                    self.cfg.region_y = reg.y;
-                    self.cfg.region_width = reg.width;
-                    self.cfg.region_height = reg.height;
-                    self.set_toast(format!("{}×{} px", reg.width, reg.height), false);
-                } else {
-                    self.set_toast(i18n::strings(self.lang()).toast_region_cancelled, false);
+            match rx.try_recv() {
+                Ok(picked) => {
+                    self.region_rx = None;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if let Some(reg) = picked {
+                        self.cfg.capture_target = CaptureTargetMode::Region;
+                        self.cfg.monitor_index = reg.monitor_index;
+                        self.cfg.region_x = reg.x;
+                        self.cfg.region_y = reg.y;
+                        self.cfg.region_width = reg.width;
+                        self.cfg.region_height = reg.height;
+                        self.set_toast(format!("{}×{} px", reg.width, reg.height), false);
+                    } else {
+                        self.set_toast(i18n::strings(self.lang()).toast_region_cancelled, false);
+                    }
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.region_rx = None;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
 
         if let Some(ref rx) = self.clips_rx {
-            if let Ok(clips) = rx.try_recv() {
-                self.clips_rx = None;
-                self.recent_clips = clips;
+            match rx.try_recv() {
+                Ok(clips) => {
+                    self.clips_rx = None;
+                    self.recent_clips = clips;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.clips_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
 
         if let Some(ref rx) = self.update_check_rx {
-            if let Ok(outcome) = rx.try_recv() {
-                self.update_check_rx = None;
-                self.update_checking = false;
-                match outcome {
-                    UpdateCheckOutcome::UpToDate(info) | UpdateCheckOutcome::UpdateAvailable(info) => {
-                        self.update_info = Some(info);
-                        self.update_error = None;
-                    }
-                    UpdateCheckOutcome::Failed(err) => {
-                        self.update_error = Some(err);
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.update_check_rx = None;
+                    self.update_checking = false;
+                    match outcome {
+                        UpdateCheckOutcome::UpToDate(info)
+                        | UpdateCheckOutcome::UpdateAvailable(info) => {
+                            self.update_info = Some(info);
+                            self.update_error = None;
+                        }
+                        UpdateCheckOutcome::Failed(err) => {
+                            self.update_error = Some(err);
+                        }
                     }
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_check_rx = None;
+                    self.update_checking = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
 
         if let Some(rx) = self.update_dl_rx.take() {
             let mut keep_rx = true;
             let tr = i18n::strings(self.lang());
-            while let Ok(ev) = rx.try_recv() {
-                match ev {
-                    UpdateDownloadEvent::Progress { downloaded, total } => {
-                        self.update_dl_progress = Some((downloaded, total));
-                        self.update_dl_verifying = false;
-                    }
-                    UpdateDownloadEvent::Verifying => {
-                        self.update_dl_verifying = true;
-                    }
-                    UpdateDownloadEvent::Launched { is_portable } => {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => match ev {
+                        UpdateDownloadEvent::Progress { downloaded, total } => {
+                            self.update_dl_progress = Some((downloaded, total));
+                            self.update_dl_verifying = false;
+                        }
+                        UpdateDownloadEvent::Verifying => {
+                            self.update_dl_verifying = true;
+                        }
+                        UpdateDownloadEvent::Launched { is_portable } => {
+                            self.update_dl_progress = None;
+                            self.update_dl_verifying = false;
+                            let msg = if is_portable {
+                                tr.upd_status_launched_portable
+                            } else {
+                                tr.upd_status_launched_installer
+                            };
+                            self.update_dl_done_msg = Some(msg.to_string());
+                            self.set_toast(msg, false);
+                            keep_rx = false;
+                        }
+                        UpdateDownloadEvent::Failed(err) => {
+                            self.update_dl_progress = None;
+                            self.update_dl_verifying = false;
+                            self.update_error = Some(err.clone());
+                            self.set_toast(err, true);
+                            keep_rx = false;
+                        }
+                    },
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         self.update_dl_progress = None;
                         self.update_dl_verifying = false;
-                        let msg = if is_portable {
-                            tr.upd_status_launched_portable
-                        } else {
-                            tr.upd_status_launched_installer
-                        };
-                        self.update_dl_done_msg = Some(msg.to_string());
-                        self.set_toast(msg, false);
                         keep_rx = false;
-                    }
-                    UpdateDownloadEvent::Failed(err) => {
-                        self.update_dl_progress = None;
-                        self.update_dl_verifying = false;
-                        self.update_error = Some(err.clone());
-                        self.set_toast(err, true);
-                        keep_rx = false;
+                        break;
                     }
                 }
             }
@@ -977,12 +1017,17 @@ impl eframe::App for SettingsApp {
                     let _ = tray::notify_daemon_refresh_telemetry();
                 }
             }
-            if let Some(ref shm) = self.telemetry {
-                self.live = shm.read_snapshot();
-                if !self.live.last_saved.is_empty() && self.live.last_saved != self.last_seen_saved
-                {
-                    self.last_seen_saved = self.live.last_saved.clone();
-                    self.trigger_recent_clips_scan();
+            if self.daemon_running {
+                if let Some(ref shm) = self.telemetry {
+                    self.live = shm.read_snapshot();
+                    if !self.live.last_saved.is_empty()
+                        && self.live.last_saved != self.last_seen_saved
+                    {
+                        self.last_seen_saved = self.live.last_saved.clone();
+                        self.trigger_recent_clips_scan();
+                    }
+                } else {
+                    self.live = TelemetrySnapshot::default();
                 }
             } else {
                 self.live = TelemetrySnapshot::default();
@@ -1621,55 +1666,16 @@ impl SettingsApp {
                     .inner_margin(Margin::symmetric(14.0, 10.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(semibold_text(
-                                    &format!(
-                                        "{}  (v{} → {})",
-                                        tr.upd_banner_title,
-                                        updater::CURRENT_VERSION,
-                                        info.tag_name
-                                    ),
-                                    12.5,
-                                    TEXT_PRIMARY,
-                                ));
-                                if let Some(ref info) = self.update_info {
-                if info.is_newer && !info.notes_preview.is_empty() {
-                    ui.add_space(6.0);
-                    egui::Frame::none()
-                        .fill(BG_WELL)
-                        .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::symmetric(10.0, 8.0))
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(&info.notes_preview)
-                                    .size(11.0)
-                                    .color(TEXT_SECONDARY),
-                            );
-                        });
-                }
-            }
-
-            if let Some((dl, tot)) = self.update_dl_progress {
-                                    let msg = if self.update_dl_verifying {
-                                        tr.upd_status_verifying.to_string()
-                                    } else {
-                                        format!(
-                                            "{}  {:.1} / {:.1} MB",
-                                            tr.upd_status_downloading,
-                                            dl as f64 / (1024.0 * 1024.0),
-                                            tot.max(1) as f64 / (1024.0 * 1024.0)
-                                        )
-                                    };
-                                    ui.label(mono_text(&msg, 11.0, ACCENT_BLUE));
-                                } else if let Some(ref done) = self.update_dl_done_msg {
-                                    ui.label(
-                                        egui::RichText::new(done)
-                                            .size(11.0)
-                                            .color(ACCENT_GREEN),
-                                    );
-                                }
-                            });
+                            ui.label(semibold_text(
+                                &format!(
+                                    "{}  (v{} → {})",
+                                    tr.upd_banner_title,
+                                    updater::CURRENT_VERSION,
+                                    info.tag_name
+                                ),
+                                12.5,
+                                TEXT_PRIMARY,
+                            ));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -1696,6 +1702,33 @@ impl SettingsApp {
                                 },
                             );
                         });
+                        if let Some((dl, tot)) = self.update_dl_progress {
+                            ui.add_space(6.0);
+                            let msg = if self.update_dl_verifying {
+                                tr.upd_status_verifying.to_string()
+                            } else {
+                                format!(
+                                    "{}  {:.1} / {:.1} MB",
+                                    tr.upd_status_downloading,
+                                    dl as f64 / (1024.0 * 1024.0),
+                                    tot.max(1) as f64 / (1024.0 * 1024.0)
+                                )
+                            };
+                            ui.label(mono_text(&msg, 11.0, ACCENT_BLUE));
+                            let frac = (dl as f32 / tot.max(1) as f32).clamp(0.0, 1.0);
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_height(5.0)
+                                    .fill(ACCENT_BLUE),
+                            );
+                        } else if let Some(ref done) = self.update_dl_done_msg {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(done)
+                                    .size(11.0)
+                                    .color(ACCENT_GREEN),
+                            );
+                        }
                     });
                 ui.add_space(12.0);
             }

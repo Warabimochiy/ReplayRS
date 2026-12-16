@@ -189,11 +189,14 @@ impl HardwareVideoEncoder {
                                 }
                             }
                             let _ = init_tx.send(Ok(inited.info.clone()));
+                            let default_frame_dur_100ns: i64 =
+                                (10_000_000u64 / opts.fps.max(1) as u64) as i64;
                             if inited.is_async {
                                 run_async_hw_encoder_loop(
                                     &inited.mft,
                                     opts.width,
                                     opts.height,
+                                    default_frame_dur_100ns,
                                     inited.info.codec,
                                     rx,
                                     &stop_clone,
@@ -208,6 +211,7 @@ impl HardwareVideoEncoder {
                                     &ctx,
                                     opts.width,
                                     opts.height,
+                                    default_frame_dur_100ns,
                                     inited.info.codec,
                                     rx,
                                     &stop_clone,
@@ -828,6 +832,7 @@ unsafe fn run_async_hw_encoder_loop(
     mft: &IMFTransform,
     width: u32,
     height: u32,
+    default_frame_dur_100ns: i64,
     codec: VideoCodec,
     rx: Receiver<GpuVideoFrame>,
     stop: &AtomicBool,
@@ -946,6 +951,7 @@ unsafe fn run_async_hw_encoder_loop(
             drain_one_output(
                 mft,
                 codec,
+                default_frame_dur_100ns,
                 provides_samples,
                 &cached_out_sample,
                 ring,
@@ -966,6 +972,7 @@ unsafe fn run_sync_sw_encoder_loop(
     context: &ID3D11DeviceContext,
     width: u32,
     height: u32,
+    default_frame_dur_100ns: i64,
     codec: VideoCodec,
     rx: Receiver<GpuVideoFrame>,
     stop: &AtomicBool,
@@ -1043,6 +1050,7 @@ unsafe fn run_sync_sw_encoder_loop(
         // Release GPU pool slot immediately after staging copy finishes
         drop(frame.tracked);
 
+        let mut copied_ok = false;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         if context
             .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
@@ -1075,9 +1083,11 @@ unsafe fn run_sync_sw_encoder_loop(
                 }
                 let _ = in_buf.Unlock();
                 let _ = in_buf.SetCurrentLength(nv12_bytes);
+                copied_ok = true;
             }
             context.Unmap(&staging, 0);
-        } else {
+        }
+        if !copied_ok {
             continue;
         }
 
@@ -1091,6 +1101,7 @@ unsafe fn run_sync_sw_encoder_loop(
                 while drain_one_output(
                     mft,
                     codec,
+                    default_frame_dur_100ns,
                     provides_samples,
                     &cached_out_sample,
                     ring,
@@ -1105,6 +1116,7 @@ unsafe fn run_sync_sw_encoder_loop(
             while drain_one_output(
                 mft,
                 codec,
+                default_frame_dur_100ns,
                 provides_samples,
                 &cached_out_sample,
                 ring,
@@ -1119,6 +1131,7 @@ unsafe fn run_sync_sw_encoder_loop(
         if !drain_one_output(
             mft,
             codec,
+            default_frame_dur_100ns,
             provides_samples,
             &cached_out_sample,
             ring,
@@ -1182,6 +1195,7 @@ unsafe fn make_dxgi_tracked_sample(
 unsafe fn drain_one_output(
     mft: &IMFTransform,
     codec: VideoCodec,
+    default_frame_dur_100ns: i64,
     provides_samples: bool,
     cached_out_sample: &Option<IMFSample>,
     ring: &Arc<Mutex<ReplayRingBuffer>>,
@@ -1226,7 +1240,9 @@ unsafe fn drain_one_output(
                                 let bytes: Arc<[u8]> =
                                     Arc::from(std::slice::from_raw_parts(ptr, cur_len as usize));
                                 let pts = sample.GetSampleTime().unwrap_or(0);
-                                let dur = sample.GetSampleDuration().unwrap_or(166_667);
+                                let dur = sample
+                                    .GetSampleDuration()
+                                    .unwrap_or(default_frame_dur_100ns);
                                 let clean_pt = sample
                                     .GetUINT32(&MFSampleExtension_CleanPoint)
                                     .unwrap_or(0)

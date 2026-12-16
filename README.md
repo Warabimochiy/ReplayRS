@@ -29,33 +29,34 @@
 キャプチャ〜NV12 変換〜HW エンコードを GPU メモリ（VRAM）上でゼロコピー完結させ、符号化ビットストリームのみを `Arc<[u8]>` RAM リングバッファに保持。設定 UI は別プロセスへ完全分離しているため、UI 終了時の常駐 CPU は **0.214%**（同一 PC 上の AMD Adrenalin `AMDRSServ` 比で **約 16 倍軽量**）に抑えています。
 
 <div align="center">
-  <img src="assets/benchmark_ja.svg" alt="ReplayRS v2.0.0 vs AMDRSServ パフォーマンス比較チャート" width="100%" />
+  <img src="assets/benchmark_ja.svg" alt="ReplayRS v2.1.1 vs AMDRSServ パフォーマンス比較チャート" width="100%" />
 </div>
 
 > **測定環境（同一 PC・10 秒間プロファイリング）**: Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / Dual DisplayPort (`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` 縦画面)  
 > **録画プロファイル**: `2560×1440@60fps`・HEVC `30 Mbps`・`1 秒` GOP・`360 秒` RAM バッファ・システム音声 ON
 
-| 計測項目 | 従来 (`AMDRSServ`) | `ReplayRS v2.0.0` (UI クローズ) | `ReplayRS v2.0.0` (UI 表示・無音) |
+| 計測項目 | 従来 (`AMDRSServ`) | `ReplayRS v2.1.1` (UI クローズ) | `ReplayRS v2.1.1` (UI 表示・無音) |
 | --- | :---: | :---: | :---: |
 | **常駐デーモン CPU（1 コア換算）** | `~55.6%` | **`3.42%`**（約 16 倍軽量） | `5.43%` |
 | **常駐デーモン CPU（全 16 スレッド）** | `~3.5%` | **`0.214%`** | `0.339%` |
+| **GPU `Video Codec Engine`（1440p60 HEVC）** | — | **`12.9–13.2%`**（アクティブ） / **`0.72–1.34%`**（5 秒静止時） | `v2.0.0` (`38.9%`) 比 **-66% 〜 -97%** |
+| **GPU `3D` エンジン使用率** | — | **`0.01%`**（アクティブ録画時） | `v2.0.0` (`0.52%`) 比 **-98%** |
+| **6 分間実機録画 MP4 フレーム間隔 (`stts`)** | — | **`16.667 ms` 固定（`stts` 1 エントリ・`60.0000 fps`）** | 21,640 フレーム中 `>17 ms` ギャップ **0 件** |
 | **アイドル時 SSD 書き込み（10 秒）** | — | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
 | **設定 UI CPU / Working Set** | — | **`0.000%` / `0 MB`**（未起動） | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
-| **常駐ハンドル数** | — | — | **`1,333`**（旧版比 `-63`） |
 
 <details>
-<summary><strong>バージョン別の最適化推移を見る（プロトタイプ → v1.0 → 旧版 → v2.0.0）</strong></summary>
+<summary><strong>バージョン別の最適化推移を見る（プロトタイプ → v1.0 → v2.0.0 → v2.1.1）</strong></summary>
 
-| 項目 | 従来 / 旧バージョン | `ReplayRS v2.0.0` | 改善幅 |
+| 項目 | 従来 / 旧バージョン | `ReplayRS v2.1.1` | 改善幅 |
 | --- | :---: | :---: | :---: |
-| キャプチャ常駐 CPU（スピンループ試作 → `v1.0` → `v2.0.0`） | `~20%` (1C) → `7.20%` (`0.45%` 全) | **`3.42%`** (`0.214%` 全) | **`v1.0` 比 `-52.4%`** |
-| アイドル時ディスク書き込み（`v1.0` 初期 → `v2.0.0`） | `5 ops / 5 s`（ステータス書込） | **`0 ops / 0 B`** | **書き込み完全ゼロ化** |
-| 常駐デーモン CPU（旧 `AmdReplayRS` UI 表示無音 → `v2.0.0`） | `0.405%` (`6.48%` 1C) | **`0.339%`** (`5.43%` 1C) | **`-16.3%`** |
-| 常駐ハンドル数（旧 `AmdReplayRS` → `v2.0.0`） | `1,396` | **`1,333`** | **`-63` ハンドル** |
-| 設定 UI アイドル CPU（適応リペイント前 → `v2.0.0`） | `~9.3%` (1C) | **`0.000%`** (`0.0000s / 10s`) | **アイドル再描画ゼロ** |
-| 設定 UI Working Set（ゼロコピー mmap フォント導入） | JA `144.3 MB` / ZH-CN `212.7 MB` | **JA `88.7–98.0 MB`** / **ZH-CN `91.1 MB`** | **JA `-32.1%` / ZH-CN `-57.2%`** |
+| キャプチャ常駐 CPU（スピンループ試作 → `v1.0` → `v2.1.1`） | `~20%` (1C) → `7.20%` (`0.45%` 全) | **`3.42%`** (`0.214%` 全) | **`v1.0` 比 `-52.4%`** |
+| アイドル時ディスク書き込み（`v1.0` 初期 → `v2.1.1`） | `5 ops / 5 s`（ステータス書込） | **`0 ops / 0 B`** | **書き込み完全ゼロ化** |
+| 1440p60 HEVC アクティブ / 静止時 VCN (`v2.0.0` → `v2.1.1`) | `38.0–38.9%`（常時） | **アクティブ `12.9–13.2%` / 5 秒静止 `0.72–1.34%`** | **`-66%` 〜 `-97%`** |
+| 6 分実機録画 `stts` エントリ数 (`v2.0.0` → `v2.1.1`) | `20,951` エントリ（`10.5–23.0 ms` 揺らぎ） | **`1` エントリ（`21,640 × 16.667 ms`）** | **有理数グリッド PTS でジッター 0** |
+| 設定 UI アイドル CPU / Working Set | `~9.3%` (1C) / JA `144.3 MB` · ZH `212.7 MB` | **`0.000%`** / **JA `88.7–98.0 MB`** · **ZH `91.1 MB`** | **アイドル再描画ゼロ / `-32%〜-57%`** |
 | 360 秒スナップショット保存（最悪ケース） | `~1.35 GB` deep-clone `memcpy` | **`Arc<[u8]>` ゼロコピー（`< 1 ms` ロック）** | **コピー＆スパイク撤廃** |
-| バイナリサイズ（x64 / x86 / インストーラー） | x64 `5,468,160 B` | **x64 `5,437,952 B`** / x86 `5,359,616 B` / Setup **`5.62 MB`** | **`-30.2 KB`** |
+| オーディオ 2048f チャンク保護 (`v2.0.0` → `v2.1.1`) | クッションなし（`2048 mod 480` アンダーラン） | **`20 ms` プリバッファ＋AAC 初期化同期** | **周期クリックノイズ解消** |
 
 全計測データと最適化の仕組みは [docs/BENCHMARKS.md](docs/BENCHMARKS.md) を参照してください。
 
@@ -66,14 +67,14 @@
 ## インストールとクイックスタート
 
 ### 1. インストーラー版（推奨）
-1. [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) から **`ReplayRS-Setup.exe`**（`v2.0.0`: `5.49 MiB`）をダウンロードして実行します。
+1. [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) から **`ReplayRS-Setup.exe`**（約 `5.54 MiB`）をダウンロードして実行します。
 2. 管理者権限不要で導入でき、OS に合わせて 64-bit / 32-bit バイナリを自動選択します。
 3. 起動後はシステムトレイに常駐し、トレイアイコンを **左クリック 1 回** で設定画面が開きます。
 
 ### 2. ポータブル版（レジストリ無変更）
 [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) のポータブル ZIP（`portable.txt` 同梱）を展開するか、`ReplayRS.exe` と同じフォルダに空ファイル **`portable.txt`** を置くだけで有効化されます。設定 (`config.toml`) と診断ログ (`diagnostic.log`) が同フォルダに完結し、Windows レジストリを一切変更しません。
 
-> **ランタイム / サイズ補足**: GitHub Releases の公式ビルド（Windows MSVC）は `VCRUNTIME140.dll` を動的リンクするため、未導入のクリーン環境では [Microsoft Visual C++ 再頒布可能パッケージ (2015–2022)](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) が必要です。`v2.0.0` インストーラーの実サイズは `5.49 MiB`（`5,753,861 B`）で、上記ベンチマーク表・SVG の `5.62 MB` はローカル `llvm-mingw` 計測ビルド値です。
+> **ランタイム / 自動アップデート補足**: GitHub Releases の公式ビルド（Windows MSVC）は `VCRUNTIME140.dll` を動的リンクするため、未導入のクリーン環境では [Microsoft Visual C++ 再頒布可能パッケージ (2015–2022)](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) が必要です。`v2.1.0` 以降はアプリ内（詳細設定 → システム ＆ 診断）からワンクリックで最新版の確認・SHA-256 検証付き更新が可能です。
 
 ### デフォルトホットキー
 - **`Ctrl + Shift + F10`**: インスタントリプレイを即座に保存
@@ -86,10 +87,10 @@
 | カテゴリ | 主な機能 |
 | --- | --- |
 | **キャプチャ** | モニター全体 (`DXGI` + Hybrid GPU 時 `WGC` 自動フォールバック) · 特定ウィンドウ (`WGC` 枠なし/再アタッチ) · マルチモニター対応ドラッグ範囲指定 (`Region`) · ハードウェア HDR→SDR トーンマッピング · `15–120 fps` |
-| **エンコード & バッファ** | **AV1 / HEVC / H.264** · マルチベンダー HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · 自動コーデック＆CPU ソフトウェアフォールバック · `5–600 秒` RAM リングバッファ（32-bit x86 は `768 MB` 保護＋LAA） |
-| **オーディオ** | イベント駆動 **WASAPI**（システム音＋マイク同時収録） · 48 kHz / 2048 フレーム AAC 整合 · 既定デバイス自動追従 (`IMMNotificationClient`) · BT HFP / 5.1・7.1 向け内蔵リサンプラー · 1 トラック統合 / 2 トラック分離 AAC-LC |
+| **エンコード & バッファ** | **AV1 / HEVC / H.264** · マルチベンダー HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · 低負荷 Speed/B=0/VBV プリセット · **静止時スマート VFR（5 秒無変化で自動省電力）** · 有理数グリッド `60.000 fps` ペーシング · 自動コーデック＆CPU フォールバック · `5–600 秒` RAM バッファ（x86 `768 MB` 保護＋LAA） |
+| **オーディオ** | イベント駆動 **WASAPI**（システム音＋マイク同時収録） · 48 kHz / 2048f AAC 整合＋**20 ms ジッタークッション** · 既定デバイス自動追従 (`IMMNotificationClient`) · BT HFP / 5.1・7.1 リサンプラー · 1 トラック統合 / 2 トラック分離 AAC-LC |
 | **保存 & 手動録画** | 再エンコードなしのパススルー MP4 書き出し · **Web/SNS FastStart** (`moov` 前方配置＋`stco`/`co64` 補正) · アプリ別自動フォルダ整理 · 空き容量事前チェック · 二重エンコードなしのライブ手動録画 |
-| **UI・HUD・トレイ・音** | Apple HIG × Fluent 2 × Linear 思想の 7 ページ設定 UI (`Ctrl+K` 多言語検索・バッファ破棄なしライブ反映) · Direct2D Acrylic 通知 HUD & `● REC` ピル（録画映り込み防止デフォルト ON） · 3 状態トレイ自動復旧 · 合成音「Velvet Double Tap」 |
+| **UI・HUD・トレイ・更新** | Apple HIG × Fluent 2 × Linear 思想の 7 ページ設定 UI (`Ctrl+K` 多言語検索・ライブ反映) · **アプリ内バージョン表示＆WinHTTP＋SHA-256 自動アップデート** · Direct2D Acrylic 通知 HUD & `● REC` ピル（録画映り込み防止デフォルト ON） · 3 状態トレイ自動復旧 · 合成音「Velvet Double Tap」 |
 | **多言語 & 移行** | **4 言語ランタイム即時切替** (`Auto` / `JA` / `EN` / `ZH-CN` / `KO`) · ポータブルモード · 旧 `AmdReplayRS` からの設定＆自動起動の透過マイグレーション |
 
 <details>
@@ -112,7 +113,7 @@
 
 - **DLL インジェクション 0 / API フック 0**: ゲームプロセスへのオーバーレイ注入や DirectX `Present()` フックを一切行いません。映像取得は Windows コンポジタ標準の `DXGI Desktop Duplication` / `WGC`、音声取得は `WASAPI` のみを使用します。
 - **ゲームメモリ読み取り 0 / カーネルドライバ 0**: アプリ別フォルダ自動整理では `GetForegroundWindow` と最小権限 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW` による実行ファイル名取得のみを行い、保護プロセスで拒否された場合は安全に `"Desktop"` へフォールバックします（`PROCESS_VM_READ` 等は一切要求しません）。
-- **完全オフライン・テレメトリ 0**: `Cargo.toml` に HTTP / ネットワーク / 解析系クレートを一切含まず、外部通信を行いません。
+- **テレメトリ 0・外部 HTTP クレート 0**: 解析・利用状況の送信は一切行いません。唯一の外部通信は任意（オプトアウト可能）な最新版確認・公式 GitHub Releases 取得のみで、Windows 標準 **WinHTTP（TLS 1.3・HTTPS 専用リダイレクト）＋フェイルクローズ SHA-256 検証** により完結します。設定画面で「起動時に最新版を自動確認」を OFF にすれば 100% オフラインで動作します。
 - **録画映り込み防止（デフォルト ON）**: 設定ウィンドウ・通知 HUD・`● REC` ピルすべてに `WDA_EXCLUDEFROMCAPTURE` を適用し、録画や画面共有に映り込みません。
 
 ---
@@ -149,7 +150,7 @@ flowchart TB
 | <img src="assets/app_preview_256.png" alt="Active Icon" width="68" /> | <img src="assets/icon_rec_preview_128.png" alt="Live Recording Icon" width="68" /> | <img src="assets/icon_pause_preview_128.png" alt="Paused Icon" width="68" /> |
 | オブシディアン＋ルビーコア | ルビー発光リム＋強調コア | ミュートグラファイト＋一時停止バー |
 
-カラーパレットや全 21 モジュールの詳細設計は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を参照してください。
+カラーパレットや全 22 モジュールの詳細設計は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を参照してください。
 
 ---
 
@@ -164,7 +165,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ 実機検証済 | Windows 11 Pro 26H2 (Build 26300) で全機能・プロファイリング確認 |
 | **OS** | Windows 10 (1809–22H2) | 🧪 実装済・実機未検証 | Build 判定・API フォールバック実装済。実機 Win10 総合検証は未実施 |
-| **アーキテクチャ** | x64 (`x86_64`) & x86 (`i686`) | ✅ 実機検証済 | 両ターゲット CI ＆ ユニットテスト 20/20、x64 HW E2E 5/5、x86 実機 HEVC 録画確認 |
+| **アーキテクチャ** | x64 (`x86_64`) & x86 (`i686`) | ✅ 実機検証済 | 両ターゲット CI ＆ ユニットテスト 24/24、x64 実機 E2E 7/7（HW 6 + WinHTTP 1）、x86 実機 HEVC 録画確認 |
 | **アーキテクチャ** | ARM64 (`aarch64`) | ⚠️ 未検証 | Win11 ARM64 で x64 エミュレーション導入可。ネイティブビルド未検証 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 実機検証済 | Radeon RX 9070 XT で H.264 / HEVC / AV1 HW 録画・リプレイ確認 |
 | **GPU** | NVIDIA (NVENC) / Intel (QSV) | 🧪 実装済・実機未検証 | PCI ID (`0x10DE`/`0x8086`) ＆ MFT ベンダー選択は実装・テスト済。実機未検証 |
@@ -189,7 +190,7 @@ flowchart TB
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# ユニットテスト 20 件（ハードウェア非依存） / 実機 HW E2E テスト 5 件
+# ユニットテスト 24 件（ハードウェア非依存） / 実機 HW + WinHTTP E2E テスト 7 件
 cargo test
 cargo test -- --ignored --test-threads=1
 

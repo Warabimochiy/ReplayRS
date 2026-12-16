@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 390" width="860" height="390" role="img" aria-labelledby="title-zh-cn desc-zh-cn">
-  <title id="title-zh-cn">ReplayRS v2.0.0 性能基准对比</title>
-  <desc id="desc-zh-cn">AMDRSServ（单核等效约 55.6%）与 ReplayRS v2.0.0（单核等效 3.42%，总 CPU 0.214%）对比，以及 v2.0.0 优化成果。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 400" width="860" height="400" role="img" aria-labelledby="title-zh desc-zh">
+  <title id="title-zh">ReplayRS v2.1.1 性能与 GPU 负载对比</title>
+  <desc id="desc-zh">AMDRSServ 与 ReplayRS v2.1.1 的 CPU、GPU/VCN 与帧节奏实测对比。</desc>
   <defs>
     <linearGradient id="gradRed" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#FF453A" />
@@ -11,83 +11,71 @@
       <stop offset="100%" stop-color="#30D158" />
     </linearGradient>
     <style>
-      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", sans-serif; }
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif; }
       .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
     </style>
   </defs>
 
-  <!-- Outer Container -->
-  <rect x="0.5" y="0.5" width="859" height="389" rx="16" fill="#131316" stroke="#2A2A31" stroke-width="1" />
+  <rect x="0.5" y="0.5" width="859" height="399" rx="16" fill="#131316" stroke="#2A2A31" stroke-width="1" />
 
-  <!-- Header -->
-  <text x="28" y="40" class="sans" font-size="16" font-weight="700" fill="#F5F5F7">ReplayRS v2.0.0 — 与传统即时回放的实测性能对比</text>
-  <text x="28" y="60" class="sans" font-size="11" fill="#A1A1AA">Win 11 26H2 · Ryzen 7 5700X3D · RX 9070 XT · 1440p@60fps HEVC 30 Mbps · 360 秒 RAM · 系统声音开启</text>
+  <text x="28" y="40" class="sans" font-size="16" font-weight="700" fill="#F5F5F7">ReplayRS v2.1.1 — 实测性能与 GPU / 帧节奏优化</text>
+  <text x="28" y="60" class="sans" font-size="11" fill="#A1A1AA">Win 11 26H2 · Ryzen 7 5700X3D · RX 9070 XT · 1440p@60fps HEVC 30 Mbps · 360秒 RAM · 系统声音开启</text>
 
-  <!-- Callout Pill -->
-  <rect x="698" y="23" width="134" height="28" rx="14" fill="#10291B" stroke="#30D158" stroke-opacity="0.55" stroke-width="1" />
-  <text x="765" y="41" text-anchor="middle" class="sans" font-size="12" font-weight="700" fill="#30D158">CPU 占用约 1/16</text>
+  <rect x="648" y="23" width="184" height="28" rx="14" fill="#10291B" stroke="#30D158" stroke-opacity="0.55" stroke-width="1" />
+  <text x="740" y="41" text-anchor="middle" class="sans" font-size="11.5" font-weight="700" fill="#30D158">CPU 约1/16 · GPU -66~97%</text>
 
   <line x1="28" y1="76" x2="832" y2="76" stroke="#2A2A31" stroke-width="1" />
 
-  <!-- Left Card: CPU Comparison -->
-  <rect x="28" y="92" width="440" height="184" rx="12" fill="#1D1D22" stroke="#2A2A31" stroke-width="1" />
-  <text x="46" y="116" class="sans" font-size="12.5" font-weight="600" fill="#F5F5F7">常驻回放 CPU 负载（单核等效 · 越低越好）</text>
+  <rect x="28" y="92" width="414" height="190" rx="12" fill="#1D1D22" stroke="#2A2A31" stroke-width="1" />
+  <text x="46" y="116" class="sans" font-size="12.5" font-weight="600" fill="#F5F5F7">常驻回放 CPU 占用（单核等效 · 越低越佳）</text>
 
-  <!-- Bar 1: AMDRSServ -->
-  <text x="46" y="142" class="sans" font-size="11.5" fill="#A1A1AA">AMDRSServ（AMD Adrenalin）</text>
-  <text x="448" y="142" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#FF453A">~55.6% (1C) / ~3.5% total</text>
-  <rect x="46" y="150" width="402" height="12" rx="6" fill="#26262C" />
-  <rect x="46" y="150" width="372" height="12" rx="6" fill="url(#gradRed)" />
+  <text x="46" y="144" class="sans" font-size="11.5" fill="#A1A1AA">AMDRSServ（AMD Adrenalin）</text>
+  <text x="424" y="144" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#FF453A">~55.6% (1C) / ~3.5%</text>
+  <rect x="46" y="152" width="378" height="12" rx="6" fill="#26262C" />
+  <rect x="46" y="152" width="350" height="12" rx="6" fill="url(#gradRed)" />
 
-  <!-- Bar 2: ReplayRS v1.0 -->
-  <text x="46" y="186" class="sans" font-size="11.5" fill="#A1A1AA">ReplayRS v1.0</text>
-  <text x="448" y="186" text-anchor="end" class="mono" font-size="11" font-weight="600" fill="#FF9F0A">7.20% (1C) / 0.45% total</text>
-  <rect x="46" y="194" width="402" height="12" rx="6" fill="#26262C" />
-  <rect x="46" y="194" width="48" height="12" rx="6" fill="#FF9F0A" />
+  <text x="46" y="188" class="sans" font-size="11.5" fill="#A1A1AA">ReplayRS v1.0</text>
+  <text x="424" y="188" text-anchor="end" class="mono" font-size="11" font-weight="600" fill="#FF9F0A">7.20% (1C) / 0.45%</text>
+  <rect x="46" y="196" width="378" height="12" rx="6" fill="#26262C" />
+  <rect x="46" y="196" width="45" height="12" rx="6" fill="#FF9F0A" />
 
-  <!-- Bar 3: ReplayRS v2.0.0 -->
-  <text x="46" y="230" class="sans" font-size="11.5" font-weight="600" fill="#F5F5F7">ReplayRS v2.0.0（UI 关闭时）</text>
-  <text x="448" y="230" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#30D158">3.42% (1C) / 0.214% total</text>
-  <rect x="46" y="238" width="402" height="12" rx="6" fill="#26262C" />
-  <rect x="46" y="238" width="23" height="12" rx="6" fill="url(#gradGreen)" />
+  <text x="46" y="232" class="sans" font-size="11.5" font-weight="600" fill="#F5F5F7">ReplayRS v2.1.1（UI 关闭）</text>
+  <text x="424" y="232" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#30D158">3.42% (1C) / 0.214%</text>
+  <rect x="46" y="240" width="378" height="12" rx="6" fill="#26262C" />
+  <rect x="46" y="240" width="22" height="12" rx="6" fill="url(#gradGreen)" />
 
-  <text x="46" y="266" class="sans" font-size="10.5" fill="#71717A">较 v1.0 降低 52.4% · 较 AMDRSServ 轻量约 16 倍（同机 10 秒实测）</text>
+  <text x="46" y="270" class="sans" font-size="10.5" fill="#71717A">较 AMDRSServ 轻量约 16 倍 · 设置 UI 空闲 CPU 0.000%（关闭 0 MB）</text>
 
-  <!-- Right Card: v2.0.0 Engineering Gains -->
-  <rect x="484" y="92" width="348" height="184" rx="12" fill="#1D1D22" stroke="#2A2A31" stroke-width="1" />
-  <text x="502" y="116" class="sans" font-size="12.5" font-weight="600" fill="#F5F5F7">v2.0.0 核心优化成果</text>
+  <rect x="458" y="92" width="374" height="190" rx="12" fill="#1D1D22" stroke="#2A2A31" stroke-width="1" />
+  <text x="476" y="116" class="sans" font-size="12.5" font-weight="600" fill="#F5F5F7">v2.1.1 GPU 与录制流畅度优化成果</text>
 
-  <!-- Metric 1 -->
-  <text x="502" y="144" class="sans" font-size="11.5" fill="#A1A1AA">设置 UI 空闲 CPU</text>
-  <text x="814" y="144" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#30D158">~9.3% (1C) → 0.000%</text>
-  <text x="502" y="160" class="sans" font-size="10.5" fill="#71717A">自适应重绘 · 10 秒内 CPU 耗时 0.0000s</text>
-  <line x1="502" y1="173" x2="814" y2="173" stroke="#2A2A31" stroke-width="1" />
+  <text x="476" y="144" class="sans" font-size="11.5" fill="#A1A1AA">1440p60 HEVC 活跃 VCN</text>
+  <text x="814" y="144" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#30D158">38.9% → 12.9–13.2%</text>
+  <text x="476" y="160" class="sans" font-size="10.5" fill="#71717A">Speed 预设 + B=0 + OPTIMAL_SPEED（3D 0.01%）</text>
+  <line x1="476" y1="173" x2="814" y2="173" stroke="#2A2A31" stroke-width="1" />
 
-  <!-- Metric 2 -->
-  <text x="502" y="193" class="sans" font-size="11.5" fill="#A1A1AA">UI 工作集内存（JA / ZH-CN）</text>
-  <text x="814" y="193" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#0A84FF">-32.1% / -57.2%</text>
-  <text x="502" y="209" class="sans" font-size="10.5" fill="#71717A">打开时 88.7–98.0 MB · 关闭时完全释放至 0 MB</text>
-  <line x1="502" y1="222" x2="814" y2="222" stroke="#2A2A31" stroke-width="1" />
+  <text x="476" y="194" class="sans" font-size="11.5" fill="#A1A1AA">完全静止桌面 GPU (智能 VFR)</text>
+  <text x="814" y="194" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#0A84FF">38.9% → 0.72–1.34%</text>
+  <text x="476" y="210" class="sans" font-size="10.5" fill="#71717A">静止 5 秒后 2fps 待机 · 任意像素变化 &lt;16ms 恢复满帧</text>
+  <line x1="476" y1="223" x2="814" y2="223" stroke="#2A2A31" stroke-width="1" />
 
-  <!-- Metric 3 -->
-  <text x="502" y="242" class="sans" font-size="11.5" fill="#A1A1AA">快照切片（360 秒）</text>
-  <text x="814" y="242" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#30D158">&lt; 1 ms (Arc&lt;[u8]&gt;)</text>
-  <text x="502" y="258" class="sans" font-size="10.5" fill="#71717A">消除最高 ~1.35 GB memcpy 与锁等待</text>
+  <text x="476" y="244" class="sans" font-size="11.5" fill="#A1A1AA">6 分钟实机游戏录制 (stts)</text>
+  <text x="814" y="244" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#30D158">16.667 ms (stts=1)</text>
+  <text x="476" y="260" class="sans" font-size="10.5" fill="#71717A">21,640 帧严格 60.0000 fps · &gt;17ms 间隔 0 次</text>
 
-  <!-- Bottom KPI Strip (4 Cards) -->
-  <rect x="28" y="292" width="192" height="74" rx="12" fill="#1D1D22" stroke="#2A2A31" stroke-width="1" />
-  <text x="44" y="325" class="mono" font-size="19" font-weight="700" fill="#30D158">0 ops / 0 B</text>
-  <text x="44" y="348" class="sans" font-size="11" fill="#A1A1AA">空闲时 SSD 写入</text>
+  <rect x="28" y="298" width="192" height="76" rx="12" fill="#1D1D22" stroke="#2A2A31" stroke-width="1" />
+  <text x="44" y="331" class="mono" font-size="19" font-weight="700" fill="#30D158">0 ops / 0 B</text>
+  <text x="44" y="354" class="sans" font-size="11" fill="#A1A1AA">空闲时 SSD 写入</text>
 
-  <rect x="232" y="292" width="192" height="74" rx="12" fill="#1D1D22" stroke="#2A2A31" stroke-width="1" />
-  <text x="248" y="325" class="mono" font-size="19" font-weight="700" fill="#0A84FF">0 MB</text>
-  <text x="248" y="348" class="sans" font-size="11" fill="#A1A1AA">UI 关闭时内存占用</text>
+  <rect x="232" y="298" width="192" height="76" rx="12" fill="#1D1D22" stroke="#2A2A31" stroke-width="1" />
+  <text x="248" y="331" class="mono" font-size="19" font-weight="700" fill="#0A84FF">0.01%</text>
+  <text x="248" y="354" class="sans" font-size="11" fill="#A1A1AA">录制时 GPU 3D 负载</text>
 
-  <rect x="436" y="292" width="192" height="74" rx="12" fill="#1D1D22" stroke="#2A2A31" stroke-width="1" />
-  <text x="452" y="325" class="mono" font-size="19" font-weight="700" fill="#F5F5F7">5.62 MB</text>
-  <text x="452" y="348" class="sans" font-size="11" fill="#A1A1AA">x64 + x86 通用安装包</text>
+  <rect x="436" y="298" width="192" height="76" rx="12" fill="#1D1D22" stroke="#2A2A31" stroke-width="1" />
+  <text x="452" y="331" class="mono" font-size="19" font-weight="700" fill="#F5F5F7">5.54 MiB</text>
+  <text x="452" y="354" class="sans" font-size="11" fill="#A1A1AA">x64 + x86 通用安装包</text>
 
-  <rect x="640" y="292" width="192" height="74" rx="12" fill="#1D1D22" stroke="#2A2A31" stroke-width="1" />
-  <text x="656" y="325" class="sans" font-size="18" font-weight="700" fill="#30D158">零注入 · 零钩子</text>
-  <text x="656" y="348" class="sans" font-size="11" fill="#A1A1AA">仅用只读系统 API</text>
+  <rect x="640" y="298" width="192" height="76" rx="12" fill="#1D1D22" stroke="#2A2A31" stroke-width="1" />
+  <text x="656" y="331" class="sans" font-size="18" font-weight="700" fill="#30D158">零注入 / 零钩子</text>
+  <text x="656" y="354" class="sans" font-size="11" fill="#A1A1AA">只读 API 与 SHA-256 更新</text>
 </svg>

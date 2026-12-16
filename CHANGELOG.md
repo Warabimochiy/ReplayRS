@@ -2,6 +2,19 @@
 
 All notable changes to **ReplayRS** are documented in this file.
 
+## [2.1.1] - 2026-12-17
+
+Comprehensive security, audio-quality, 32-bit compatibility, and UI stability hardening release.
+
+### Security & Updater Hardening (`src/updater.rs`)
+- **Fail-Closed SHA-256 Verification & Streaming Hash**: Replaced full-file double-buffered SHA-256 with a streaming FIPS-180-4 hasher (~120 B RAM, zero extra disk read), enforced exact `Content-Length` completion checks, fixed blank/comment line handling in `SHA256SUMS.txt`, and failed closed (deleting the downloaded file) if checksum retrieval or matching fails.
+- **Path Traversal & Handle Lifetime Safety**: Strictly validates single-segment asset filenames, enforces `WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP` without ignoring errors, wraps WinHTTP handles in a child-first drop struct (`HttpsRequest`), fixes `explorer.exe /select` quoting via `raw_arg` for Portable ZIPs, and decodes UTF-16 surrogate pairs (emojis) in O(N) JSON string parsing.
+
+### Audio, Capture, Muxer & UI Reliability
+- **Audio Jitter Cushion & Startup Sync (`src/audio.rs`)**: Added a 20 ms stereo pre-buffer cushion (`PREBUF_CUSHION_SAMPLES`) to eliminate periodic 2.67 ms zero-fill underrun clicks between 10 ms WASAPI packets and 42.67 ms AAC chunks, and synchronized `AacEncoder::new` startup so live recordings started immediately after engine init never lose audio tracks.
+- **32-bit x86 >4 GB FastStart & Idle Audio Tail (`src/muxer.rs`, `src/ring_buffer.rs`)**: Fixed potential 32-bit `usize` truncation in `stream_copy_exact` and checked `moov` box arithmetic; extended snapshot audio tail window to `600 ms` so idle VFR never trims trailing audio.
+- **Pipeline, Config, Overlay & UI Polish (`src/engine.rs`, `src/video_enc.rs`, `src/config.rs`, `src/overlay.rs`, `src/tray.rs`, `src/ui.rs`)**: Detached `live_tap` cleanly on encoder recovery, fixed SW encoder fallback duration and `in_buf.Lock` error handling, guarded `NaN` volume config values and invalid `filename_prefix` characters, cached `is_portable_mode()` in `OnceLock`, replaced `TOAST_VISIBLE` flag with an atomic refcount, fixed `GetMessageW` `-1` loop check, fixed Overview update banner layout, handled disconnected UI worker channels cleanly, and cleared stale telemetry when the daemon is stopped.
+
 ## [2.1.0] - 2026-12-16
 
 Playback smoothness overhaul + built-in version display and automatic GitHub Releases updater.

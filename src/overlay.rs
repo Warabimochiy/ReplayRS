@@ -77,7 +77,7 @@ unsafe fn set_window_userdata(hwnd: HWND, val: isize) {
 }
 
 static OVERLAY_GEN: AtomicU64 = AtomicU64::new(0);
-static TOAST_VISIBLE: AtomicBool = AtomicBool::new(false);
+static TOAST_VISIBLE_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 const OVERLAY_CLASS: &str = "ReplayRS_AcrylicHudClass";
 const PILL_CLASS: &str = "ReplayRS_RecPillClass";
@@ -250,19 +250,28 @@ impl Drop for LiveRecPillHandle {
     }
 }
 
-struct ToastVisibleGuard(u64);
+struct ToastVisibleGuard;
 
 impl ToastVisibleGuard {
-    fn enter(my_gen: u64) -> Self {
-        TOAST_VISIBLE.store(true, Ordering::Release);
-        Self(my_gen)
+    fn enter(_my_gen: u64) -> Self {
+        TOAST_VISIBLE_COUNT.fetch_add(1, Ordering::AcqRel);
+        Self
     }
 }
 
 impl Drop for ToastVisibleGuard {
     fn drop(&mut self) {
-        if OVERLAY_GEN.load(Ordering::Relaxed) == self.0 {
-            TOAST_VISIBLE.store(false, Ordering::Release);
+        let mut cur = TOAST_VISIBLE_COUNT.load(Ordering::Acquire);
+        while cur > 0 {
+            match TOAST_VISIBLE_COUNT.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
         }
     }
 }
@@ -645,7 +654,7 @@ fn run_rec_pill_thread(
             }
         };
 
-        let (init_x, init_y) = base_pos(TOAST_VISIBLE.load(Ordering::Acquire));
+        let (init_x, init_y) = base_pos(TOAST_VISIBLE_COUNT.load(Ordering::Acquire) > 0);
 
         let ex_style =
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -683,7 +692,7 @@ fn run_rec_pill_thread(
 
         let started = Instant::now();
         let mut last_sec: u64 = u64::MAX;
-        let mut last_shifted = TOAST_VISIBLE.load(Ordering::Acquire);
+        let mut last_shifted = TOAST_VISIBLE_COUNT.load(Ordering::Acquire) > 0;
         let pill_renderer = RecPillD2dRenderer::new(scale, !acrylic_ok);
 
         if let Some(ref r) = pill_renderer {
@@ -697,7 +706,7 @@ fn run_rec_pill_thread(
         while !stop.load(Ordering::Relaxed) {
             pump_messages(hwnd, &mut msg);
 
-            let shifted = TOAST_VISIBLE.load(Ordering::Acquire);
+            let shifted = TOAST_VISIBLE_COUNT.load(Ordering::Acquire) > 0;
             if shifted != last_shifted {
                 last_shifted = shifted;
                 let (nx, ny) = base_pos(shifted);

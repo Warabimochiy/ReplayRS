@@ -1,6 +1,6 @@
 # ReplayRS Architecture & Module Reference
 
-This document details the internal architecture, zero-copy synchronization mechanisms, IPC design, and responsibilities of all 21 Rust source modules in `ReplayRS v2.0.0`.
+This document details the internal architecture, zero-copy synchronization mechanisms, IPC design, and responsibilities of all 22 Rust source modules in `ReplayRS v2.1.1`.
 
 ---
 
@@ -44,7 +44,8 @@ ReplayRingBuffer (`Arc<[u8]>`)
 ### Key Safety & Performance Invariants
 - **No GPU Surface Overwrite Races**: Every NV12 pool texture has an atomic reader counter (`Arc<AtomicU32>`). `VideoProcessorBlt` only writes to slots with `0` active readers, and Media Foundation's `IMFTrackedSample` invokes `TrackedSlotReleaser` lock-free as soon as the hardware MFT finishes reading a frame.
 - **RAII Frame Guards**: `DxgiFrameGuard` guarantees `IDXGIOutputDuplication::ReleaseFrame()` and `WgcFrameGuard` guarantees `Direct3D11CaptureFrame::Close()` on every return or error path.
-- **High-Resolution Frame Pacing**: `engine.rs` uses `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` with monotonic pause-compensated timestamps.
+- **Exact Rational Frame-Grid Pacing & Safe True-Idle VFR**: `engine.rs` uses `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` with rational grid PTS (`(frame_idx * 10_000_000) / fps`) locked to the pause-compensated WASAPI epoch, `AcquireNextFrame(2)` during active capture to prevent VSync near-miss duplicates, and optional Smart Idle VFR (default ON) that throttles to 2 fps keepalive only after 5.0 continuous seconds of a 100% static screen.
+- **Low-Overhead HW Encoder Presets**: `video_enc.rs` configures `CODECAPI_AVEncCommonQualityVsSpeed = 0`, `CODECAPI_AVEncMPVDefaultBPictureCount = 0`, `CODECAPI_AVLowLatencyMode = true`, and a 1.0 s `CODECAPI_AVEncCommonBufferSize` VBV buffer, paired with `D3D11_VIDEO_USAGE_OPTIMAL_SPEED` in `capture.rs`.
 - **Automatic Recovery**: Handles `DXGI_ERROR_ACCESS_LOST`, `DXGI_ERROR_DEVICE_REMOVED`/`RESET`, `WM_DISPLAYCHANGE`, `WM_POWERBROADCAST` (sleep/resume), WGC target window resize, and target window close/relaunch.
 - **Multi-Stage Fallbacks**:
   - **Capture Backend**: `Auto` tries DXGI Desktop Duplication first, transparently falling back to `WGC Monitor` if DXGI fails (e.g., hybrid GPU laptops / Optimus / access denied).
@@ -66,7 +67,7 @@ ReplayRingBuffer (`Arc<[u8]>`)
 ## 4. Audio Pipeline (`src/audio.rs`)
 
 - **Event-Driven WASAPI**: System loopback (`AUDCLNT_STREAMFLAGS_LOOPBACK`) and microphone capture run in dedicated threads synchronized with Win32 events + high-res timers.
-- **AAC-Aligned Chunking**: Processes `2048` stereo frames (`42.667 ms` @ 48 kHz = exact `2×` AAC-LC 1024-frame blocks), halving wakeups, COM calls, and mutex contention vs. 20 ms chunks.
+- **AAC-Aligned Chunking & 20 ms Jitter Cushion**: Processes `2048` stereo frames (`42.667 ms` @ 48 kHz = exact `2×` AAC-LC 1024-frame blocks) with a `20 ms` pre-buffer cushion (`960` stereo frames) to prevent periodic underrun clicks against 10 ms WASAPI packets, and synchronizes `AacEncoder` initialization before `AudioPipeline::start` returns.
 - **Hot-Switching**: `EndpointChangeNotifier` (`IMMNotificationClient`) listens for `OnDefaultDeviceChanged`, `OnDeviceRemoved`, and `OnDeviceStateChanged` to reopen streams automatically when the user switches headphones/speakers.
 - **3-Tier Format Negotiation**:
   1. Event-driven WASAPI with `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | SRC_DEFAULT_QUALITY` (48 kHz stereo PCM16).
@@ -89,7 +90,7 @@ ReplayRS is deliberately designed to avoid every behavior flagged by kernel-leve
 - **Display Capture**: Uses standard Windows compositor APIs (`DXGI Desktop Duplication` / `Windows Graphics Capture`). Never injects overlay DLLs or hooks `Present()` / `SwapChain` inside game processes.
 - **Audio Capture**: Uses standard user-mode `WASAPI` loopback and microphone capture.
 - **Per-App Folder Naming (`src/app_detect.rs`)**: Queries foreground/target window metadata via `GetForegroundWindow`, `GetWindowTextW`, `GetWindowThreadProcessId`, and `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, ...)` → `QueryFullProcessImageNameW`. If a protected process denies even limited query access, ReplayRS degrades gracefully to the `"Desktop"` fallback label. Never requests `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, or debugging privileges.
-- **Zero Network & Zero Telemetry**: `Cargo.toml` contains no HTTP, socket, or telemetry dependencies; all configuration, logs, and recordings stay strictly local.
+- **Zero Telemetry & Optional WinHTTP-Only Updates (`src/updater.rs`)**: Zero analytics, tracking, or third-party HTTP/crypto crates. The only optional network request is checking/downloading official GitHub Releases via native Windows `WinHTTP` (TLS 1.3, HTTPS-only redirects) with fail-closed streaming FIPS-180-4 SHA-256 verification against `SHA256SUMS.txt`—disable **"Automatically check for updates"** in Settings for 100% offline operation.
 
 ---
 
@@ -120,7 +121,7 @@ All icons (`.ico`, titlebar, sidebar, and DPI-aware 3-state tray icons) are gene
 
 | Module | Responsibility |
 | --- | --- |
-| `src/main.rs` | Entry point, Per-Monitor V2 DPI setup, CLI flags (`--settings`, `--compat-report`, `--test-*`, `--gen-icons`), and 5 `#[ignore]` HW E2E tests |
+| `src/main.rs` | Entry point, Per-Monitor V2 DPI setup, CLI flags (`--settings`, `--compat-report`, `--test-*`, `--gen-icons`), and 6 `#[ignore]` HW E2E tests |
 | `src/engine.rs` | Top-level `ReplayEngine`, frame pacing loop, pause/resume clock compensation, auto-recovery, and `LiveRecordingHandle` |
 | `src/capture.rs` | DXGI Desktop Duplication, HDR `DuplicateOutput1`, D3D11 VideoProcessor NV12 conversion, `SlotLease`, and `CaptureSource` abstraction |
 | `src/wgc_capture.rs` | Windows Graphics Capture (Window & Monitor fallback), HDR fp16 frame pool, dynamic resize & window re-attach |
@@ -136,7 +137,8 @@ All icons (`.ico`, titlebar, sidebar, and DPI-aware 3-state tray icons) are gene
 | `src/telemetry.rs` | Lock-free sequence-locked Windows Shared Memory (`Local\ReplayRS_Telemetry_V3`) for live metrics & stereo VU peaks |
 | `src/diag.rs` | Panic hook and UTF-8 char-boundary-safe rotating `diagnostic.log` (512 KB cap) |
 | `src/tray.rs` | Background daemon window, DPI-aware 3-state tray icon, `TaskbarCreated` recovery, self-heal, global hotkeys, context menu, IPC dispatch |
-| `src/ui.rs` | Isolated `eframe`/`egui` 7-page settings UI (Overview Bento Grid + Basic/Advanced), `Ctrl+K`/`Ctrl+F` search, VU meters, recent clips, log viewer |
+| `src/ui.rs` | Isolated `eframe`/`egui` 7-page settings UI (Overview Bento Grid + Basic/Advanced), `Ctrl+K`/`Ctrl+F` search, VU meters, recent clips, log viewer, version & update controls |
+| `src/updater.rs` | Zero-dependency native Windows WinHTTP TLS 1.3 GitHub Releases updater with O(N) JSON parser (UTF-16 surrogates), path-traversal guards, and fail-closed streaming FIPS-180-4 SHA-256 verification |
 | `src/overlay.rs` | Direct2D/DirectWrite Acrylic glassmorphism HUD toast and `● REC` live pill with Per-Monitor DPI, `rcWork` clamp, and `WDA_EXCLUDEFROMCAPTURE` |
 | `src/brand_icon.rs` | Procedural supersampled (4×4 `<= 32px` / 3×3 `> 32px`) SDF squircle brand & 3-state tray icon renderer (`.ico` / PNG / `HICON` generation) |
 | `src/sound.rs` | Procedural 48 kHz stereo PCM audio feedback ("Velvet Double Tap", live-rec tap, error tone) via `PlaySoundW` |

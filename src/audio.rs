@@ -337,6 +337,8 @@ impl AudioPipeline {
         let track_mode = cfg.audio_track_mode;
         let bitrate_bps = cfg.audio_bitrate_kbps * 1000;
 
+        let (aac_ready_tx, aac_ready_rx) = std::sync::mpsc::channel::<()>();
+
         handles.push(
             thread::Builder::new()
                 .name("aac_audio_enc".to_string())
@@ -358,10 +360,14 @@ impl AudioPipeline {
                         telemetry,
                         paused_flag,
                         stop_enc,
+                        aac_ready_tx,
                     );
                 })
                 .map_err(|e| format!("spawn audio enc: {}", e))?,
         );
+
+        // Wait briefly for AacEncoder::new to publish `audio_user_data` so immediate live recording never drops audio
+        let _ = aac_ready_rx.recv_timeout(Duration::from_millis(1500));
 
         Ok(Self {
             stop_flag,
@@ -1186,6 +1192,7 @@ fn run_audio_clock_and_encode(
     telemetry: Option<Arc<SharedTelemetry>>,
     paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    aac_ready_tx: std::sync::mpsc::Sender<()>,
 ) {
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
@@ -1198,6 +1205,7 @@ fn run_audio_clock_and_encode(
                 if let Ok(mut le) = last_error.lock() {
                     *le = Some(format!("AAC encoder init failed: {}", err));
                 }
+                let _ = aac_ready_tx.send(());
                 if com_ok {
                     CoUninitialize();
                 }
@@ -1228,6 +1236,7 @@ fn run_audio_clock_and_encode(
                 rb.update_audio_user_data(enc1.user_data.clone());
             }
         }
+        let _ = aac_ready_tx.send(());
 
         let htimer: Option<HANDLE> = CreateWaitableTimerExW(
             None,
@@ -1269,12 +1278,16 @@ fn run_audio_clock_and_encode(
         let mut was_paused = paused.load(Ordering::Relaxed);
         let mut seen_resume_gen = resume_gen.load(Ordering::Acquire);
         let mut meter_on = false;
+        let mut sys_primed = false;
+        let mut mic_primed = false;
 
         while !stop.load(Ordering::Relaxed) {
             let cur_resume_gen = resume_gen.load(Ordering::Acquire);
             if paused.load(Ordering::Relaxed) {
                 if !was_paused {
                     was_paused = true;
+                    sys_primed = false;
+                    mic_primed = false;
                     if let Ok(mut q) = sys_buf.lock() {
                         q.clear();
                     }
@@ -1291,6 +1304,8 @@ fn run_audio_clock_and_encode(
                 continue;
             } else if was_paused || cur_resume_gen != seen_resume_gen {
                 was_paused = false;
+                sys_primed = false;
+                mic_primed = false;
                 seen_resume_gen = cur_resume_gen;
                 if let Ok(mut q) = sys_buf.lock() {
                     q.clear();
@@ -1349,16 +1364,16 @@ fn run_audio_clock_and_encode(
 
             if separate {
                 let sl_sr = if sys_unity {
-                    pop_chunk_i16_direct(&sys_buf, &mut pcm_out1, meter_on)
+                    pop_chunk_i16_direct(&sys_buf, &mut pcm_out1, meter_on, &mut sys_primed)
                 } else {
-                    let pk = pop_chunk_f32(&sys_buf, &mut sys_f32, sys_vol, meter_on);
+                    let pk = pop_chunk_f32(&sys_buf, &mut sys_f32, sys_vol, meter_on, &mut sys_primed);
                     f32_to_i16_single_clip(&sys_f32, &mut pcm_out1);
                     pk
                 };
                 let ml_mr = if mic_unity {
-                    pop_chunk_i16_direct(&mic_buf, &mut pcm_out2, meter_on)
+                    pop_chunk_i16_direct(&mic_buf, &mut pcm_out2, meter_on, &mut mic_primed)
                 } else {
-                    let pk = pop_chunk_f32(&mic_buf, &mut mic_f32, mic_vol, meter_on);
+                    let pk = pop_chunk_f32(&mic_buf, &mut mic_f32, mic_vol, meter_on, &mut mic_primed);
                     f32_to_i16_single_clip(&mic_f32, &mut pcm_out2);
                     pk
                 };
@@ -1388,9 +1403,9 @@ fn run_audio_clock_and_encode(
                     (true, false) => {
                         let pk = if sys_unity {
                             // Zero-float fast path: direct slice copy i16 -> AAC input buffer!
-                            pop_chunk_i16_direct(&sys_buf, &mut pcm_out1, meter_on)
+                            pop_chunk_i16_direct(&sys_buf, &mut pcm_out1, meter_on, &mut sys_primed)
                         } else {
-                            let p = pop_chunk_f32(&sys_buf, &mut sys_f32, sys_vol, meter_on);
+                            let p = pop_chunk_f32(&sys_buf, &mut sys_f32, sys_vol, meter_on, &mut sys_primed);
                             f32_to_i16_single_clip(&sys_f32, &mut pcm_out1);
                             p
                         };
@@ -1401,9 +1416,9 @@ fn run_audio_clock_and_encode(
                     }
                     (false, true) => {
                         let pk = if mic_unity {
-                            pop_chunk_i16_direct(&mic_buf, &mut pcm_out1, meter_on)
+                            pop_chunk_i16_direct(&mic_buf, &mut pcm_out1, meter_on, &mut mic_primed)
                         } else {
-                            let p = pop_chunk_f32(&mic_buf, &mut mic_f32, mic_vol, meter_on);
+                            let p = pop_chunk_f32(&mic_buf, &mut mic_f32, mic_vol, meter_on, &mut mic_primed);
                             f32_to_i16_single_clip(&mic_f32, &mut pcm_out1);
                             p
                         };
@@ -1413,8 +1428,8 @@ fn run_audio_clock_and_encode(
                         mic_r = pk.1;
                     }
                     (true, true) => {
-                        let sl_sr = pop_chunk_f32(&sys_buf, &mut sys_f32, sys_vol, meter_on);
-                        let ml_mr = pop_chunk_f32(&mic_buf, &mut mic_f32, mic_vol, meter_on);
+                        let sl_sr = pop_chunk_f32(&sys_buf, &mut sys_f32, sys_vol, meter_on, &mut sys_primed);
+                        let ml_mr = pop_chunk_f32(&mic_buf, &mut mic_f32, mic_vol, meter_on, &mut mic_primed);
                         sys_l = sl_sr.0;
                         sys_r = sl_sr.1;
                         mic_l = ml_mr.0;
@@ -1459,15 +1474,28 @@ fn run_audio_clock_and_encode(
     }
 }
 
+// 20ms stereo pre-buffer cushion (960 frames * 2ch) absorbs 10ms WASAPI packet cadence vs 42.67ms AAC chunks
+// without periodic 2.67ms hard zero-fill underrun clicks.
+const PREBUF_CUSHION_SAMPLES: usize = 960 * (AUDIO_CHANNELS as usize);
+
 /// Zero-float bulk slice copy from `VecDeque<i16>` directly into `out: &mut [i16]`.
 /// Used whenever gain == 1.0 and no float mixing is needed (zero FP conversions, zero pop_front loops).
 fn pop_chunk_i16_direct(
     queue: &Arc<Mutex<VecDeque<i16>>>,
     out: &mut [i16],
     compute_peaks: bool,
+    primed: &mut bool,
 ) -> (f32, f32) {
     let mut avail = 0usize;
     if let Ok(mut q) = queue.lock() {
+        if !*primed {
+            if q.len() >= out.len() + PREBUF_CUSHION_SAMPLES {
+                *primed = true;
+            } else {
+                out.fill(0);
+                return (0.0, 0.0);
+            }
+        }
         avail = (q.len().min(out.len())) & !1;
         if avail > 0 {
             let (s1, s2) = q.as_slices();
@@ -1478,6 +1506,9 @@ fn pop_chunk_i16_direct(
                 out[n1..avail].copy_from_slice(&s2[..rem]);
             }
             q.drain(..avail);
+        }
+        if avail < out.len() {
+            *primed = false;
         }
     }
     if avail < out.len() {
@@ -1512,10 +1543,19 @@ fn pop_chunk_f32(
     out: &mut [f32],
     gain: f32,
     compute_peaks: bool,
+    primed: &mut bool,
 ) -> (f32, f32) {
     let mut avail = 0usize;
     let scale = gain / 32768.0;
     if let Ok(mut q) = queue.lock() {
+        if !*primed {
+            if q.len() >= out.len() + PREBUF_CUSHION_SAMPLES {
+                *primed = true;
+            } else {
+                out.fill(0.0);
+                return (0.0, 0.0);
+            }
+        }
         avail = (q.len().min(out.len())) & !1;
         if avail > 0 {
             let (s1, s2) = q.as_slices();
@@ -1530,6 +1570,9 @@ fn pop_chunk_f32(
                 }
             }
             q.drain(..avail);
+        }
+        if avail < out.len() {
+            *primed = false;
         }
     }
     if avail < out.len() {

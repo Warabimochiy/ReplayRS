@@ -310,13 +310,12 @@ unsafe fn write_mp4_passthrough(snapshot: &ReplaySnapshot, out_path: &Path) -> R
                 let pts = pkt.pts_100ns.max(last_v_pts + 1);
                 last_v_pts = pts;
                 let base_dur = pkt.duration_100ns.max(1);
-                // Keep exact CFR nominal duration for grid-aligned frames; expand only on genuine idle VFR gaps
                 let dur = if let Some(next_v) = snapshot.video.get(vi) {
                     let delta = next_v.pts_100ns - pts;
                     if (delta - base_dur).abs() <= 10_000 {
                         base_dur
                     } else {
-                        delta.clamp(base_dur, 30_000_000)
+                        delta.clamp(1, 30_000_000)
                     }
                 } else if max_audio_end_pts > pts {
                     (max_audio_end_pts - pts).clamp(base_dur, 30_000_000)
@@ -594,7 +593,7 @@ unsafe fn stream_live_packets_to_mp4(
                     let dur = if (delta - base_dur).abs() <= 10_000 {
                         base_dur
                     } else {
-                        delta.clamp(base_dur, 30_000_000)
+                        delta.clamp(1, 30_000_000)
                     };
                     write_sample(
                         &writer,
@@ -883,18 +882,23 @@ fn patch_container_children(
                 buf[pos + 14],
                 buf[pos + 15],
             ]);
-            (16usize, s64 as usize)
+            let box_sz = usize::try_from(s64)
+                .map_err(|_| "moov child box exceeds addressable memory".to_string())?;
+            (16usize, box_sz)
         } else if size32 == 0 {
             (8usize, buf.len() - pos)
         } else {
             (8usize, size32 as usize)
         };
 
-        if box_size < hdr_len || pos + box_size > buf.len() {
+        let box_end = pos
+            .checked_add(box_size)
+            .ok_or_else(|| "Corrupt child box offset overflow inside moov".to_string())?;
+        if box_size < hdr_len || box_end > buf.len() {
             return Err("Corrupt child box size inside moov".to_string());
         }
 
-        let body = &mut buf[pos + hdr_len..pos + box_size];
+        let body = &mut buf[pos + hdr_len..box_end];
         match &kind {
             b"trak" | b"mdia" | b"minf" | b"stbl" => {
                 patched += patch_container_children(body, insert_pos, moov_orig_offset, delta)?;
@@ -902,7 +906,12 @@ fn patch_container_children(
             b"stco" => {
                 if body.len() >= 8 {
                     let count = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
-                    if 8 + count * 4 <= body.len() {
+                    if count
+                        .checked_mul(4)
+                        .and_then(|n| n.checked_add(8))
+                        .map(|end| end <= body.len())
+                        .unwrap_or(false)
+                    {
                         for i in 0..count {
                             let off_idx = 8 + i * 4;
                             let orig = u32::from_be_bytes([
@@ -929,7 +938,12 @@ fn patch_container_children(
             b"co64" => {
                 if body.len() >= 8 {
                     let count = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
-                    if 8 + count * 8 <= body.len() {
+                    if count
+                        .checked_mul(8)
+                        .and_then(|n| n.checked_add(8))
+                        .map(|end| end <= body.len())
+                        .unwrap_or(false)
+                    {
                         for i in 0..count {
                             let off_idx = 8 + i * 8;
                             let orig = u64::from_be_bytes([
@@ -969,7 +983,7 @@ fn stream_copy_exact(
     buf: &mut [u8],
 ) -> Result<(), String> {
     while remaining > 0 {
-        let to_read = (remaining as usize).min(buf.len());
+        let to_read = remaining.min(buf.len() as u64) as usize;
         reader
             .read_exact(&mut buf[..to_read])
             .map_err(|e| format!("read copy: {}", e))?;

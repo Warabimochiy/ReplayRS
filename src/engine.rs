@@ -298,7 +298,7 @@ impl ReplayEngine {
 
                             let p_ns = paused_accum_clone.load(Ordering::Acquire);
                             let target_ns = ((frame_idx as u128 * 1_000_000_000) / fps_u128) as u64;
-                            let mut active_now_ns = (Instant::now().duration_since(epoch).as_nanos()
+                            let active_now_ns = (Instant::now().duration_since(epoch).as_nanos()
                                 as u64)
                                 .saturating_sub(p_ns);
 
@@ -321,10 +321,6 @@ impl ReplayEngine {
                                 } else {
                                     thread::sleep(Duration::from_nanos(wait_ns));
                                 }
-                                let p_ns2 = paused_accum_clone.load(Ordering::Acquire);
-                                active_now_ns = (Instant::now().duration_since(epoch).as_nanos()
-                                    as u64)
-                                    .saturating_sub(p_ns2);
                             } else if active_now_ns - target_ns > 150_000_000 {
                                 frame_idx =
                                     ((active_now_ns as u128 * fps_u128) / 1_000_000_000) as u64;
@@ -1035,11 +1031,10 @@ fn recover_video_pipeline(
             match create_capture_source(cfg, &mon, crop_rect_opt, hwnd_raw, dst_w, dst_h) {
                 Ok(cap) => {
                     if let Ok(mut rb) = ring.lock() {
-                        let dims_changed = rb.meta.width != dst_w || rb.meta.height != dst_h;
                         rb.clear();
-                        if dims_changed {
-                            rb.set_live_tap(None);
-                        }
+                        // Always detach live tap cleanly on encoder/pipeline recovery so codec or
+                        // sequence-header changes can never corrupt an in-flight live MP4 stream.
+                        rb.set_live_tap(None);
                         rb.meta.width = dst_w;
                         rb.meta.height = dst_h;
                         rb.meta.video_seq_header.clear();

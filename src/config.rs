@@ -433,9 +433,21 @@ impl AppConfig {
         self.region_y = self.region_y.max(0);
         self.region_width = ((self.region_width.clamp(64, 7680)) / 2) * 2;
         self.region_height = ((self.region_height.clamp(64, 4320)) / 2) * 2;
-        self.system_audio_volume = self.system_audio_volume.clamp(0.0, 2.0);
-        self.mic_audio_volume = self.mic_audio_volume.clamp(0.0, 2.0);
-        self.save_sound_volume = self.save_sound_volume.clamp(0.0, 2.0);
+        self.system_audio_volume = if self.system_audio_volume.is_finite() {
+            self.system_audio_volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        self.mic_audio_volume = if self.mic_audio_volume.is_finite() {
+            self.mic_audio_volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        self.save_sound_volume = if self.save_sound_volume.is_finite() {
+            self.save_sound_volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
         self.overlay_duration_ms = self.overlay_duration_ms.clamp(1000, 6000);
         self.audio_bitrate_kbps = match self.audio_bitrate_kbps {
             0..=112 => 96,
@@ -446,21 +458,34 @@ impl AppConfig {
         if self.output_dir.trim().is_empty() {
             self.output_dir = default_videos_dir();
         }
-        if self.filename_prefix.trim().is_empty() {
-            self.filename_prefix = "Replay".to_string();
-        }
+        let cleaned_prefix: String = self
+            .filename_prefix
+            .trim()
+            .chars()
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            })
+            .collect();
+        self.filename_prefix = if cleaned_prefix.is_empty() {
+            "Replay".to_string()
+        } else {
+            cleaned_prefix
+        };
     }
 }
 
-/// Detect portable mode: enabled if `portable`, `portable.flag`, `portable.txt`, `ReplayRS.portable`,
-/// or `config.toml` exists in the same directory as `ReplayRS.exe`.
+/// Detect portable mode (cached in OnceLock to avoid repeated stat() syscalls on every log line).
 pub fn is_portable_mode() -> bool {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return is_portable_dir(dir);
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                return is_portable_dir(dir);
+            }
         }
-    }
-    false
+        false
+    })
 }
 
 fn is_portable_dir(dir: &Path) -> bool {

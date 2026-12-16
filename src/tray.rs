@@ -325,7 +325,7 @@ pub fn run_daemon() {
         STATE.with(|s| *s.borrow_mut() = Some(state));
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

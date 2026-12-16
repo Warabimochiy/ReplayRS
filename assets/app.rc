@@ -2,8 +2,8 @@
 1 24 "app.manifest"
 
 1 VERSIONINFO
-FILEVERSION 2,1,0,0
-PRODUCTVERSION 2,1,0,0
+FILEVERSION 2,1,1,0
+PRODUCTVERSION 2,1,1,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -12,11 +12,11 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "FileDescription", "ReplayRS - Zero-Copy GPU Instant Replay"
-      VALUE "FileVersion", "2.1.0.0"
+      VALUE "FileVersion", "2.1.1.0"
       VALUE "InternalName", "ReplayRS"
       VALUE "OriginalFilename", "ReplayRS.exe"
       VALUE "ProductName", "ReplayRS"
-      VALUE "ProductVersion", "2.1.0"
+      VALUE "ProductVersion", "2.1.1"
     END
   END
   BLOCK "VarFileInfo"

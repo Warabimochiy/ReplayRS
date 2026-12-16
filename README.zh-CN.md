@@ -29,33 +29,34 @@
 从画面采集、NV12 转换到硬件编码均在 GPU 显存（VRAM）内以零拷贝方式全程完成，仅将编码后的码流保存在 `Arc<[u8]>` 内存环形缓冲区中。设置 UI 运行在完全隔离的独立子进程内，关闭 UI 后后台守护进程的总 CPU 占用仅为 **0.214%**（在相同 PC 上较 AMD Adrenalin 的 `AMDRSServ` **轻量约 16 倍**）。
 
 <div align="center">
-  <img src="assets/benchmark_zh_cn.svg" alt="ReplayRS v2.0.0 与 AMDRSServ 性能基准对比图" width="100%" />
+  <img src="assets/benchmark_zh_cn.svg" alt="ReplayRS v2.1.1 与 AMDRSServ 性能基准对比图" width="100%" />
 </div>
 
 > **测试环境（同一台 PC · 10 秒连续采样）**：Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / 双 DisplayPort（`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` 竖屏）  
 > **录制配置**：`2560×1440@60fps` · HEVC `30 Mbps` · `1 秒` GOP · `360 秒` RAM 缓冲 · 系统声音开启
 
-| 指标 | 传统方案 (`AMDRSServ`) | `ReplayRS v2.0.0`（UI 关闭） | `ReplayRS v2.0.0`（UI 打开·静音） |
+| 指标 | 传统方案 (`AMDRSServ`) | `ReplayRS v2.1.1`（UI 关闭） | `ReplayRS v2.1.1`（UI 打开·静音） |
 | --- | :---: | :---: | :---: |
 | **常驻守护进程 CPU（单核等效）** | `~55.6%` | **`3.42%`**（约 16 倍轻量） | `5.43%` |
 | **常驻守护进程 CPU（总计 16 线程）** | `~3.5%` | **`0.214%`** | `0.339%` |
+| **GPU `Video Codec Engine`（1440p60 HEVC）** | — | **`12.9–13.2%`**（活跃） / **`0.72–1.34%`**（静止 5 秒后） | 较 `v2.0.0`（`38.9%`）**-66% ～ -97%** |
+| **GPU `3D` 引擎占用** | — | **`0.01%`**（活跃录制） | 较 `v2.0.0`（`0.52%`）**-98%** |
+| **6 分钟实机游戏 MP4 帧间隔 (`stts`)** | — | **`16.667 ms` 恒定（`stts=1` · `60.0000 fps`）** | 21,640 帧中 `>17 ms` 间隔 **0 次** |
 | **空闲时 SSD 写入（10 秒）** | — | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
 | **设置 UI CPU / 工作集内存** | — | **`0.000%` / `0 MB`**（未启动） | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
-| **常驻句柄数** | — | — | **`1,333`**（较旧版 `-63`） |
 
 <details>
-<summary><strong>展开各版本优化历程（原型 → v1.0 → 旧版 → v2.0.0）</strong></summary>
+<summary><strong>展开各版本优化历程（原型 → v1.0 → v2.0.0 → v2.1.1）</strong></summary>
 
-| 项目 | 传统 / 旧版本 | `ReplayRS v2.0.0` | 提升幅度 |
+| 项目 | 传统 / 旧版本 | `ReplayRS v2.1.1` | 提升幅度 |
 | --- | :---: | :---: | :---: |
-| 采集常驻 CPU（自旋原型 → `v1.0` → `v2.0.0`） | `~20%` (1C) → `7.20%` (`0.45%` 总) | **`3.42%`** (`0.214%` 总) | **较 `v1.0` `-52.4%`** |
-| 空闲时磁盘写入（`v1.0` 初期 → `v2.0.0`） | `5 ops / 5 s`（状态文件写入） | **`0 ops / 0 B`** | **空闲写入完全清零** |
-| 常驻守护进程 CPU（旧版 `AmdReplayRS`，UI 打开静音） | `0.405%` (`6.48%` 1C) | **`0.339%`** (`5.43%` 1C) | **`-16.3%`** |
-| 常驻句柄数（旧版 `AmdReplayRS` → `v2.0.0`） | `1,396` | **`1,333`** | **`-63` 句柄** |
-| 设置 UI 空闲 CPU（自适应重绘前 → `v2.0.0`） | `~9.3%` (1C) | **`0.000%`** (`0.0000s / 10s`) | **空闲重绘归零** |
-| 设置 UI 工作集内存（零拷贝 mmap 系统字体） | JA `144.3 MB` / ZH-CN `212.7 MB` | **JA `88.7–98.0 MB`** / **ZH-CN `91.1 MB`** | **JA `-32.1%` / ZH-CN `-57.2%`** |
+| 采集常驻 CPU（自旋原型 → `v1.0` → `v2.1.1`） | `~20%` (1C) → `7.20%` (`0.45%` 总) | **`3.42%`** (`0.214%` 总) | **较 `v1.0` `-52.4%`** |
+| 空闲时磁盘写入（`v1.0` 初期 → `v2.1.1`） | `5 ops / 5 s`（状态文件写入） | **`0 ops / 0 B`** | **空闲写入完全清零** |
+| 1440p60 HEVC 活跃 / 静止 VCN（`v2.0.0` → `v2.1.1`） | `38.0–38.9%`（常驻） | **活跃 `12.9–13.2%` / 静止 5 秒 `0.72–1.34%`** | **`-66%` ～ `-97%`** |
+| 6 分钟游戏 MP4 `stts` 条目（`v2.0.0` → `v2.1.1`） | `20,951` 条（`10.5–23.0 ms` 抖动） | **`1` 条（`21,640 × 16.667 ms`）** | **有理数帧网格 PTS 零抖动** |
+| 设置 UI 空闲 CPU / 工作集内存 | `~9.3%` (1C) / JA `144.3 MB` · ZH `212.7 MB` | **`0.000%`** / **JA `88.7–98.0 MB`** · **ZH `91.1 MB`** | **空闲重绘归零 / `-32% ～ -57%`** |
 | 360 秒快照切片（最坏情况） | `~1.35 GB` 深拷贝 `memcpy` | **`Arc<[u8]>` 零拷贝（`< 1 ms` 持锁）** | **消除拷贝与内存尖峰** |
-| 可执行文件 / 安装包体积 | x64 `5,468,160 B` | **x64 `5,437,952 B`** / x86 `5,359,616 B` / Setup **`5.62 MB`** | **`-30.2 KB`** |
+| 音频 2048 帧防欠载保护（`v2.0.0` → `v2.1.1`） | 无缓冲垫（`2048 mod 480` 欠载） | **`20 ms` 预缓冲垫 + AAC 同步初始化** | **消除周期性爆音** |
 
 完整测试数据与优化原理请参阅 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)（英文）。
 
@@ -66,14 +67,14 @@
 ## 安装与快速上手
 
 ### 1. 通用安装版（推荐）
-1. 前往 [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) 下载并运行 **`ReplayRS-Setup.exe`**（`v2.0.0`：`5.49 MiB`）。
+1. 前往 [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) 下载并运行 **`ReplayRS-Setup.exe`**（约 `5.54 MiB`）。
 2. 无需管理员权限，安装程序会根据系统自动部署原生 64 位或 32 位可执行文件。
 3. 启动后静默常驻系统托盘，**左键单击** 托盘图标即可打开设置界面。
 
 ### 2. 便携版（不写入注册表）
 解压 [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) 中的便携版 ZIP（已内置 `portable.txt`），或在 `ReplayRS.exe` 所在目录中放置一个名为 **`portable.txt`** 的空文件即可启用。配置文件（`config.toml`）与诊断日志（`diagnostic.log`）将全部保存在同目录内，不修改任何 Windows 注册表项。
 
-> **运行库与体积说明**：GitHub Releases 官方构建版（Windows MSVC）动态链接 `VCRUNTIME140.dll`；若在未预装的纯净 Windows 上运行，需安装 [Microsoft Visual C++ 可再发行程序包 (2015–2022)](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)。`v2.0.0` 安装包为 `5.49 MiB`（`5,753,861 B`）；基准表与 SVG 中的 `5.62 MB` 为本地 `llvm-mingw` 测试构建体积（安装向导界面支持 EN / JA / KO，应用界面本身支持简体中文）。
+> **运行库与自动更新说明**：GitHub Releases 官方构建版（Windows MSVC）动态链接 `VCRUNTIME140.dll`；若在未预装的纯净 Windows 上运行，需安装 [Microsoft Visual C++ 可再发行程序包 (2015–2022)](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)。从 `v2.1.0` 起内置版本显示与一键 SHA-256 校验更新（安装向导支持 EN / JA / KO，应用界面完整支持简体中文）。
 
 ### 默认快捷键
 - **`Ctrl + Shift + F10`**：立即保存即时回放
@@ -86,10 +87,10 @@
 | 分类 | 核心特性 |
 | --- | --- |
 | **画面采集** | 整个显示器（`DXGI` + 双显卡环境下自动回退 `WGC`） · 指定窗口（`WGC` 无边框 / 自动重连） · 多显示器混合 DPI 交互式自定义区域框选（`Region`） · 硬件 HDR→SDR 色调映射 · `15–120 fps` |
-| **编码与缓冲** | **AV1 / HEVC / H.264** · 多厂商硬件 MFT（`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`） · 自动编解码器与 CPU 软件回退 · `5–600 秒` RAM 环形缓冲区（32 位 x86 具备 `768 MB` 上限保护 + `/LARGEADDRESSAWARE`） |
-| **音频处理** | 事件驱动 **WASAPI**（系统声音 + 麦克风同时采集） · 48 kHz / 2048 帧 AAC 对齐 · 默认设备自动跟随（`IMMNotificationClient`） · 内置蓝牙 HFP / 5.1·7.1 声道重采样与混缩 · 单轨混合 / 双轨独立 AAC-LC |
+| **编码与缓冲** | **AV1 / HEVC / H.264** · 多厂商硬件 MFT（`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`） · 低负载 Speed/B=0/VBV 预设 · **静态画面智能 VFR（静止 5 秒自动节能）** · 有理数网格 `60.000 fps` 帧控 · 自动编解码器与 CPU 回退 · `5–600 秒` RAM 缓冲（x86 `768 MB` 保护 + LAA） |
+| **音频处理** | 事件驱动 **WASAPI**（系统声音 + 麦克风同时采集） · 48 kHz / 2048 帧 AAC 对齐 + **20 ms 抖动缓冲垫** · 默认设备自动跟随（`IMMNotificationClient`） · 蓝牙 HFP / 5.1·7.1 重采样与混缩 · 单轨混合 / 双轨独立 AAC-LC |
 | **保存与录制** | 零重编码直通 MP4 封装 · **Web/SNS FastStart**（`moov` 前置 + `stco`/`co64` 偏移修正） · 按应用自动分文件夹整理 · 写入前磁盘空间检查 · 无二次编码的常规手动录制 |
-| **UI · 浮层 · 托盘 · 音效** | 融合 Apple HIG × Fluent 2 × Linear 理念的 7 页深色设置 UI（`Ctrl+K` 多语言搜索 · 不清空缓冲的实时生效） · Direct2D 亚克力通知浮层与 `● REC` 指示条（隐私防录默认开启） · 自愈 3 状态系统托盘 · 合成提示音「Velvet Double Tap」 |
+| **UI · 浮层 · 托盘 · 更新** | Apple HIG × Fluent 2 × Linear 7 页深色设置 UI（`Ctrl+K` 多语言搜索 · 实时生效） · **内置版本显示与 WinHTTP + SHA-256 自动更新** · Direct2D 亚克力通知浮层与 `● REC` 指示条（隐私防录默认开启） · 自愈 3 状态托盘 · 合成提示音「Velvet Double Tap」 |
 | **多语言与迁移** | **4 种语言运行时即时切换**（`Auto` / `JA` / `EN` / `ZH-CN` / `KO`） · 便携模式 · 自动无感迁移旧版 `AmdReplayRS` 配置与开机自启 |
 
 <details>
@@ -112,7 +113,7 @@
 
 - **零 DLL 注入 / 零 API 钩子**：绝不向游戏进程注入浮层 DLL 或 Hook DirectX `Present()`。画面仅通过 Windows 合成器标准 API（`DXGI Desktop Duplication` / `WGC`）获取，音频仅使用用户态 `WASAPI`。
 - **零游戏内存读取 / 零内核驱动**：按应用自动分文件夹仅调用 `GetForegroundWindow` 与最小权限 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW` 获取可执行文件名；若受保护进程拒绝访问，则安全回退至 `"Desktop"`（绝不请求 `PROCESS_VM_READ` 或调试权限）。
-- **100% 离线 / 零遥测**：`Cargo.toml` 不包含任何 HTTP、网络套接字或统计分析依赖，所有数据严格保留在本地。
+- **零遥测 / 零第三方 HTTP 依赖**：绝不上传任何分析或追踪数据。唯一可选的网络请求是通过 Windows 原生 **WinHTTP（TLS 1.3 · 仅限 HTTPS 重定向）** 从 GitHub Releases 检查与下载更新，并执行流式 **SHA-256** 失败即中止校验；在设置中关闭「启动时自动检查最新版本」即可 100% 离线运行。
 - **隐私防录（默认开启）**：设置窗口、通知浮层与 `● REC` 指示条均启用 `WDA_EXCLUDEFROMCAPTURE`，不会出现在录像或屏幕共享画面中。
 
 ---
@@ -149,7 +150,7 @@ flowchart TB
 | <img src="assets/app_preview_256.png" alt="Active Icon" width="68" /> | <img src="assets/icon_rec_preview_128.png" alt="Live Recording Icon" width="68" /> | <img src="assets/icon_pause_preview_128.png" alt="Paused Icon" width="68" /> |
 | 黑曜石 + 红宝石核心 | 发光红宝石边框 + 强化核心 | 柔和石墨灰 + 暂停双竖条 |
 
-完整配色令牌与全部 21 个模块的详细设计请参阅 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（英文）。
+完整配色令牌与全部 22 个模块的详细设计请参阅 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（英文）。
 
 ---
 
@@ -164,7 +165,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **操作系统** | Windows 11 (x64) | ✅ 实机已验证 | 已在 Windows 11 Pro 26H2 (Build 26300) 完成全功能与性能采样验证 |
 | **操作系统** | Windows 10 (1809–22H2) | 🧪 已实现 · 实机未验证 | 已实现 Build 检测与 API 回退；尚未在物理 Win10 主机上全面测试 |
-| **架构** | x64 (`x86_64`) & x86 (`i686`) | ✅ 实机已验证 | 双目标 CI 与单元测试 20/20；x64 HW E2E 5/5；x86 实机 HEVC 录制已确认 |
+| **架构** | x64 (`x86_64`) & x86 (`i686`) | ✅ 实机已验证 | 双目标 CI 与单元测试 24/24；x64 实机 E2E 7/7（HW 6 + WinHTTP 1）；x86 实机 HEVC 录制已确认 |
 | **架构** | ARM64 (`aarch64`) | ⚠️ 未验证 | 可在 Win11 ARM64 上通过 x64 模拟运行；原生 ARM64 构建未测试 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 实机已验证 | 已在 Radeon RX 9070 XT 上验证 H.264 / HEVC / AV1 硬件录制与回放 |
 | **GPU** | NVIDIA (NVENC) / Intel (QSV) | 🧪 已实现 · 实机未验证 | 已实现并单元测试 PCI ID（`0x10DE`/`0x8086`）与 MFT 厂商选择；实机未验证 |
@@ -189,7 +190,7 @@ flowchart TB
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# 运行 20 项硬件无关单元测试 / 5 项实机硬件 E2E 测试
+# 运行 24 项硬件无关单元测试 / 7 项实机硬件 + WinHTTP E2E 测试
 cargo test
 cargo test -- --ignored --test-threads=1
 

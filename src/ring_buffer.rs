@@ -287,7 +287,8 @@ impl ReplayRingBuffer {
             });
         }
 
-        let end_audio_pts = latest_pts + 2_000_000;
+        // Cover up to 600ms past last video packet so 500ms idle-VFR keepalive never truncates trailing audio
+        let end_audio_pts = latest_pts + 6_000_000;
         let a1_start = self.audio1.partition_point(|a| a.pts_100ns < base_pts);
         let a1_end = self.audio1.partition_point(|a| a.pts_100ns <= end_audio_pts);
         let audio1_out: Vec<EncodedAudioPacket> = self

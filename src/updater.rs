@@ -1,8 +1,9 @@
 use crate::diag;
-use std::ffi::c_void;
+use std::ffi::{c_void, OsStr};
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::PathBuf;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
@@ -80,6 +81,23 @@ pub fn current_arch_label() -> &'static str {
     }
 }
 
+/// Validates that an untrusted release asset name is a plain single-segment filename
+/// with no path traversal, drive prefix, slashes, or control characters.
+pub fn is_safe_asset_filename(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false;
+    }
+    if name == "." || name == ".." || name.contains("..") {
+        return false;
+    }
+    if name.chars().any(|c| {
+        c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+    }) {
+        return false;
+    }
+    Path::new(name).file_name() == Some(OsStr::new(name))
+}
+
 pub fn open_url_in_browser(url: &str) {
     if !url.starts_with("https://") {
         return;
@@ -127,11 +145,8 @@ pub fn check_latest_release() -> UpdateCheckOutcome {
     }
 }
 
-pub fn download_and_launch_update<F>(
-    info: &ReleaseInfo,
-    is_portable: bool,
-    mut on_event: F,
-) where
+pub fn download_and_launch_update<F>(info: &ReleaseInfo, is_portable: bool, mut on_event: F)
+where
     F: FnMut(UpdateDownloadEvent),
 {
     let asset = if is_portable {
@@ -151,8 +166,16 @@ pub fn download_and_launch_update<F>(
         return;
     };
 
+    if !is_safe_asset_filename(&asset.name) {
+        on_event(UpdateDownloadEvent::Failed(
+            "Rejected unsafe asset filename".into(),
+        ));
+        return;
+    }
     if !asset.download_url.starts_with("https://") {
-        on_event(UpdateDownloadEvent::Failed("Insecure download URL rejected".into()));
+        on_event(UpdateDownloadEvent::Failed(
+            "Insecure download URL rejected".into(),
+        ));
         return;
     }
 
@@ -171,59 +194,74 @@ pub fn download_and_launch_update<F>(
     }
     let dst_path = dir.join(&asset.name);
 
-    let expected_size = asset.size;
-    let dl_res = winhttp_download_to_file(&asset.download_url, &dst_path, expected_size, |dl, tot| {
-        on_event(UpdateDownloadEvent::Progress {
-            downloaded: dl,
-            total: tot,
-        });
-    });
+    // Stream SHA-256 while downloading (zero extra RAM / disk read)
+    let actual_hex = match winhttp_download_to_file_with_sha256(
+        &asset.download_url,
+        &dst_path,
+        asset.size,
+        |dl, tot| {
+            on_event(UpdateDownloadEvent::Progress {
+                downloaded: dl,
+                total: tot,
+            });
+        },
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = fs::remove_file(&dst_path);
+            on_event(UpdateDownloadEvent::Failed(e));
+            return;
+        }
+    };
 
-    if let Err(e) = dl_res {
-        let _ = fs::remove_file(&dst_path);
-        on_event(UpdateDownloadEvent::Failed(e));
-        return;
-    }
-
-    // Verify SHA-256 against SHA256SUMS.txt if published with the release
+    // Fail-closed SHA-256 verification whenever SHA256SUMS.txt is published with the release
     if let Some(ref sums_url) = info.sha256sums_url {
         on_event(UpdateDownloadEvent::Verifying);
-        if let Ok(sums_bytes) = winhttp_get_bytes(sums_url, 256 * 1024) {
-            let sums_text = String::from_utf8_lossy(&sums_bytes);
-            if let Some(expected_hex) = parse_sha256sums(&sums_text, &asset.name) {
-                match fs::read(&dst_path) {
-                    Ok(file_bytes) => {
-                        let actual_hex = sha256_hex(&file_bytes);
-                        if !actual_hex.eq_ignore_ascii_case(&expected_hex) {
-                            let _ = fs::remove_file(&dst_path);
-                            diag::log_error(
-                                "updater",
-                                &format!(
-                                    "SHA-256 mismatch for {}: expected={} actual={}",
-                                    asset.name, expected_hex, actual_hex
-                                ),
-                            );
-                            on_event(UpdateDownloadEvent::Failed(
-                                "SHA-256 verification failed! Downloaded file deleted.".into(),
-                            ));
-                            return;
-                        }
-                        diag::log_info(
-                            "updater",
-                            &format!("SHA-256 verified OK for {}", asset.name),
-                        );
-                    }
-                    Err(e) => {
-                        let _ = fs::remove_file(&dst_path);
-                        on_event(UpdateDownloadEvent::Failed(format!(
-                            "Failed to read downloaded file for verification: {}",
-                            e
-                        )));
-                        return;
-                    }
-                }
+        let sums_bytes = match winhttp_get_bytes(sums_url, 256 * 1024) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = fs::remove_file(&dst_path);
+                diag::log_error(
+                    "updater",
+                    &format!("Failed to download SHA256SUMS.txt ({}); aborting update", e),
+                );
+                on_event(UpdateDownloadEvent::Failed(format!(
+                    "SHA-256 checksum download failed: {}",
+                    e
+                )));
+                return;
             }
+        };
+        let sums_text = String::from_utf8_lossy(&sums_bytes);
+        let Some(expected_hex) = parse_sha256sums(&sums_text, &asset.name) else {
+            let _ = fs::remove_file(&dst_path);
+            diag::log_error(
+                "updater",
+                &format!("SHA256SUMS.txt missing entry for {}; aborting update", asset.name),
+            );
+            on_event(UpdateDownloadEvent::Failed(
+                "SHA-256 entry missing in SHA256SUMS.txt; downloaded file deleted.".into(),
+            ));
+            return;
+        };
+        if !actual_hex.eq_ignore_ascii_case(&expected_hex) {
+            let _ = fs::remove_file(&dst_path);
+            diag::log_error(
+                "updater",
+                &format!(
+                    "SHA-256 mismatch for {}: expected={} actual={}",
+                    asset.name, expected_hex, actual_hex
+                ),
+            );
+            on_event(UpdateDownloadEvent::Failed(
+                "SHA-256 verification failed! Downloaded file deleted.".into(),
+            ));
+            return;
         }
+        diag::log_info(
+            "updater",
+            &format!("SHA-256 verified OK for {}", asset.name),
+        );
     }
 
     let launch_as_installer = !is_portable && asset.name.to_ascii_lowercase().ends_with(".exe");
@@ -249,9 +287,9 @@ pub fn download_and_launch_update<F>(
         }
         on_event(UpdateDownloadEvent::Launched { is_portable: false });
     } else {
-        // Portable ZIP: open Explorer with the verified ZIP selected so user keeps portable.txt & config.toml safe
-        let arg = format!("/select,\"{}\"", dst_path.to_string_lossy());
-        let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+        // Portable ZIP: use raw_arg so Rust does not escape quotes for explorer.exe /select
+        let raw = format!("/select,\"{}\"", dst_path.to_string_lossy());
+        let _ = std::process::Command::new("explorer.exe").raw_arg(raw).spawn();
         on_event(UpdateDownloadEvent::Launched { is_portable: true });
     }
 }
@@ -270,6 +308,14 @@ impl Drop for WinHttpGuard {
             }
         }
     }
+}
+
+/// Structurally enforces child-first drop order: `request` -> `connect` -> `session`.
+struct HttpsRequest {
+    request: WinHttpGuard,
+    _connect: WinHttpGuard,
+    _session: WinHttpGuard,
+    content_len: u64,
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -298,7 +344,7 @@ fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
     Ok((host, port, path.to_string()))
 }
 
-unsafe fn open_https_request(url: &str) -> Result<(WinHttpGuard, WinHttpGuard, WinHttpGuard, u64), String> {
+unsafe fn open_https_request(url: &str) -> Result<HttpsRequest, String> {
     let (host, port, path) = parse_https_url(url)?;
     let ua = to_wide(&format!("ReplayRS/{}", CURRENT_VERSION));
 
@@ -347,16 +393,17 @@ unsafe fn open_https_request(url: &str) -> Result<(WinHttpGuard, WinHttpGuard, W
     }
     let request_guard = WinHttpGuard(request);
 
-    // Follow HTTPS -> HTTPS redirects (GitHub releases -> objects.githubusercontent.com) but forbid HTTPS -> HTTP downgrade
+    // Strictly forbid HTTPS -> HTTP downgrade redirects
     let redir_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-    let _ = WinHttpSetOption(
+    WinHttpSetOption(
         Some(request),
         WINHTTP_OPTION_REDIRECT_POLICY,
         Some(std::slice::from_raw_parts(
             &redir_policy as *const u32 as *const u8,
             std::mem::size_of::<u32>(),
         )),
-    );
+    )
+    .map_err(|e| format!("Failed to enforce HTTPS redirect policy: {}", e))?;
 
     let hdrs: Vec<u16> = "Accept: application/vnd.github+json, application/octet-stream\r\n"
         .encode_utf16()
@@ -401,25 +448,35 @@ unsafe fn open_https_request(url: &str) -> Result<(WinHttpGuard, WinHttpGuard, W
         0
     };
 
-    Ok((session_guard, connect_guard, request_guard, total_len))
+    Ok(HttpsRequest {
+        request: request_guard,
+        _connect: connect_guard,
+        _session: session_guard,
+        content_len: total_len,
+    })
 }
 
 fn winhttp_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     unsafe {
-        let (_s, _c, req, total_len) = open_https_request(url)?;
-        let mut out = Vec::with_capacity((total_len as usize).min(max_bytes).min(256 * 1024));
+        let req = open_https_request(url)?;
+        let mut out = Vec::with_capacity((req.content_len as usize).min(max_bytes).min(256 * 1024));
         let mut buf = [0u8; 16384];
         loop {
             let mut avail: u32 = 0;
-            WinHttpQueryDataAvailable(req.0, &mut avail)
+            WinHttpQueryDataAvailable(req.request.0, &mut avail)
                 .map_err(|e| format!("Read check failed: {}", e))?;
             if avail == 0 {
                 break;
             }
             let to_read = (avail as usize).min(buf.len()) as u32;
             let mut read_now: u32 = 0;
-            WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, to_read, &mut read_now)
-                .map_err(|e| format!("Read failed: {}", e))?;
+            WinHttpReadData(
+                req.request.0,
+                buf.as_mut_ptr() as *mut c_void,
+                to_read,
+                &mut read_now,
+            )
+            .map_err(|e| format!("Read failed: {}", e))?;
             if read_now == 0 {
                 break;
             }
@@ -432,34 +489,41 @@ fn winhttp_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     }
 }
 
-fn winhttp_download_to_file<F>(
+fn winhttp_download_to_file_with_sha256<F>(
     url: &str,
     dst: &PathBuf,
     fallback_total: u64,
     mut on_progress: F,
-) -> Result<(), String>
+) -> Result<String, String>
 where
     F: FnMut(u64, u64),
 {
     unsafe {
-        let (_s, _c, req, hdr_len) = open_https_request(url)?;
+        let req = open_https_request(url)?;
+        let hdr_len = req.content_len;
         let total = if hdr_len > 0 { hdr_len } else { fallback_total };
         let mut file = File::create(dst).map_err(|e| format!("Create file failed: {}", e))?;
+        let mut hasher = Sha256::new();
         let mut buf = [0u8; 32768];
         let mut downloaded: u64 = 0;
         let max_size: u64 = 200 * 1024 * 1024; // 200 MB sanity ceiling
 
         loop {
             let mut avail: u32 = 0;
-            WinHttpQueryDataAvailable(req.0, &mut avail)
+            WinHttpQueryDataAvailable(req.request.0, &mut avail)
                 .map_err(|e| format!("Download read check failed: {}", e))?;
             if avail == 0 {
                 break;
             }
             let to_read = (avail as usize).min(buf.len()) as u32;
             let mut read_now: u32 = 0;
-            WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, to_read, &mut read_now)
-                .map_err(|e| format!("Download read failed: {}", e))?;
+            WinHttpReadData(
+                req.request.0,
+                buf.as_mut_ptr() as *mut c_void,
+                to_read,
+                &mut read_now,
+            )
+            .map_err(|e| format!("Download read failed: {}", e))?;
             if read_now == 0 {
                 break;
             }
@@ -467,20 +531,28 @@ where
             if downloaded > max_size {
                 return Err("Downloaded file exceeded safety limit".into());
             }
-            file.write_all(&buf[..read_now as usize])
+            let chunk = &buf[..read_now as usize];
+            file.write_all(chunk)
                 .map_err(|e| format!("Write file failed: {}", e))?;
+            hasher.update(chunk);
             on_progress(downloaded, total.max(downloaded));
         }
         file.flush().map_err(|e| format!("Flush file failed: {}", e))?;
         if downloaded == 0 {
             return Err("Downloaded file was empty".into());
         }
-        Ok(())
+        if hdr_len > 0 && downloaded != hdr_len {
+            return Err(format!(
+                "Incomplete download ({} / {} bytes)",
+                downloaded, hdr_len
+            ));
+        }
+        Ok(hasher.finalize_hex())
     }
 }
 
 // =========================================================================
-// Lightweight GitHub Release JSON Parser (no serde_json dependency needed)
+// Lightweight O(N) GitHub Release JSON Parser (with UTF-16 surrogate pairs)
 // =========================================================================
 
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
@@ -490,18 +562,31 @@ fn skip_ws(b: &[u8], mut i: usize) -> usize {
     i
 }
 
+fn parse_hex4(b: &[u8], start: usize) -> Option<u16> {
+    let slice = b.get(start..start + 4)?;
+    let s = std::str::from_utf8(slice).ok()?;
+    u16::from_str_radix(s, 16).ok()
+}
+
 fn parse_json_string(b: &[u8], start: usize) -> Option<(String, usize)> {
     if b.get(start) != Some(&b'"') {
         return None;
     }
     let mut i = start + 1;
+    let mut span_start = i;
     let mut out = String::new();
     while i < b.len() {
         let c = b[i];
         if c == b'"' {
+            if i > span_start {
+                out.push_str(std::str::from_utf8(&b[span_start..i]).ok()?);
+            }
             return Some((out, i + 1));
         }
         if c == b'\\' {
+            if i > span_start {
+                out.push_str(std::str::from_utf8(&b[span_start..i]).ok()?);
+            }
             i += 1;
             if i >= b.len() {
                 return None;
@@ -515,25 +600,35 @@ fn parse_json_string(b: &[u8], start: usize) -> Option<(String, usize)> {
                 b't' => out.push('\t'),
                 b'b' => out.push('\x08'),
                 b'f' => out.push('\x0C'),
-                b'u' if i + 4 < b.len() => {
-                    if let Ok(hex_str) = std::str::from_utf8(&b[i + 1..i + 5]) {
-                        if let Ok(code) = u32::from_str_radix(hex_str, 16) {
-                            if let Some(ch) = char::from_u32(code) {
-                                out.push(ch);
+                b'u' => {
+                    if let Some(code) = parse_hex4(b, i + 1) {
+                        i += 4;
+                        if (0xD800..=0xDBFF).contains(&code)
+                            && b.get(i + 1) == Some(&b'\\')
+                            && b.get(i + 2) == Some(&b'u')
+                        {
+                            if let Some(low) = parse_hex4(b, i + 3) {
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    let combined = 0x10000
+                                        + (((code as u32) - 0xD800) << 10)
+                                        + ((low as u32) - 0xDC00);
+                                    if let Some(ch) = char::from_u32(combined) {
+                                        out.push(ch);
+                                    }
+                                    i += 6;
+                                }
                             }
+                        } else if let Some(ch) = char::from_u32(code as u32) {
+                            out.push(ch);
                         }
                     }
-                    i += 4;
                 }
                 other => out.push(other as char),
             }
             i += 1;
+            span_start = i;
         } else {
-            // Copy UTF-8 scalar cleanly
-            let s = std::str::from_utf8(&b[i..]).ok()?;
-            let ch = s.chars().next()?;
-            out.push(ch);
-            i += ch.len_utf8();
+            i += 1;
         }
     }
     None
@@ -711,7 +806,9 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> Option<Re
                 }
                 "html_url" => {
                     if let Some((v, next)) = parse_json_string(b, p) {
-                        html_url = v;
+                        if v.starts_with("https://") {
+                            html_url = v;
+                        }
                         p = next;
                     } else {
                         p = skip_json_value(b, p)?;
@@ -732,7 +829,9 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> Option<Re
                     } else {
                         loop {
                             if let Some((asset, next)) = parse_asset_object(b, p) {
-                                if !asset.name.is_empty() && !asset.download_url.is_empty() {
+                                if is_safe_asset_filename(&asset.name)
+                                    && asset.download_url.starts_with("https://")
+                                {
                                     assets.push(asset);
                                 }
                                 p = next;
@@ -819,8 +918,10 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> Option<Re
 pub fn parse_sha256sums(content: &str, filename: &str) -> Option<String> {
     for line in content.lines() {
         let mut parts = line.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?.trim_start_matches('*');
+        let (Some(hash), Some(raw_name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let name = raw_name.trim_start_matches('*');
         if name.eq_ignore_ascii_case(filename)
             && hash.len() == 64
             && hash.bytes().all(|b| b.is_ascii_hexdigit())
@@ -832,10 +933,17 @@ pub fn parse_sha256sums(content: &str, filename: &str) -> Option<String> {
 }
 
 // =========================================================================
-// Pure-Rust FIPS-180-4 SHA-256 (zero external crate dependencies)
+// Pure-Rust Streaming FIPS-180-4 SHA-256 (~120 bytes RAM, zero dependencies)
 // =========================================================================
 
-pub fn sha256_hex(data: &[u8]) -> String {
+pub struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256 {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -846,21 +954,21 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
 
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(data.len() + 72);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
+    pub fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    let mut w = [0u32; 64];
-    for chunk in msg.chunks_exact(64) {
+    fn compress(h: &mut [u32; 8], chunk: &[u8; 64]) {
+        let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
                 chunk[i * 4],
@@ -877,14 +985,14 @@ pub fn sha256_hex(data: &[u8]) -> String {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let t1 = hh
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(K[i])
+                .wrapping_add(Self::K[i])
                 .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
@@ -909,11 +1017,61 @@ pub fn sha256_hex(data: &[u8]) -> String {
         h[7] = h[7].wrapping_add(hh);
     }
 
-    let mut hex = String::with_capacity(64);
-    for word in h {
-        hex.push_str(&format!("{:08x}", word));
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            if data.len() < need {
+                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+                self.buf_len += data.len();
+                return;
+            }
+            self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
+            let block = self.buf;
+            Self::compress(&mut self.h, &block);
+            self.buf_len = 0;
+            data = &data[need..];
+        }
+        let mut chunks = data.chunks_exact(64);
+        for chunk in &mut chunks {
+            let block: &[u8; 64] = chunk.try_into().unwrap();
+            Self::compress(&mut self.h, block);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
     }
-    hex
+
+    pub fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            Self::compress(&mut self.h, &block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.h, &block);
+
+        let mut hex = String::with_capacity(64);
+        for word in self.h {
+            hex.push_str(&format!("{:08x}", word));
+        }
+        hex
+    }
+}
+
+#[cfg(test)]
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize_hex()
 }
 
 #[cfg(test)]
@@ -930,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn sha256_matches_nist_test_vectors() {
+    fn sha256_matches_nist_test_vectors_and_streaming() {
         assert_eq!(
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -939,36 +1097,53 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        let msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let mut h = Sha256::new();
+        for chunk in msg.chunks(7) {
+            h.update(chunk);
+        }
+        assert_eq!(
+            h.finalize_hex(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
     }
 
     #[test]
-    fn parse_github_release_json_extracts_assets_and_sha256sums() {
+    fn parse_github_release_json_extracts_assets_surrogates_and_rejects_traversal() {
         let sample = r###"{
-            "tag_name": "v2.1.0",
-            "html_url": "https://github.com/Warabimochiy/ReplayRS/releases/tag/v2.1.0",
-            "body": "## ReplayRS v2.1.0\n- Smooth frame pacing\n- Built-in updater",
+            "tag_name": "v2.1.1",
+            "html_url": "https://github.com/Warabimochiy/ReplayRS/releases/tag/v2.1.1",
+            "body": "## ReplayRS v2.1.1 \uD83D\uDE80\n- Smooth frame pacing",
             "assets": [
-                {"name": "ReplayRS-Setup.exe", "size": 5800000, "browser_download_url": "https://github.com/Warabimochiy/ReplayRS/releases/download/v2.1.0/ReplayRS-Setup.exe"},
-                {"name": "ReplayRS-v2.1.0-win64-portable.zip", "size": 2500000, "browser_download_url": "https://github.com/Warabimochiy/ReplayRS/releases/download/v2.1.0/ReplayRS-v2.1.0-win64-portable.zip"},
-                {"name": "ReplayRS-v2.1.0-win86-portable.zip", "size": 2490000, "browser_download_url": "https://github.com/Warabimochiy/ReplayRS/releases/download/v2.1.0/ReplayRS-v2.1.0-win86-portable.zip"},
-                {"name": "SHA256SUMS.txt", "size": 290, "browser_download_url": "https://github.com/Warabimochiy/ReplayRS/releases/download/v2.1.0/SHA256SUMS.txt"}
+                {"name": "..\\evil.exe", "size": 100, "browser_download_url": "https://github.com/evil.exe"},
+                {"name": "ReplayRS-Setup.exe", "size": 5800000, "browser_download_url": "https://github.com/Warabimochiy/ReplayRS/releases/download/v2.1.1/ReplayRS-Setup.exe"},
+                {"name": "ReplayRS-v2.1.1-win64-portable.zip", "size": 2500000, "browser_download_url": "https://github.com/Warabimochiy/ReplayRS/releases/download/v2.1.1/ReplayRS-v2.1.1-win64-portable.zip"},
+                {"name": "ReplayRS-v2.1.1-win86-portable.zip", "size": 2490000, "browser_download_url": "https://github.com/Warabimochiy/ReplayRS/releases/download/v2.1.1/ReplayRS-v2.1.1-win86-portable.zip"},
+                {"name": "SHA256SUMS.txt", "size": 290, "browser_download_url": "https://github.com/Warabimochiy/ReplayRS/releases/download/v2.1.1/SHA256SUMS.txt"}
             ]
         }"###;
-        let info = parse_github_release_json(sample, "2.0.2").expect("parse release json");
-        assert_eq!(info.tag_name, "v2.1.0");
-        assert_eq!(info.version, "2.1.0");
+        let info = parse_github_release_json(sample, "2.1.0").expect("parse release json");
+        assert_eq!(info.tag_name, "v2.1.1");
         assert!(info.is_newer);
+        assert!(info.notes_preview.contains('🚀'));
         assert_eq!(info.installer_asset.as_ref().unwrap().name, "ReplayRS-Setup.exe");
         assert!(info.portable_asset.is_some());
         assert!(info.sha256sums_url.unwrap().ends_with("SHA256SUMS.txt"));
+        assert!(!is_safe_asset_filename("..\\evil.exe"));
+        assert!(!is_safe_asset_filename("dir/ReplayRS-Setup.exe"));
+        assert!(is_safe_asset_filename("ReplayRS-Setup.exe"));
     }
 
     #[test]
-    fn parse_sha256sums_matches_exact_filename() {
-        let sums = "415d4d9e3c6a1ecf79b191fd9f467c01f3bdcf14f6d759d3610a68620720ab0d  ReplayRS-Setup.exe\n1abe06fe9762f387d3d46084418124f33db93d79fe9cd9d860f0481074cb6e7f  ReplayRS-v2.0.2-win64-portable.zip\n";
+    fn parse_sha256sums_skips_blank_and_comment_lines() {
+        let sums = "\n# SHA-256 checksums\n\n415d4d9e3c6a1ecf79b191fd9f467c01f3bdcf14f6d759d3610a68620720ab0d  ReplayRS-Setup.exe\n1abe06fe9762f387d3d46084418124f33db93d79fe9cd9d860f0481074cb6e7f  *ReplayRS-v2.0.2-win64-portable.zip\n";
         assert_eq!(
             parse_sha256sums(sums, "ReplayRS-Setup.exe").as_deref(),
             Some("415d4d9e3c6a1ecf79b191fd9f467c01f3bdcf14f6d759d3610a68620720ab0d")
+        );
+        assert_eq!(
+            parse_sha256sums(sums, "ReplayRS-v2.0.2-win64-portable.zip").as_deref(),
+            Some("1abe06fe9762f387d3d46084418124f33db93d79fe9cd9d860f0481074cb6e7f")
         );
         assert!(parse_sha256sums(sums, "missing.exe").is_none());
     }
