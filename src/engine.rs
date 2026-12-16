@@ -1,5 +1,5 @@
 use crate::audio::{AudioPipeline, AudioSharedState};
-use crate::capture::{CaptureError, CaptureSource, GpuCapture};
+use crate::capture::{CaptureError, CaptureSource, FrameFreshness, GpuCapture};
 use crate::config::{
     AppConfig, AudioTrackMode, CaptureBackend, CaptureTargetMode, ResolutionPreset,
 };
@@ -218,8 +218,18 @@ impl ReplayEngine {
 
                         let frame_dur_ns: u64 = 1_000_000_000 / (cfg_clone.fps.max(1) as u64);
                         let frame_dur_100ns: i64 = (frame_dur_ns / 100) as i64;
+                        let idle_vfr = cfg_clone.idle_vfr_power_save;
+                        let gop_100ns: i64 =
+                            (cfg_clone.keyframe_interval_sec.max(1) as i64) * 10_000_000;
+                        let idle_grace_100ns: i64 = 2_500_000; // 250ms full-rate grace after last active screen update
+                        let minor_keepalive_100ns: i64 = 2_000_000; // 5 fps for tiny localized UI repaints (<2% area)
+                        let idle_keepalive_100ns: i64 = 10_000_000; // 1 fps keepalive when screen is static
                         let mut frame_idx: u64 = 0;
                         let mut last_pts_100ns: i64 = -1;
+                        let mut last_fresh_pts_100ns: i64 = -1;
+                        let mut last_submitted_pts_100ns: i64 = -1;
+                        let mut last_idle_kf_pts_100ns: i64 = -1;
+                        let mut force_submit_once: bool = true;
                         let mut consecutive_transient_errs: u32 = 0;
                         let mut was_paused = paused_clone.load(Ordering::Relaxed);
 
@@ -244,6 +254,7 @@ impl ReplayEngine {
                                     cur_w = nw;
                                     cur_h = nh;
                                     consecutive_transient_errs = 0;
+                                    force_submit_once = true;
                                     continue;
                                 } else {
                                     audio.stop();
@@ -272,6 +283,8 @@ impl ReplayEngine {
                             {
                                 was_paused = false;
                                 enc.request_flush_and_keyframe();
+                                force_submit_once = true;
+                                last_idle_kf_pts_100ns = -1;
                                 let p_ns = paused_accum_clone.load(Ordering::Acquire);
                                 let active_ns = (Instant::now().duration_since(epoch).as_nanos()
                                     as u64)
@@ -281,6 +294,7 @@ impl ReplayEngine {
 
                             if force_idr_clone.swap(false, Ordering::AcqRel) {
                                 enc.request_keyframe();
+                                force_submit_once = true;
                             }
 
                             let p_ns = paused_accum_clone.load(Ordering::Acquire);
@@ -326,7 +340,17 @@ impl ReplayEngine {
                             last_pts_100ns = pts_100ns;
                             frame_idx += 1;
 
-                            match cap.capture_nv12(0) {
+                            let in_grace = last_fresh_pts_100ns >= 0
+                                && pts_100ns.saturating_sub(last_fresh_pts_100ns)
+                                    < idle_grace_100ns;
+                            let allow_minor_now = !idle_vfr
+                                || force_submit_once
+                                || last_submitted_pts_100ns < 0
+                                || in_grace
+                                || pts_100ns.saturating_sub(last_submitted_pts_100ns)
+                                    >= minor_keepalive_100ns;
+
+                            match cap.capture_nv12(0, !allow_minor_now) {
                                 Ok(Some(tracked)) => {
                                     consecutive_transient_errs = 0;
 
@@ -356,6 +380,7 @@ impl ReplayEngine {
                                                 enc = new_enc;
                                                 cur_w = rw;
                                                 cur_h = rh;
+                                                force_submit_once = true;
                                                 continue;
                                             } else {
                                                 audio.stop();
@@ -386,15 +411,69 @@ impl ReplayEngine {
                                             }
                                         }
                                     }
-                                    let submitted = enc.submit_frame(GpuVideoFrame {
-                                        tracked,
-                                        pts_100ns,
-                                        duration_100ns: frame_dur_100ns,
-                                    });
-                                    if !submitted {
-                                        if let Ok(mut rb) = ring_clone.lock() {
-                                            rb.dropped_frames_total += 1;
+                                    let should_submit = match tracked.freshness {
+                                        FrameFreshness::Full => {
+                                            last_fresh_pts_100ns = pts_100ns;
+                                            true
                                         }
+                                        FrameFreshness::Minor => {
+                                            if allow_minor_now {
+                                                if idle_vfr
+                                                    && !in_grace
+                                                    && (last_idle_kf_pts_100ns < 0
+                                                        || pts_100ns
+                                                            .saturating_sub(last_idle_kf_pts_100ns)
+                                                            >= gop_100ns)
+                                                {
+                                                    enc.request_keyframe();
+                                                    last_idle_kf_pts_100ns = pts_100ns;
+                                                }
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        FrameFreshness::Static => {
+                                            if !idle_vfr
+                                                || force_submit_once
+                                                || last_submitted_pts_100ns < 0
+                                                || in_grace
+                                            {
+                                                true
+                                            } else if pts_100ns
+                                                .saturating_sub(last_submitted_pts_100ns)
+                                                >= idle_keepalive_100ns
+                                            {
+                                                if last_idle_kf_pts_100ns < 0
+                                                    || pts_100ns
+                                                        .saturating_sub(last_idle_kf_pts_100ns)
+                                                        >= gop_100ns
+                                                {
+                                                    enc.request_keyframe();
+                                                    last_idle_kf_pts_100ns = pts_100ns;
+                                                }
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                    };
+
+                                    if should_submit {
+                                        force_submit_once = false;
+                                        last_submitted_pts_100ns = pts_100ns;
+                                        let submitted = enc.submit_frame(GpuVideoFrame {
+                                            tracked,
+                                            pts_100ns,
+                                            duration_100ns: frame_dur_100ns,
+                                        });
+                                        if !submitted {
+                                            if let Ok(mut rb) = ring_clone.lock() {
+                                                rb.dropped_frames_total += 1;
+                                            }
+                                        }
+                                    } else {
+                                        drop(tracked);
                                     }
                                 }
                                 Ok(None) => {}
@@ -421,6 +500,7 @@ impl ReplayEngine {
                                         cur_w = nw;
                                         cur_h = nh;
                                         consecutive_transient_errs = 0;
+                                        force_submit_once = true;
                                     } else {
                                         audio.stop();
                                         if let Some(ht) = htimer {
@@ -476,6 +556,7 @@ impl ReplayEngine {
                                             cur_w = nw;
                                             cur_h = nh;
                                             consecutive_transient_errs = 0;
+                                            force_submit_once = true;
                                         } else {
                                             audio.stop();
                                             if let Some(ht) = htimer {
@@ -658,7 +739,21 @@ impl ReplayEngine {
             .ok_or_else(|| i18n::strings(lang).err_no_keyframe.to_string())?;
 
         let dur_sec = match (snapshot.video.first(), snapshot.video.last()) {
-            (Some(f), Some(l)) => (l.pts_100ns - f.pts_100ns) as f64 / 10_000_000.0,
+            (Some(f), Some(l)) => {
+                let v_end = l.pts_100ns + l.duration_100ns.max(1);
+                let a1_end = snapshot
+                    .audio_track1
+                    .last()
+                    .map(|p| p.pts_100ns + p.duration_100ns.max(1))
+                    .unwrap_or(0);
+                let a2_end = snapshot
+                    .audio_track2
+                    .last()
+                    .map(|p| p.pts_100ns + p.duration_100ns.max(1))
+                    .unwrap_or(0);
+                let max_end = v_end.max(a1_end).max(a2_end);
+                (max_end - f.pts_100ns).max(0) as f64 / 10_000_000.0
+            }
             _ => 0.0,
         };
         Ok((snapshot, dur_sec))

@@ -260,6 +260,19 @@ unsafe fn write_mp4_passthrough(snapshot: &ReplaySnapshot, out_path: &Path) -> R
         .BeginWriting()
         .map_err(|e| format!("SinkWriter BeginWriting: {}", e))?;
 
+    let max_audio_end_pts = snapshot
+        .audio_track1
+        .last()
+        .map(|p| p.pts_100ns + p.duration_100ns.max(1))
+        .unwrap_or(0)
+        .max(
+            snapshot
+                .audio_track2
+                .last()
+                .map(|p| p.pts_100ns + p.duration_100ns.max(1))
+                .unwrap_or(0),
+        );
+
     let mut vi = 0usize;
     let mut a1i = 0usize;
     let mut a2i = 0usize;
@@ -296,12 +309,21 @@ unsafe fn write_mp4_passthrough(snapshot: &ReplaySnapshot, out_path: &Path) -> R
                 vi += 1;
                 let pts = pkt.pts_100ns.max(last_v_pts + 1);
                 last_v_pts = pts;
+                let base_dur = pkt.duration_100ns.max(1);
+                // Compute true VFR frame duration so static idle-skipped frames hold accurately in all players
+                let dur = if let Some(next_v) = snapshot.video.get(vi) {
+                    (next_v.pts_100ns - pts).clamp(base_dur, 30_000_000)
+                } else if max_audio_end_pts > pts {
+                    (max_audio_end_pts - pts).clamp(base_dur, 30_000_000)
+                } else {
+                    base_dur
+                };
                 write_sample(
                     &writer,
                     video_stream_idx,
                     &pkt.data,
                     pts,
-                    pkt.duration_100ns.max(1),
+                    dur,
                     pkt.is_keyframe,
                 )?;
             }
@@ -553,43 +575,37 @@ unsafe fn stream_live_packets_to_mp4(
     let mut last_v_pts: i64 = 0;
     let mut last_a1_pts: i64 = -1;
     let mut last_a2_pts: i64 = -1;
-
-    write_sample(
-        &writer,
-        video_idx,
-        &first_video.data,
-        0,
-        first_video.duration_100ns.max(1),
-        true,
-    )?;
+    let mut last_a1_end: i64 = 0;
+    let mut last_a2_end: i64 = 0;
+    let mut pending_v = Some((first_video, 0i64));
 
     while let Ok(pkt) = rx.recv() {
         match pkt {
             LivePacket::Video(v) => {
                 let rel = (v.pts_100ns - base_pts).max(last_v_pts + 1);
+                if let Some((prev_v, prev_rel)) = pending_v.take() {
+                    let base_dur = prev_v.duration_100ns.max(1);
+                    let dur = (rel - prev_rel).clamp(base_dur, 30_000_000);
+                    write_sample(
+                        &writer,
+                        video_idx,
+                        &prev_v.data,
+                        prev_rel,
+                        dur,
+                        prev_v.is_keyframe,
+                    )?;
+                }
                 last_v_pts = rel;
-                write_sample(
-                    &writer,
-                    video_idx,
-                    &v.data,
-                    rel,
-                    v.duration_100ns.max(1),
-                    v.is_keyframe,
-                )?;
+                pending_v = Some((v, rel));
             }
             LivePacket::Audio { track: 0, pkt: a } => {
                 if let Some(idx) = audio1_idx {
                     if a.pts_100ns >= base_pts {
                         let rel = (a.pts_100ns - base_pts).max(last_a1_pts + 1);
+                        let dur = a.duration_100ns.max(1);
                         last_a1_pts = rel;
-                        write_sample(
-                            &writer,
-                            idx,
-                            &a.data,
-                            rel,
-                            a.duration_100ns.max(1),
-                            false,
-                        )?;
+                        last_a1_end = rel + dur;
+                        write_sample(&writer, idx, &a.data, rel, dur, false)?;
                     }
                 }
             }
@@ -597,15 +613,10 @@ unsafe fn stream_live_packets_to_mp4(
                 if let Some(idx) = audio2_idx {
                     if a.pts_100ns >= base_pts {
                         let rel = (a.pts_100ns - base_pts).max(last_a2_pts + 1);
+                        let dur = a.duration_100ns.max(1);
                         last_a2_pts = rel;
-                        write_sample(
-                            &writer,
-                            idx,
-                            &a.data,
-                            rel,
-                            a.duration_100ns.max(1),
-                            false,
-                        )?;
+                        last_a2_end = rel + dur;
+                        write_sample(&writer, idx, &a.data, rel, dur, false)?;
                     }
                 }
             }
@@ -613,8 +624,24 @@ unsafe fn stream_live_packets_to_mp4(
         }
     }
 
+    let mut final_end_pts = last_v_pts;
+    if let Some((prev_v, prev_rel)) = pending_v.take() {
+        let base_dur = prev_v.duration_100ns.max(1);
+        let tail_end = last_a1_end.max(last_a2_end).max(prev_rel + base_dur);
+        let dur = (tail_end - prev_rel).clamp(base_dur, 30_000_000);
+        write_sample(
+            &writer,
+            video_idx,
+            &prev_v.data,
+            prev_rel,
+            dur,
+            prev_v.is_keyframe,
+        )?;
+        final_end_pts = (prev_rel + dur).max(tail_end);
+    }
+
     writer.Finalize().map_err(|e| format!("Finalize: {e}"))?;
-    Ok(last_v_pts as f64 / 10_000_000.0)
+    Ok(final_end_pts as f64 / 10_000_000.0)
 }
 
 // =========================================================================

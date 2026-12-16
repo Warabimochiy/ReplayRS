@@ -552,6 +552,7 @@ mod hw_e2e_tests {
         cfg.capture_target = CaptureTargetMode::Monitor;
         cfg.resolution_preset = ResolutionPreset::P720;
         cfg.fps = 60;
+        cfg.idle_vfr_power_save = false;
         cfg.codec = VideoCodec::Hevc;
         cfg.video_bitrate_mbps = 15;
         cfg.keyframe_interval_sec = 1;
@@ -609,6 +610,7 @@ mod hw_e2e_tests {
         cfg.capture_target = CaptureTargetMode::Monitor;
         cfg.resolution_preset = ResolutionPreset::P720;
         cfg.fps = 60;
+        cfg.idle_vfr_power_save = false;
         cfg.codec = VideoCodec::Hevc;
         cfg.video_bitrate_mbps = 15;
         cfg.keyframe_interval_sec = 1;
@@ -654,6 +656,7 @@ mod hw_e2e_tests {
         cfg.capture_target = CaptureTargetMode::Monitor;
         cfg.resolution_preset = ResolutionPreset::P720;
         cfg.fps = 60;
+        cfg.idle_vfr_power_save = false;
         cfg.codec = VideoCodec::Hevc;
         cfg.video_bitrate_mbps = 15;
         cfg.keyframe_interval_sec = 1;
@@ -693,6 +696,7 @@ mod hw_e2e_tests {
         cfg.capture_backend = CaptureBackend::Wgc;
         cfg.resolution_preset = ResolutionPreset::P720;
         cfg.fps = 60;
+        cfg.idle_vfr_power_save = false;
         cfg.codec = VideoCodec::H264;
         cfg.mp4_faststart = true;
         cfg.video_bitrate_mbps = 15;
@@ -740,6 +744,7 @@ mod hw_e2e_tests {
         cfg.capture_backend = CaptureBackend::DxgiDuplication;
         cfg.resolution_preset = ResolutionPreset::P720;
         cfg.fps = 30;
+        cfg.idle_vfr_power_save = false;
         cfg.codec = VideoCodec::H264;
         cfg.encoder_preference = EncoderPreference::Software;
         cfg.mp4_faststart = true;
@@ -778,5 +783,54 @@ mod hw_e2e_tests {
         assert!(vf >= 60, "Expected >=60 video frames from CPU SW encoder, got {}", vf);
         assert_eq!(acnt, 1);
         assert!(peak > 0.01);
+    }
+
+    #[test]
+    #[ignore]
+    fn hw_e2e_idle_vfr_power_save_and_av_sync() {
+        let out_dir = std::env::temp_dir().join("replayrs_e2e_idle_vfr");
+        let _ = fs::create_dir_all(&out_dir);
+        let mut cfg = config::load_config();
+        cfg.always_on_startup = true;
+        cfg.output_dir = out_dir.to_string_lossy().to_string();
+        cfg.capture_target = CaptureTargetMode::Monitor;
+        cfg.capture_backend = CaptureBackend::DxgiDuplication;
+        cfg.resolution_preset = ResolutionPreset::P720;
+        cfg.fps = 60;
+        cfg.idle_vfr_power_save = true;
+        cfg.codec = VideoCodec::Hevc;
+        cfg.mp4_faststart = true;
+        cfg.video_bitrate_mbps = 15;
+        cfg.keyframe_interval_sec = 1;
+        cfg.replay_duration_sec = 5;
+        cfg.capture_system_audio = true;
+        cfg.capture_mic_audio = false;
+
+        let eng = ReplayEngine::start(cfg, None).expect("idle VFR engine start");
+        thread::sleep(Duration::from_millis(900));
+        sound::play_save_chime(0.8);
+        thread::sleep(Duration::from_millis(2400));
+        let st = eng.stats();
+        let save_res = eng.save_replay();
+        eng.stop();
+
+        let (path, dur) = save_res.expect("idle VFR save_replay failed");
+        let is_fs = muxer::verify_mp4_is_faststart(&path).expect("verify faststart");
+        let (vf, acnt, apkt, peak, rms) = inspect_mp4(&path).expect("inspect idle vfr mp4");
+        println!(
+            "Idle VFR MP4: faststart={} dur={:.2}s vf={} total_enc={} acnt={} apkt={} peak={:.3} rms={:.4}",
+            is_fs, dur, vf, st.encoded_frames_total, acnt, apkt, peak, rms
+        );
+        let _ = fs::remove_dir_all(&out_dir);
+        assert!(is_fs, "Expected FastStart MP4");
+        assert!(dur >= 2.3, "Expected >=2.3s clip duration under idle VFR, got {:.2}s", dur);
+        assert!(vf >= 2, "Expected >=2 video frames, got {}", vf);
+        assert!(
+            vf <= 80,
+            "Expected Smart Idle VFR to skip most redundant static frames (<=80 vs ~195 CFR), got {}",
+            vf
+        );
+        assert_eq!(acnt, 1);
+        assert!(peak > 0.01, "Expected non-silent audio under idle VFR, peak={}", peak);
     }
 }

@@ -221,6 +221,7 @@ pub struct AppConfig {
     pub output_dir: String,
     pub filename_prefix: String,
     pub mp4_faststart: bool,
+    pub idle_vfr_power_save: bool,
     pub play_save_sound: bool,
     pub save_sound_volume: f32, // 0.0..2.0
     pub show_save_overlay: bool,
@@ -281,6 +282,7 @@ impl Default for AppConfig {
             output_dir: default_out,
             filename_prefix: "Replay".to_string(),
             mp4_faststart: true,
+            idle_vfr_power_save: true,
             play_save_sound: true,
             save_sound_volume: 1.0,
             show_save_overlay: true,
@@ -363,6 +365,7 @@ impl AppConfig {
             || self.encoder_preference != other.encoder_preference
             || self.auto_codec_fallback != other.auto_codec_fallback
             || self.allow_software_fallback != other.allow_software_fallback
+            || self.idle_vfr_power_save != other.idle_vfr_power_save
             || self.rate_control != other.rate_control
             || self.video_bitrate_mbps != other.video_bitrate_mbps
             || self.keyframe_interval_sec != other.keyframe_interval_sec

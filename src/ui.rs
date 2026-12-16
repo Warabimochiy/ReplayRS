@@ -252,7 +252,7 @@ fn build_search_index(lang: ResolvedLang) -> Vec<SearchEntry> {
             card_key: "adv_compat",
             title: tr.enc_card_compat,
             desc: tr.enc_toggle_faststart_hint,
-            keywords: "amd nvidia intel nvenc qsv cpu software fallback faststart moov discord web sns 互換性 フォールバック 兼容 回退 호환성 폴백",
+            keywords: "amd nvidia intel nvenc qsv cpu software fallback faststart moov discord web sns vfr gpu idle power 互換性 フォールバック 省電力 静止 負荷 兼容 回退 节能 호환성 폴백 절전",
         },
         SearchEntry {
             page: NavPage::AdvEncode,
@@ -2856,6 +2856,15 @@ impl SettingsApp {
                 tr.enc_toggle_faststart,
                 tr.enc_toggle_faststart_hint,
                 &mut self.cfg.mp4_faststart,
+            );
+
+            hairline_divider(ui, 8.0);
+
+            toggle_setting_row(
+                ui,
+                tr.enc_toggle_idle_vfr,
+                tr.enc_toggle_idle_vfr_hint,
+                &mut self.cfg.idle_vfr_power_save,
             );
         });
 
