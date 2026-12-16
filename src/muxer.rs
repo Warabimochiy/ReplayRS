@@ -310,9 +310,14 @@ unsafe fn write_mp4_passthrough(snapshot: &ReplaySnapshot, out_path: &Path) -> R
                 let pts = pkt.pts_100ns.max(last_v_pts + 1);
                 last_v_pts = pts;
                 let base_dur = pkt.duration_100ns.max(1);
-                // Compute true VFR frame duration so static idle-skipped frames hold accurately in all players
+                // Keep exact CFR nominal duration for grid-aligned frames; expand only on genuine idle VFR gaps
                 let dur = if let Some(next_v) = snapshot.video.get(vi) {
-                    (next_v.pts_100ns - pts).clamp(base_dur, 30_000_000)
+                    let delta = next_v.pts_100ns - pts;
+                    if (delta - base_dur).abs() <= 10_000 {
+                        base_dur
+                    } else {
+                        delta.clamp(base_dur, 30_000_000)
+                    }
                 } else if max_audio_end_pts > pts {
                     (max_audio_end_pts - pts).clamp(base_dur, 30_000_000)
                 } else {
@@ -585,7 +590,12 @@ unsafe fn stream_live_packets_to_mp4(
                 let rel = (v.pts_100ns - base_pts).max(last_v_pts + 1);
                 if let Some((prev_v, prev_rel)) = pending_v.take() {
                     let base_dur = prev_v.duration_100ns.max(1);
-                    let dur = (rel - prev_rel).clamp(base_dur, 30_000_000);
+                    let delta = rel - prev_rel;
+                    let dur = if (delta - base_dur).abs() <= 10_000 {
+                        base_dur
+                    } else {
+                        delta.clamp(base_dur, 30_000_000)
+                    };
                     write_sample(
                         &writer,
                         video_idx,

@@ -18,6 +18,7 @@ mod sound;
 mod telemetry;
 mod tray;
 mod ui;
+mod updater;
 mod video_enc;
 mod wgc_capture;
 

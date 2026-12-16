@@ -2,6 +2,23 @@
 
 All notable changes to **ReplayRS** are documented in this file.
 
+## [2.1.0] - 2026-12-16
+
+Playback smoothness overhaul + built-in version display and automatic GitHub Releases updater.
+
+### Added
+- **In-App Version Display & Automatic Updater (`src/updater.rs`)**
+  - Displays the current version (`v2.1.0`) permanently in the left sidebar header and a dedicated **Version & Auto-Updates** Bento card under **Advanced → System & Diagnostics** (searchable via `Ctrl+K` across `JA` / `EN` / `ZH-CN` / `KO`).
+  - Zero-dependency native **WinHTTP** TLS 1.3 client (`Win32_Networking_WinHttp`) with Windows system proxy support, strict HTTPS-only redirects, and automatic background check against GitHub Releases when Settings opens (`auto_check_updates`, default ON).
+  - Sleek update banner on Overview + sidebar `↑ vX.Y.Z` badge when a newer version is available, with one-click download, live MB progress bar, pure-Rust **FIPS-180-4 SHA-256** verification against `SHA256SUMS.txt`, automatic Inno Setup installer launch (Standard mode), or verified ZIP folder reveal (Portable mode).
+
+### Improved
+- **Silky-Smooth Frame Pacing & Zero Playback Heaviness**
+  - Replaced raw wall-clock PTS (`±0.5 ms` OS timer jitter creating ~17,000+ uneven MP4 `stts` entries) with **exact rational frame-grid PTS** (`(frame_idx * 10_000_000) / fps`) locked to the WASAPI audio epoch — collapsing active 60/120 fps MP4 `stts` tables to clean uniform frame intervals (`16.6667 ms`) with zero VSync micro-judder and zero cumulative drift.
+  - Increased active DXGI `AcquireNextFrame` timeout from `0 ms` to `2 ms` (keeping `0 ms` during static idle) to catch imminent VSync flips instead of duplicating the prior frame.
+  - Added 1.0-second VBV buffer smoothing (`CODECAPI_AVEncCommonBufferSize`) to eliminate multi-MB single-IDR spikes during playback and seeking.
+  - Extended Smart Idle VFR grace window from `2.0 s` to `5.0 s` so brief in-game loading / song-select screens stay 100% pure CFR (`60.00 fps`) while untouched desktops still drop to `< 1%` GPU.
+
 ## [2.0.2] - 2026-12-16
 
 Critical hotfix resolving frame skipping / rhythmic stuttering introduced in `v2.0.1` across both H.265 (HEVC) and H.264 (AVC).

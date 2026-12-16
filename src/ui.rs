@@ -16,6 +16,7 @@ use crate::region_select::{self, SelectedRegion};
 use crate::sound;
 use crate::telemetry::{SharedTelemetry, TelemetrySnapshot};
 use crate::tray;
+use crate::updater::{self, ReleaseInfo, UpdateCheckOutcome, UpdateDownloadEvent};
 use eframe::egui::{
     self, Color32, FontFamily, FontId, Margin, Pos2, Rect, Rounding, Sense, Stroke, TextStyle, Vec2,
 };
@@ -291,6 +292,13 @@ fn build_search_index(lang: ResolvedLang) -> Vec<SearchEntry> {
         },
         SearchEntry {
             page: NavPage::AdvDiagnostics,
+            card_key: "adv_updates",
+            title: tr.upd_card_title,
+            desc: tr.upd_toggle_auto_hint,
+            keywords: "update version release github download latest sha256 バージョン アップデート 更新 最新版 版本 更新检查 버전 업데이트 최신",
+        },
+        SearchEntry {
+            page: NavPage::AdvDiagnostics,
             card_key: "adv_compat_check",
             title: tr.dgn_card_compat,
             desc: tr.dgn_subtitle,
@@ -408,6 +416,16 @@ struct SettingsApp {
     hk_conflict: HotkeyConflictCache,
     region_rx: Option<Receiver<Option<SelectedRegion>>>,
 
+    // In-app version & auto-updater state
+    update_check_rx: Option<Receiver<UpdateCheckOutcome>>,
+    update_dl_rx: Option<Receiver<UpdateDownloadEvent>>,
+    update_checking: bool,
+    update_info: Option<ReleaseInfo>,
+    update_error: Option<String>,
+    update_dl_progress: Option<(u64, u64)>,
+    update_dl_verifying: bool,
+    update_dl_done_msg: Option<String>,
+
     native_hwnd: Option<HWND>,
     applied_exclude_affinity: Option<bool>,
     cli_allow_capture: bool,
@@ -501,11 +519,22 @@ impl SettingsApp {
             capture_latches_flushed: false,
             hk_conflict,
             region_rx: None,
+            update_check_rx: None,
+            update_dl_rx: None,
+            update_checking: false,
+            update_info: None,
+            update_error: None,
+            update_dl_progress: None,
+            update_dl_verifying: false,
+            update_dl_done_msg: None,
             native_hwnd: None,
             applied_exclude_affinity: None,
             cli_allow_capture,
         };
         app.trigger_recent_clips_scan();
+        if app.cfg.auto_check_updates {
+            app.trigger_update_check();
+        }
         app
     }
 
@@ -616,6 +645,41 @@ impl SettingsApp {
         } else {
             self.set_toast(tr.toast_redetected_local, false);
         }
+    }
+
+    fn trigger_update_check(&mut self) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_error = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_check_rx = Some(rx);
+        std::thread::spawn(move || {
+            let outcome = updater::check_latest_release();
+            let _ = tx.send(outcome);
+        });
+    }
+
+    fn trigger_update_download(&mut self) {
+        if self.update_dl_rx.is_some() {
+            return;
+        }
+        let Some(info) = self.update_info.clone() else {
+            return;
+        };
+        let is_portable = self.is_portable;
+        self.update_error = None;
+        self.update_dl_done_msg = None;
+        self.update_dl_verifying = false;
+        self.update_dl_progress = Some((0, 1));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_dl_rx = Some(rx);
+        std::thread::spawn(move || {
+            updater::download_and_launch_update(&info, is_portable, |ev| {
+                let _ = tx.send(ev);
+            });
+        });
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -845,6 +909,60 @@ impl eframe::App for SettingsApp {
             }
         }
 
+        if let Some(ref rx) = self.update_check_rx {
+            if let Ok(outcome) = rx.try_recv() {
+                self.update_check_rx = None;
+                self.update_checking = false;
+                match outcome {
+                    UpdateCheckOutcome::UpToDate(info) | UpdateCheckOutcome::UpdateAvailable(info) => {
+                        self.update_info = Some(info);
+                        self.update_error = None;
+                    }
+                    UpdateCheckOutcome::Failed(err) => {
+                        self.update_error = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(rx) = self.update_dl_rx.take() {
+            let mut keep_rx = true;
+            let tr = i18n::strings(self.lang());
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    UpdateDownloadEvent::Progress { downloaded, total } => {
+                        self.update_dl_progress = Some((downloaded, total));
+                        self.update_dl_verifying = false;
+                    }
+                    UpdateDownloadEvent::Verifying => {
+                        self.update_dl_verifying = true;
+                    }
+                    UpdateDownloadEvent::Launched { is_portable } => {
+                        self.update_dl_progress = None;
+                        self.update_dl_verifying = false;
+                        let msg = if is_portable {
+                            tr.upd_status_launched_portable
+                        } else {
+                            tr.upd_status_launched_installer
+                        };
+                        self.update_dl_done_msg = Some(msg.to_string());
+                        self.set_toast(msg, false);
+                        keep_rx = false;
+                    }
+                    UpdateDownloadEvent::Failed(err) => {
+                        self.update_dl_progress = None;
+                        self.update_dl_verifying = false;
+                        self.update_error = Some(err.clone());
+                        self.set_toast(err, true);
+                        keep_rx = false;
+                    }
+                }
+            }
+            if keep_rx {
+                self.update_dl_rx = Some(rx);
+            }
+        }
+
         let is_minimized = self
             .native_hwnd
             .map(|h| unsafe { IsIconic(h).as_bool() })
@@ -955,6 +1073,8 @@ impl eframe::App for SettingsApp {
         } else if is_minimized {
             // Do not schedule periodic repaints while minimized; Windows WM_SIZE/WM_ACTIVATE
             // wakes winit immediately on restore, achieving literal 0.000% minimized CPU.
+        } else if self.update_checking || self.update_dl_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(60));
         } else if wants_live_meter && self.live.running && !self.live.paused {
             if meter_animating {
                 ctx.request_repaint_after(Duration::from_millis(33));
@@ -1034,6 +1154,11 @@ impl SettingsApp {
                 ui.add_space(1.0);
                 ui.horizontal(|ui| {
                     ui.label(semibold_text("ReplayRS", 14.5, TEXT_PRIMARY));
+                    ui.label(mono_text(
+                        &format!("v{}", updater::CURRENT_VERSION),
+                        10.5,
+                        TEXT_MUTED,
+                    ));
                     if self.is_portable {
                         status_pill(ui, "Portable", BG_CONTROL, TEXT_SECONDARY, None);
                     }
@@ -1051,6 +1176,23 @@ impl SettingsApp {
                 ui.horizontal(|ui| {
                     draw_dot(ui, dot_col, 3.2);
                     ui.label(egui::RichText::new(lbl).size(11.0).color(TEXT_SECONDARY));
+                    if let Some(ref info) = self.update_info {
+                        if info.is_newer {
+                            let badge = egui::Button::new(
+                                semibold_text(&format!("↑ {}", info.tag_name), 10.0, ACCENT_BLUE),
+                            )
+                            .fill(ACCENT_BLUE_SOFT)
+                            .stroke(Stroke::new(1.0_f32, ACCENT_BLUE_STROKE))
+                            .rounding(Rounding::same(5.0))
+                            .min_size(Vec2::new(0.0, 17.0));
+                            if ui.add(badge).clicked() {
+                                self.search_query.clear();
+                                self.page = NavPage::AdvDiagnostics;
+                                self.highlight_card = Some(("adv_updates", Instant::now()));
+                                self.scroll_to_highlight = true;
+                            }
+                        }
+                    }
                 });
             });
         });
@@ -1468,6 +1610,96 @@ impl SettingsApp {
         let lang = self.lang();
         let tr = i18n::strings(lang);
         page_header(ui, tr.nav_overview, tr.ov_subtitle);
+
+        // Sleek Apple-style Update Banner when a newer GitHub Release is available
+        if let Some(info) = self.update_info.clone() {
+            if info.is_newer {
+                egui::Frame::none()
+                    .fill(ACCENT_BLUE_SOFT)
+                    .stroke(Stroke::new(1.0_f32, ACCENT_BLUE_STROKE))
+                    .rounding(Rounding::same(11.0))
+                    .inner_margin(Margin::symmetric(14.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(semibold_text(
+                                    &format!(
+                                        "{}  (v{} → {})",
+                                        tr.upd_banner_title,
+                                        updater::CURRENT_VERSION,
+                                        info.tag_name
+                                    ),
+                                    12.5,
+                                    TEXT_PRIMARY,
+                                ));
+                                if let Some(ref info) = self.update_info {
+                if info.is_newer && !info.notes_preview.is_empty() {
+                    ui.add_space(6.0);
+                    egui::Frame::none()
+                        .fill(BG_WELL)
+                        .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(&info.notes_preview)
+                                    .size(11.0)
+                                    .color(TEXT_SECONDARY),
+                            );
+                        });
+                }
+            }
+
+            if let Some((dl, tot)) = self.update_dl_progress {
+                                    let msg = if self.update_dl_verifying {
+                                        tr.upd_status_verifying.to_string()
+                                    } else {
+                                        format!(
+                                            "{}  {:.1} / {:.1} MB",
+                                            tr.upd_status_downloading,
+                                            dl as f64 / (1024.0 * 1024.0),
+                                            tot.max(1) as f64 / (1024.0 * 1024.0)
+                                        )
+                                    };
+                                    ui.label(mono_text(&msg, 11.0, ACCENT_BLUE));
+                                } else if let Some(ref done) = self.update_dl_done_msg {
+                                    ui.label(
+                                        egui::RichText::new(done)
+                                            .size(11.0)
+                                            .color(ACCENT_GREEN),
+                                    );
+                                }
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if subtle_chip_button(ui, tr.upd_btn_releases).clicked() {
+                                        updater::open_url_in_browser(&info.html_url);
+                                    }
+                                    ui.add_space(4.0);
+                                    let busy = self.update_dl_rx.is_some();
+                                    let btn = egui::Button::new(semibold_text(
+                                        if busy {
+                                            tr.upd_status_downloading
+                                        } else {
+                                            tr.upd_btn_download
+                                        },
+                                        11.5,
+                                        Color32::WHITE,
+                                    ))
+                                    .fill(if busy { BG_CONTROL } else { ACCENT_BLUE })
+                                    .rounding(Rounding::same(7.0))
+                                    .min_size(Vec2::new(0.0, 26.0));
+                                    if ui.add_enabled(!busy, btn).clicked() {
+                                        self.trigger_update_download();
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(12.0);
+            }
+        }
 
         let total_w = ui.available_width();
         let gap = 12.0f32;
@@ -3056,6 +3288,195 @@ impl SettingsApp {
         let lang = self.lang();
         let tr = i18n::strings(lang);
         page_header(ui, tr.nav_diagnostics, tr.dgn_subtitle);
+
+        // Card 0: Version & Auto-Updates (WinHTTP + SHA-256 verification)
+        let hl_upd = self.card_highlight("adv_updates");
+        bento_card(ui, Some(tr.upd_card_title), hl_upd, |ui| {
+            let mode_str = if self.is_portable {
+                "Portable"
+            } else {
+                "Standard"
+            };
+            let ver_detail = format!(
+                "v{}  •  {}  •  {}",
+                updater::CURRENT_VERSION,
+                updater::current_arch_label(),
+                mode_str
+            );
+            summary_kv_row(ui, tr.upd_current_ver, &ver_detail);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(tr.upd_status_label)
+                        .size(12.0)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.update_dl_verifying {
+                        status_pill(
+                            ui,
+                            tr.upd_status_verifying,
+                            ACCENT_BLUE_SOFT,
+                            ACCENT_BLUE,
+                            Some(ACCENT_BLUE),
+                        );
+                    } else if let Some((dl, tot)) = self.update_dl_progress {
+                        let lbl = format!(
+                            "{}  {:.1} / {:.1} MB",
+                            tr.upd_status_downloading,
+                            dl as f64 / (1024.0 * 1024.0),
+                            tot.max(1) as f64 / (1024.0 * 1024.0)
+                        );
+                        status_pill(
+                            ui,
+                            &lbl,
+                            ACCENT_BLUE_SOFT,
+                            ACCENT_BLUE,
+                            Some(ACCENT_BLUE),
+                        );
+                    } else if let Some(ref done) = self.update_dl_done_msg {
+                        status_pill(
+                            ui,
+                            done,
+                            ACCENT_GREEN_SOFT,
+                            ACCENT_GREEN,
+                            Some(ACCENT_GREEN),
+                        );
+                    } else if self.update_checking {
+                        status_pill(
+                            ui,
+                            tr.upd_status_checking,
+                            ACCENT_AMBER_SOFT,
+                            ACCENT_AMBER,
+                            Some(ACCENT_AMBER),
+                        );
+                    } else if let Some(ref err) = self.update_error {
+                        status_pill(
+                            ui,
+                            &truncate_chars(err, 48),
+                            ACCENT_RED_SOFT,
+                            ACCENT_RED,
+                            Some(ACCENT_RED),
+                        );
+                    } else if let Some(ref info) = self.update_info {
+                        if info.is_newer {
+                            let lbl = format!("{} ({})", tr.upd_status_available, info.tag_name);
+                            status_pill(
+                                ui,
+                                &lbl,
+                                ACCENT_BLUE_SOFT,
+                                ACCENT_BLUE,
+                                Some(ACCENT_BLUE),
+                            );
+                        } else {
+                            let lbl = format!("{} ({})", tr.upd_status_uptodate, info.tag_name);
+                            status_pill(
+                                ui,
+                                &lbl,
+                                ACCENT_GREEN_SOFT,
+                                ACCENT_GREEN,
+                                Some(ACCENT_GREEN),
+                            );
+                        }
+                    } else {
+                        status_pill(ui, tr.upd_status_idle, BG_CONTROL, TEXT_MUTED, None);
+                    }
+                });
+            });
+
+            if let Some(ref info) = self.update_info {
+                if info.is_newer && !info.notes_preview.is_empty() {
+                    ui.add_space(6.0);
+                    egui::Frame::none()
+                        .fill(BG_WELL)
+                        .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(&info.notes_preview)
+                                    .size(11.0)
+                                    .color(TEXT_SECONDARY),
+                            );
+                        });
+                }
+            }
+
+            if let Some((dl, tot)) = self.update_dl_progress {
+                ui.add_space(6.0);
+                let frac = (dl as f32 / tot.max(1) as f32).clamp(0.0, 1.0);
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .desired_height(6.0)
+                        .fill(ACCENT_BLUE),
+                );
+            }
+
+            hairline_divider(ui, 8.0);
+
+            toggle_setting_row(
+                ui,
+                tr.upd_toggle_auto,
+                tr.upd_toggle_auto_hint,
+                &mut self.cfg.auto_check_updates,
+            );
+
+            hairline_divider(ui, 8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                let can_check = !self.update_checking && self.update_dl_rx.is_none();
+                let check_btn = egui::Button::new(
+                    egui::RichText::new(tr.upd_btn_check)
+                        .size(11.8)
+                        .color(TEXT_PRIMARY),
+                )
+                .fill(BG_CONTROL)
+                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                .rounding(Rounding::same(7.0))
+                .min_size(Vec2::new(0.0, 28.0));
+                if ui.add_enabled(can_check, check_btn).clicked() {
+                    self.trigger_update_check();
+                }
+
+                if let Some(ref info) = self.update_info {
+                    if info.is_newer {
+                        let can_dl = self.update_dl_rx.is_none();
+                        let dl_btn = egui::Button::new(semibold_text(
+                            &format!("{} ({})", tr.upd_btn_download, info.tag_name),
+                            11.8,
+                            Color32::WHITE,
+                        ))
+                        .fill(if can_dl { ACCENT_BLUE } else { BG_CONTROL })
+                        .rounding(Rounding::same(7.0))
+                        .min_size(Vec2::new(0.0, 28.0));
+                        if ui.add_enabled(can_dl, dl_btn).clicked() {
+                            self.trigger_update_download();
+                        }
+                    }
+                }
+
+                let rel_url = self
+                    .update_info
+                    .as_ref()
+                    .map(|i| i.html_url.as_str())
+                    .unwrap_or(updater::RELEASES_PAGE_URL)
+                    .to_string();
+                let rel_btn = egui::Button::new(
+                    egui::RichText::new(tr.upd_btn_releases)
+                        .size(11.8)
+                        .color(TEXT_SECONDARY),
+                )
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                .rounding(Rounding::same(7.0))
+                .min_size(Vec2::new(0.0, 28.0));
+                if ui.add(rel_btn).clicked() {
+                    updater::open_url_in_browser(&rel_url);
+                }
+            });
+        });
+
+        ui.add_space(12.0);
 
         // Card 1: System Compatibility Preflight + Config Export / Import
         let hl_compat = self.card_highlight("adv_compat_check");

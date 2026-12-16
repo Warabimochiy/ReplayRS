@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC}
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
     eAVEncCommonRateControlMode_Quality, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
-    eAVEncH265VProfile_Main_420_8, CODECAPI_AVEncCommonMaxBitRate,
+    eAVEncH265VProfile_Main_420_8, CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
     CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncCommonRealTime, CODECAPI_AVEncMPVDefaultBPictureCount,
@@ -655,6 +655,10 @@ unsafe fn configure_mft(
         let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_br);
         let v_max_br = VARIANT::from((opts.bitrate_bps as u64 * 5 / 4).min(u32::MAX as u64) as u32);
         let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max_br);
+        // 1.0s VBV buffer size in bytes prevents extreme multi-MB single-IDR spikes during playback/seeking
+        let vbv_bytes = (opts.bitrate_bps / 8).max(256 * 1024);
+        let v_vbv = VARIANT::from(vbv_bytes);
+        let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_vbv);
 
         let gop_frames = (opts.fps * opts.gop_sec.max(1)).max(15);
         let v_gop = VARIANT::from(gop_frames);

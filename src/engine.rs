@@ -216,13 +216,13 @@ impl ReplayEngine {
                             .ok()
                         };
 
-                        let frame_dur_ns: u64 = 1_000_000_000 / (cfg_clone.fps.max(1) as u64);
-                        let frame_dur_100ns: i64 = (frame_dur_ns / 100) as i64;
+                        let fps_u128 = cfg_clone.fps.max(1) as u128;
+                        let frame_dur_100ns: i64 = (10_000_000u128 / fps_u128) as i64;
                         let idle_vfr = cfg_clone.idle_vfr_power_save;
                         let gop_100ns: i64 =
                             (cfg_clone.keyframe_interval_sec.max(2) as i64) * 10_000_000;
-                        let idle_grace_100ns: i64 = 20_000_000; // 2.0s full-rate grace after ANY screen change
-                        let idle_keepalive_100ns: i64 = 5_000_000; // 2 fps keepalive ONLY when screen is 100% static for >=2s
+                        let idle_grace_100ns: i64 = 50_000_000; // 5.0s full-rate grace (keeps game loading screens 100% pure CFR!)
+                        let idle_keepalive_100ns: i64 = 5_000_000; // 2 fps keepalive ONLY when screen is 100% static for >=5s
                         let mut frame_idx: u64 = 0;
                         let mut last_pts_100ns: i64 = -1;
                         let mut last_fresh_pts_100ns: i64 = -1;
@@ -288,7 +288,7 @@ impl ReplayEngine {
                                 let active_ns = (Instant::now().duration_since(epoch).as_nanos()
                                     as u64)
                                     .saturating_sub(p_ns);
-                                frame_idx = active_ns / frame_dur_ns;
+                                frame_idx = ((active_ns as u128 * fps_u128) / 1_000_000_000) as u64;
                             }
 
                             if force_idr_clone.swap(false, Ordering::AcqRel) {
@@ -297,13 +297,14 @@ impl ReplayEngine {
                             }
 
                             let p_ns = paused_accum_clone.load(Ordering::Acquire);
-                            let target_ns = frame_idx.saturating_mul(frame_dur_ns);
+                            let target_ns = ((frame_idx as u128 * 1_000_000_000) / fps_u128) as u64;
                             let mut active_now_ns = (Instant::now().duration_since(epoch).as_nanos()
                                 as u64)
                                 .saturating_sub(p_ns);
 
-                            if target_ns > active_now_ns + 200_000_000 {
-                                frame_idx = active_now_ns / frame_dur_ns;
+                            if target_ns > active_now_ns + 150_000_000 {
+                                frame_idx =
+                                    ((active_now_ns as u128 * fps_u128) / 1_000_000_000) as u64;
                             } else if target_ns > active_now_ns {
                                 let wait_ns = (target_ns - active_now_ns).min(100_000_000);
                                 if let Some(ht) = htimer {
@@ -324,8 +325,9 @@ impl ReplayEngine {
                                 active_now_ns = (Instant::now().duration_since(epoch).as_nanos()
                                     as u64)
                                     .saturating_sub(p_ns2);
-                            } else if active_now_ns - target_ns > 200_000_000 {
-                                frame_idx = active_now_ns / frame_dur_ns;
+                            } else if active_now_ns - target_ns > 150_000_000 {
+                                frame_idx =
+                                    ((active_now_ns as u128 * fps_u128) / 1_000_000_000) as u64;
                             }
 
                             if stop_clone.load(Ordering::Relaxed)
@@ -334,12 +336,21 @@ impl ReplayEngine {
                                 continue;
                             }
 
-                            let raw_pts = (active_now_ns / 100) as i64;
-                            let pts_100ns = raw_pts.max(last_pts_100ns + 1);
+                            // Exact rational frame-grid PTS eliminates ±0.5ms OS timer jitter in MP4 stts
+                            // while staying locked within ~1ms of WASAPI audio wall-clock epoch.
+                            let grid_pts = ((frame_idx as u128 * 10_000_000) / fps_u128) as i64;
+                            let pts_100ns = grid_pts.max(last_pts_100ns + 1);
                             last_pts_100ns = pts_100ns;
                             frame_idx += 1;
 
-                            match cap.capture_nv12(0) {
+                            // Use 2ms AcquireNextFrame timeout during active capture to catch imminent
+                            // VSync flips without duplicating the previous frame; 0ms during static idle.
+                            let in_grace_pre = last_fresh_pts_100ns < 0
+                                || pts_100ns.saturating_sub(last_fresh_pts_100ns)
+                                    < idle_grace_100ns;
+                            let cap_timeout_ms = if !idle_vfr || in_grace_pre { 2 } else { 0 };
+
+                            match cap.capture_nv12(cap_timeout_ms) {
                                 Ok(Some(tracked)) => {
                                     consecutive_transient_errs = 0;
 
