@@ -1,0 +1,230 @@
+<div align="center">
+
+<img src="assets/app_preview_256.png" alt="ReplayRS Icon" width="108" height="108" />
+
+# ReplayRS
+
+**Windows용 초경량 · 제로카피 GPU 하드웨어 인스턴트 리플레이 & 화면 녹화 도구**
+
+[![CI](https://github.com/Warabimochiy/ReplayRS/actions/workflows/ci.yml/badge.svg)](https://github.com/Warabimochiy/ReplayRS/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0A84FF?style=flat)](https://www.microsoft.com/windows)
+[![Arch](https://img.shields.io/badge/Arch-x64%20%7C%20x86-26262C?style=flat)](docs/ARCHITECTURE.md)
+[![Rust](https://img.shields.io/badge/Rust-2021-DEA584?style=flat&logo=rust)](https://www.rust-lang.org/)
+[![UI](https://img.shields.io/badge/UI-JA%20%7C%20EN%20%7C%20ZH--CN%20%7C%20KO-30D158?style=flat)](#주요-기능-한눈에-보기)
+[![Dev](https://img.shields.io/badge/Dev-Human%20%2B%20AI-5E5CE6?style=flat)](#ai-활용-안내)
+[![License](https://img.shields.io/badge/License-MIT-A1A1AA?style=flat)](LICENSE)
+
+[日本語](README.md) · [English](README.en.md) · [简体中文](README.zh-CN.md) · **한국어**
+
+[벤치마크 상세 (EN)](docs/BENCHMARKS.md) · [아키텍처 (EN)](docs/ARCHITECTURE.md) · [변경 이력 (EN)](CHANGELOG.md)
+
+</div>
+
+---
+
+## 기존 방식보다 약 16배 가벼운 상주 성능
+
+**ReplayRS**는 게임과 데스크톱의 결정적인 순간을 **거의 0에 가까운 상주 부하 · 유휴 시 SSD 쓰기 완전 0 · 안티치트 안전한 읽기 전용 캡처**로 저장할 수 있는 Rust 기반 네이티브 Windows 인스턴트 리플레이 및 수동 녹화 도구입니다.
+
+캡처부터 NV12 변환, 하드웨어 인코딩까지 GPU 메모리(VRAM) 내부에서 제로카피로 완결하며, 인코딩된 비트스트림만 `Arc<[u8]>` RAM 링 버퍼에 보관합니다. 설정 UI는 별도의 자식 프로세스로 완전히 분리되어 있어, UI를 닫았을 때 상주 데몬의 전체 CPU 사용률은 **0.214%**(동일 PC의 AMD Adrenalin `AMDRSServ` 대비 **약 16배 경량**)에 불과합니다.
+
+<div align="center">
+  <img src="assets/benchmark_ko.svg" alt="ReplayRS v2.0.0 vs AMDRSServ 성능 벤치마크 비교 차트" width="100%" />
+</div>
+
+> **측정 환경 (동일 PC · 10초간 프로파일링)**: Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / 듀얼 DisplayPort (`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` 세로)  
+> **녹화 프로필**: `2560×1440@60fps` · HEVC `30 Mbps` · `1초` GOP · `360초` RAM 버퍼 · 시스템 오디오 ON
+
+| 측정 항목 | 기존 방식 (`AMDRSServ`) | `ReplayRS v2.0.0` (UI 닫힘) | `ReplayRS v2.0.0` (UI 표시 · 무음) |
+| --- | :---: | :---: | :---: |
+| **상주 데몬 CPU (1코어 환산)** | `~55.6%` | **`3.42%`** (약 16배 경량) | `5.43%` |
+| **상주 데몬 CPU (전체 16스레드)** | `~3.5%` | **`0.214%`** | `0.339%` |
+| **유휴 시 SSD 쓰기 (10초)** | — | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
+| **설정 UI CPU / Working Set** | — | **`0.000%` / `0 MB`** (미실행) | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
+| **상주 핸들 수** | — | — | **`1,333`** (구버전 대비 `-63`) |
+
+<details>
+<summary><strong>버전별 최적화 추이 보기 (프로토타입 → v1.0 → 구버전 → v2.0.0)</strong></summary>
+
+| 항목 | 기존 / 구버전 | `ReplayRS v2.0.0` | 개선 폭 |
+| --- | :---: | :---: | :---: |
+| 캡처 상주 CPU (스핀 루프 → `v1.0` → `v2.0.0`) | `~20%` (1C) → `7.20%` (`0.45%` 전체) | **`3.42%`** (`0.214%` 전체) | **`v1.0` 대비 `-52.4%`** |
+| 유휴 시 디스크 쓰기 (`v1.0` 초기 → `v2.0.0`) | `5 ops / 5 s` (상태 파일 쓰기) | **`0 ops / 0 B`** | **유휴 쓰기 완전 제거** |
+| 상주 데몬 CPU (구 `AmdReplayRS` UI 표시·무음) | `0.405%` (`6.48%` 1C) | **`0.339%`** (`5.43%` 1C) | **`-16.3%`** |
+| 상주 핸들 수 (구 `AmdReplayRS` → `v2.0.0`) | `1,396` | **`1,333`** | **`-63` 핸들** |
+| 설정 UI 유휴 CPU (적응형 리페인트 전 → `v2.0.0`) | `~9.3%` (1C) | **`0.000%`** (`0.0000s / 10s`) | **유휴 재그리기 0** |
+| 설정 UI Working Set (제로카피 mmap 시스템 폰트) | JA `144.3 MB` / ZH-CN `212.7 MB` | **JA `88.7–98.0 MB`** / **ZH-CN `91.1 MB`** | **JA `-32.1%` / ZH-CN `-57.2%`** |
+| 360초 스냅샷 추출 (최악의 경우) | `~1.35 GB` 딥 카피 `memcpy` | **`Arc<[u8]>` 제로카피 (`< 1 ms` 락)** | **복사 및 메모리 스파이크 제거** |
+| 바이너리 / 설치 파일 크기 | x64 `5,468,160 B` | **x64 `5,437,952 B`** / x86 `5,359,616 B` / Setup **`5.62 MB`** | **`-30.2 KB`** |
+
+전체 측정 데이터와 최적화 원리는 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)(영문)를 참고하세요.
+
+</details>
+
+---
+
+## 설치 및 빠른 시작
+
+### 1. 통합 설치 파일 (권장)
+1. [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases)에서 **`ReplayRS-Setup.exe`**(`5.62 MB`)를 다운로드해 실행합니다.
+2. 관리자 권한 없이 설치할 수 있으며, OS에 맞춰 64비트 또는 32비트 바이너리를 자동으로 설치합니다.
+3. 실행 후 시스템 트레이에 상주하며, 트레이 아이콘을 **왼쪽 한 번 클릭**하면 설정 화면이 열립니다.
+
+### 2. 포터블 모드 (레지스트리 변경 없음)
+`ReplayRS.exe`와 같은 폴더에 빈 파일 **`portable.txt`**를 두기만 하면 활성화됩니다. 설정(`config.toml`)과 진단 로그(`diagnostic.log`)가 해당 폴더 안에 저장되며 Windows 레지스트리를 일절 수정하지 않습니다.
+
+### 기본 단축키
+- **`Ctrl + Shift + F10`**: 인스턴트 리플레이 즉시 저장
+- **`Ctrl + Alt + F9`**: 수동 라이브 녹화 시작 / 중지 (추가 GPU 인코딩 부하 0)
+
+---
+
+## 주요 기능 한눈에 보기
+
+| 카테고리 | 주요 기능 |
+| --- | --- |
+| **캡처** | 전체 모니터 (`DXGI` + 하이브리드 GPU 환경 시 `WGC` 자동 폴백) · 특정 창 (`WGC` 테두리 제거 / 자동 재연결) · 멀티 모니터 혼합 DPI 드래그 영역 지정 (`Region`) · 하드웨어 HDR→SDR 톤 매핑 · `15–120 fps` |
+| **인코딩 & 버퍼** | **AV1 / HEVC / H.264** · 멀티 벤더 HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · 자동 코덱 및 CPU 소프트웨어 폴백 · `5–600초` RAM 링 버퍼 (32비트 x86은 `768 MB` 상한 보호 + `/LARGEADDRESSAWARE`) |
+| **오디오** | 이벤트 기반 **WASAPI** (시스템 오디오 + 마이크 동시 녹음) · 48 kHz / 2048프레임 AAC 정렬 · 기본 장치 자동 추적 (`IMMNotificationClient`) · 블루투스 HFP / 5.1·7.1용 내장 리샘플러 · 1트랙 혼합 / 2트랙 분리 AAC-LC |
+| **저장 & 수동 녹화** | 재인코딩 없는 패스스루 MP4 출력 · **Web/SNS FastStart** (`moov` 전방 배치 + `stco`/`co64` 오프셋 보정) · 앱별 자동 폴더 정리 · 저장 전 디스크 여유 공간 검사 · 이중 인코딩 없는 수동 라이브 녹화 |
+| **UI · HUD · 트레이 · 사운드** | Apple HIG × Fluent 2 × Linear 디자인 철학의 7페이지 다크 설정 UI (`Ctrl+K` 다국어 검색 · 버퍼 유지 실시간 반영) · Direct2D 아크릴 알림 HUD 및 `● REC` 배지 (녹화 제외 기본 ON) · 자가 복구 3상태 트레이 · 합성 효과음 "Velvet Double Tap" |
+| **다국어 & 마이그레이션** | **4개 언어 런타임 즉시 전환** (`Auto` / `JA` / `EN` / `ZH-CN` / `KO`) · 포터블 모드 · 기존 `AmdReplayRS` 설정 및 자동 실행 자동 마이그레이션 |
+
+<details>
+<summary><strong>상세 기능 사양 펼치기 (해상도 · 비트레이트 · 링 버퍼 설계 · 진단 기능 등)</strong></summary>
+
+- **해상도 및 프레임 페이싱**: `Native` / `1440p` / `1080p` / `720p` / `Custom` (`320×240` – `7680×4320`, NV12 짝수 자동 정렬). 고정밀 `CreateWaitableTimerExW`로 `15–120 fps`를 제어하며, 60fps 초과 시 NV12 GPU 서피스 풀을 8슬롯에서 12슬롯으로 자동 확장합니다.
+- **HDR → SDR 톤 매핑**: DXGI 측은 `IDXGIOutput5::DuplicateOutput1`(scRGB fp16 / 10-bit PQ), WGC 측은 `R16G16B16A16Float`를 캡처하여 `ID3D11VideoContext1`으로 BT.709 Studio NV12로 하드웨어 변환합니다.
+- **레이트 제어 & 링 버퍼 (`src/ring_buffer.rs`)**: Peak-Constrained `VBR` / `CBR` / `Quality`, `2–150 Mbps` (기본 `25 Mbps`), GOP `1–5초` (기본 `2초`), 리플레이 버퍼 길이 `5–600초` (기본 `60초`) 및 예상 RAM 사용량 실시간 표시. 분할 상환 O(1) GOP 정렬 제거 및 O(log N) 이진 탐색 스냅샷을 지원합니다.
+- **오디오 상세 (`src/audio.rs`)**: AAC-LC `96 / 128 / 160 / 192 kbps`, 시스템 오디오 / 마이크 독립 게인 (`0–200%`), 락프리 공유 메모리 (`Local\ReplayRS_Telemetry_V3`) 기반 실시간 스테레오 피크 VU 미터, 위상 연속 리샘플러 (`NativeResamplerState`) 및 서라운드 다운믹스를 내장합니다.
+- **출력 & FastStart (`src/muxer.rs` / `src/app_detect.rs`)**: `{출력 폴더}/{AppName}/{AppName}_YYYY-MM-DD_HH-MM-SS.mp4` 형식으로 저장합니다(Windows 예약어 `CON`/`NUL`, 잘못된 문자 및 파일명 충돌 안전 처리). Discord / X / YouTube / 브라우저에서 즉시 스트리밍 재생할 수 있습니다.
+- **설정 UI & 진단 (`src/ui.rs` / `src/overlay.rs` / `src/sound.rs`)**: 개요 (Bento Grid · 최근 저장된 클립 목록) + 기본 설정 (3페이지) + 고급 설정 (3페이지). 시스템 호환성 사전 점검, 리포트 복사, 설정 내보내기/가져오기, 저장 경로·단축키·언어 유지 초기화, 512 KB UTF-8 안전 로테이션 진단 로그 뷰어, Direct2D 아크릴 유리 HUD (표시 유지 중 재그리기 0회), 외부 WAV 파일이 필요 없는 프로시저럴 48 kHz 스테레오 PCM 효과음을 제공합니다.
+
+</details>
+
+---
+
+## 안티치트 안전성 및 개인정보 보호 설계
+
+경쟁형 FPS의 커널 레벨 안티치트(**Vanguard / Ricochet / Easy Anti-Cheat / BattlEye** 등) 환경에서도 안심하고 상주시킬 수 있도록 **읽기 전용 표준 Windows API만** 사용해 설계했습니다.
+
+- **DLL 인젝션 0 / API 후킹 0**: 게임 프로세스에 오버레이 DLL을 주입하거나 DirectX `Present()`를 후킹하지 않습니다. 영상은 Windows 컴포지터 표준 API(`DXGI Desktop Duplication` / `WGC`), 오디오는 사용자 모드 `WASAPI`만 사용합니다.
+- **게임 메모리 읽기 0 / 커널 드라이버 0**: 앱별 자동 폴더 정리는 `GetForegroundWindow`와 최소 권한 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW`로 실행 파일명만 조회하며, 보호된 프로세스에서 거부되면 안전하게 `"Desktop"`으로 폴백합니다(`PROCESS_VM_READ`나 디버깅 권한은 요구하지 않습니다).
+- **완전 오프라인 · 텔레메트리 0**: `Cargo.toml`에 HTTP, 소켓, 분석 계열 크레이트가 일절 포함되어 있지 않으며 외부 통신을 수행하지 않습니다.
+- **녹화 제외 (기본 ON)**: 설정 창, 알림 HUD, `● REC` 배지 모두에 `WDA_EXCLUDEFROMCAPTURE`를 적용해 녹화 영상이나 화면 공유에 노출되지 않습니다.
+
+---
+
+## 아키텍처 & 비주얼 아이덴티티
+
+```mermaid
+flowchart TB
+  subgraph Daemon["ReplayRS.exe (상주 데몬 · CPU 0.214%)"]
+    CAP["DXGI / WGC Capture<br/>(BGRA / HDR fp16 / 10-bit PQ)"]
+    VP["D3D11 VideoProcessor<br/>(GPU 크롭 / 스케일 / HDR→SDR → NV12 풀 8–12)"]
+    ENC["Async HW MFT Encoder<br/>(AMD / NVIDIA / Intel / DX12 · SW 폴백)"]
+    AUDIO["WASAPI Loopback & Mic<br/>(2048프레임 AAC-LC 1/2트랙)"]
+    RING["RAM Ring Buffer (Arc&lt;[u8]&gt;)<br/>0 ops / 0 B 유휴 SSD 쓰기"]
+    MUX["Passthrough MP4 Muxer<br/>+ Web/SNS FastStart (moov/stco/co64)"]
+    CAP -->|"VRAM 제로카피"| VP -->|"SlotLease / IMFTrackedSample"| ENC
+    ENC --> RING
+    AUDIO --> RING
+    RING -->|"저장 단축키 (&lt; 1 ms 제로카피)"| MUX
+    RING -.->|"LivePacket Tap (추가 GPU 부하 0 · 영상+오디오)"| MUX
+  end
+
+  subgraph UI["ReplayRS.exe --settings (분리 UI 자식 프로세스 · 종료 시 0 MB)"]
+    GUI["eframe / egui 7페이지 다크 UI<br/>Bento Grid · VU 미터 · 로그"]
+  end
+
+  Daemon <-->|"Win32 IPC (WM_APP+*) + 락프리 공유 메모리"| UI
+```
+
+모든 아이콘은 외부 래스터 이미지 없이 Rust 내부의 **슈퍼샘플링 SDF(초타원 `n = 4.6`) 렌더러**(`src/brand_icon.rs`)로 모든 크기와 3가지 상태를 프로시저럴 생성합니다.
+
+| 기본 / 리플레이 대기 (`Active`) | 수동 라이브 녹화 중 (`LiveRecording`) | 일시 정지됨 (`Paused`) |
+| :---: | :---: | :---: |
+| <img src="assets/app_preview_256.png" alt="Active Icon" width="68" /> | <img src="assets/icon_rec_preview_128.png" alt="Live Recording Icon" width="68" /> | <img src="assets/icon_pause_preview_128.png" alt="Paused Icon" width="68" /> |
+| 옵시디언 + 루비 코어 | 발광 루비 림 + 강조 코어 | 차분한 그래파이트 + 일시 정지 바 |
+
+전체 컬러 토큰과 21개 모듈의 상세 설계는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)(영문)를 참고하세요.
+
+---
+
+## 호환성 및 검증 매트릭스
+
+**실제 기기에서 검증된 항목**과 **구현되었으나 물리 하드웨어 검증이 완료되지 않은 항목**을 명확히 구분합니다.
+
+- **필수 OS**: Windows 10 (1809 / Build 17763+) 또는 Windows 11 (WGC: 1903+ / 녹화 제외: 2004+ / WGC 테두리 제거: Build 20348+)
+- **지원 아키텍처**: x64 (`x86_64`) / x86 (`i686` 32비트, `/LARGEADDRESSAWARE`)
+
+| 카테고리 | 항목 | 상태 | 상세 |
+| --- | --- | :---: | --- |
+| **OS** | Windows 11 (x64) | ✅ 실기 검증됨 | Windows 11 Pro 26H2 (Build 26300)에서 전체 기능 및 프로파일링 확인 |
+| **OS** | Windows 10 (1809–22H2) | 🧪 구현됨 · 실기 미검증 | Build 판별 및 API 폴백 구현됨. 물리 Win10 PC 종합 검증 미실시 |
+| **아키텍처** | x64 (`x86_64`) & x86 (`i686`) | ✅ 실기 검증됨 | 양 타깃 CI 및 유닛 테스트 20/20, x64 HW E2E 5/5, x86 실기 HEVC 녹화 확인 |
+| **아키텍처** | ARM64 (`aarch64`) | ⚠️ 미검증 | Win11 ARM64에서 x64 에뮬레이션으로 설치 가능. 네이티브 빌드 미검증 |
+| **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 실기 검증됨 | Radeon RX 9070 XT에서 H.264 / HEVC / AV1 HW 녹화 및 리플레이 확인 |
+| **GPU** | NVIDIA (NVENC) / Intel (QSV) | 🧪 구현됨 · 실기 미검증 | PCI ID (`0x10DE`/`0x8086`) 및 MFT 벤더 선택 구현·유닛 테스트 완료. 실기 미검증 |
+| **GPU** | CPU 소프트웨어 H.264 폴백 | ✅ 실기 검증됨 | `hw_e2e_software_cpu_fallback_h264`로 MP4 생성 확인 |
+| **캡처** | DXGI / Region / WGC 창 & 모니터 | ✅ 실기 검증됨 | `2560×1440@200Hz` (125% DPI) + `1080×1920` 환경에서 검증 완료 |
+| **캡처** | HDR10 / scRGB → SDR 톤 매핑 | 🧪 구현됨 · 실기 미검증 | `DuplicateOutput1` / WGC fp16 구현됨. 물리 HDR 모니터 미검증 |
+| **오디오** | WASAPI 루프백 · 마이크 · 1/2트랙 AAC | ✅ 실기 검증됨 | HW E2E 테스트로 1/2트랙 분리 및 재생 검증 완료 |
+| **오디오** | 블루투스 HFP / 5.1·7.1 서라운드 변환 | 🧪 테스트됨 · 실기 미검증 | 위상 연속 리샘플러 및 다운믹스 유닛 테스트 완료. 실기 미검증 |
+| **출력 / 배포** | MP4 FastStart & 통합 설치 파일 | ✅ 실기 검증됨 | `moov`/`stco`/`co64` 검증 및 Inno Setup 6.7.3 설치/제거 확인 |
+| **지원 제외** | Windows 7/8/8.1 · macOS/Linux · RTMP 송출 | ❌ 미지원 | Windows 10/11 네이티브 로컬 녹화 전용 설계 |
+
+> **실기 리포트 환영**: NVIDIA / Intel GPU, HDR 모니터, Windows 10, 블루투스 / 서라운드 오디오 환경에서 테스트하셨다면 [Hardware Compatibility Report](https://github.com/Warabimochiy/ReplayRS/issues/new?template=compat_report.yml)로 결과를 공유해 주세요(`ReplayRS.exe --compat-report`로 진단 텍스트를 자동 생성할 수 있습니다).
+
+---
+
+## 소스에서 빌드, 테스트 & CLI
+
+사전 요구 사항: **Rust (stable, edition 2021)** + **Visual Studio Build Tools (Windows MSVC)** (`llvm-mingw` 설정 예시는 [`.cargo/config.toml.example`](.cargo/config.toml.example) 참고). 설치 파일 생성 시에만 **Inno Setup 6**(6.6+ 권장)이 필요합니다.
+
+```powershell
+# 64비트 / 32비트 릴리스 빌드 (Windows MSVC 표준)
+cargo build --release --target x86_64-pc-windows-msvc
+cargo build --release --target i686-pc-windows-msvc
+
+# 하드웨어 독립 유닛 테스트 20건 / 실기 HW E2E 테스트 5건
+cargo test
+cargo test -- --ignored --test-threads=1
+
+# 통합 설치 파일 생성 (dist\ReplayRS-Setup.exe)
+ISCC.exe /DX64ExePath="..\target\x86_64-pc-windows-msvc\release\ReplayRS.exe" `
+         /DX86ExePath="..\target\i686-pc-windows-msvc\release\ReplayRS.exe" `
+         installer\ReplayRS.iss
+```
+
+<details>
+<summary><strong>고급 / 검증용 CLI 옵션 전체 보기</strong></summary>
+
+| 옵션 | 설명 |
+| --- | --- |
+| `ReplayRS.exe` | 상주 데몬(시스템 트레이) 실행 |
+| `ReplayRS.exe --settings [--tab <page>] [--search <query>] [--lang <auto\|ja\|en\|zh\|ko>] [--allow-capture]` | 분리된 설정 UI 직접 실행 (탭 · 검색어 · 임시 언어 · 녹화 제외 해제 지정 가능) |
+| `ReplayRS.exe --compat-report [--out <path>] [--lang <auto\|ja\|en\|zh\|ko>]` | OS · GPU · MFT 인코더 · 디스크 여유 공간 호환성 리포트 출력 또는 저장 |
+| `ReplayRS.exe --test-overlay [--with-pill] [--allow-capture] [--lang <auto\|ja\|en\|zh\|ko>]` | 아크릴 HUD 토스트(및 `● REC` 배지) 미리보기 |
+| `ReplayRS.exe --test-record [h264\|hevc\|av1] [secs] [out_dir] [report]` | 지정 코덱으로 자동 리플레이 녹화 및 MP4 저장 E2E 테스트 실행 |
+| `ReplayRS.exe --test-targets [out_dir] [report]` | Region 및 WGC Window 캡처 자동 테스트 실행 |
+| `ReplayRS.exe --gen-icons [out_dir]` | 프로시저럴 `.ico` 및 미리보기 PNG 아이콘 재생성 |
+| `ReplayRS.exe --refresh-shell-icons` | Windows 탐색기에 셸 아이콘 캐시 새로 고침 알림 |
+
+</details>
+
+---
+
+## AI 활용 안내
+
+ReplayRS 개발에서는 **AI(생성형 AI / 코딩 지원 에이전트)를 적극적으로 활용**하고 있습니다.
+
+- **사람의 역할**: 요구 사항 정의, 설계 방향 및 UI/UX 결정, 물리 Windows 11 환경에서의 동작 검증 및 프로파일링 확인, 최종 리뷰와 릴리스 판단은 작성자(`warabiy`)가 주도합니다.
+- **AI의 역할**: 저수준 Windows API(DXGI / WGC / Media Foundation / WASAPI / Win32 · Direct2D)의 Rust 구현, 프로파일링 기반 병목 분석과 최적화, 4개 언어 현지화, 문서 작성을 지원하는 데 사용합니다.
+- **품질 보증**: 공개된 모든 수치와 동작 설명은 자동 유닛 테스트(x64 / x86 CI), 실기 하드웨어 E2E 테스트 및 실측 프로파일링으로 검증한 내용만 기재합니다. 물리 하드웨어에서 아직 검증되지 않은 기능은 위 호환성 매트릭스에 명시했습니다.
+
+---
+
+## 라이선스
+
+[MIT License](LICENSE)(`Copyright (c) 2026 warabiy`)에 따라 공개됩니다.

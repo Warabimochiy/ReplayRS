@@ -1,0 +1,230 @@
+<div align="center">
+
+<img src="assets/app_preview_256.png" alt="ReplayRS Icon" width="108" height="108" />
+
+# ReplayRS
+
+**面向 Windows 的超轻量、零拷贝 GPU 硬件即时回放与屏幕录制工具**
+
+[![CI](https://github.com/Warabimochiy/ReplayRS/actions/workflows/ci.yml/badge.svg)](https://github.com/Warabimochiy/ReplayRS/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0A84FF?style=flat)](https://www.microsoft.com/windows)
+[![Arch](https://img.shields.io/badge/Arch-x64%20%7C%20x86-26262C?style=flat)](docs/ARCHITECTURE.md)
+[![Rust](https://img.shields.io/badge/Rust-2021-DEA584?style=flat&logo=rust)](https://www.rust-lang.org/)
+[![UI](https://img.shields.io/badge/UI-JA%20%7C%20EN%20%7C%20ZH--CN%20%7C%20KO-30D158?style=flat)](#主要功能一览)
+[![Dev](https://img.shields.io/badge/Dev-Human%20%2B%20AI-5E5CE6?style=flat)](#ai-辅助开发说明)
+[![License](https://img.shields.io/badge/License-MIT-A1A1AA?style=flat)](LICENSE)
+
+[日本語](README.md) · [English](README.en.md) · **简体中文** · [한국어](README.ko.md)
+
+[基准测试详情 (EN)](docs/BENCHMARKS.md) · [架构设计 (EN)](docs/ARCHITECTURE.md) · [更新日志 (EN)](CHANGELOG.md)
+
+</div>
+
+---
+
+## 较传统方案轻量约 16 倍的常驻性能
+
+**ReplayRS** 是一款使用 Rust 编写的 Windows 原生即时回放与手动录屏工具，主打 **近乎零后台负载、空闲时 SSD 写入完全为零、反作弊安全的只读采集**，让你随时定格游戏与桌面的精彩瞬间。
+
+从画面采集、NV12 转换到硬件编码均在 GPU 显存（VRAM）内以零拷贝方式全程完成，仅将编码后的码流保存在 `Arc<[u8]>` 内存环形缓冲区中。设置 UI 运行在完全隔离的独立子进程内，关闭 UI 后后台守护进程的总 CPU 占用仅为 **0.214%**（在相同 PC 上较 AMD Adrenalin 的 `AMDRSServ` **轻量约 16 倍**）。
+
+<div align="center">
+  <img src="assets/benchmark_zh_cn.svg" alt="ReplayRS v2.0.0 与 AMDRSServ 性能基准对比图" width="100%" />
+</div>
+
+> **测试环境（同一台 PC · 10 秒连续采样）**：Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / 双 DisplayPort（`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` 竖屏）  
+> **录制配置**：`2560×1440@60fps` · HEVC `30 Mbps` · `1 秒` GOP · `360 秒` RAM 缓冲 · 系统声音开启
+
+| 指标 | 传统方案 (`AMDRSServ`) | `ReplayRS v2.0.0`（UI 关闭） | `ReplayRS v2.0.0`（UI 打开·静音） |
+| --- | :---: | :---: | :---: |
+| **常驻守护进程 CPU（单核等效）** | `~55.6%` | **`3.42%`**（约 16 倍轻量） | `5.43%` |
+| **常驻守护进程 CPU（总计 16 线程）** | `~3.5%` | **`0.214%`** | `0.339%` |
+| **空闲时 SSD 写入（10 秒）** | — | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
+| **设置 UI CPU / 工作集内存** | — | **`0.000%` / `0 MB`**（未启动） | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
+| **常驻句柄数** | — | — | **`1,333`**（较旧版 `-63`） |
+
+<details>
+<summary><strong>展开各版本优化历程（原型 → v1.0 → 旧版 → v2.0.0）</strong></summary>
+
+| 项目 | 传统 / 旧版本 | `ReplayRS v2.0.0` | 提升幅度 |
+| --- | :---: | :---: | :---: |
+| 采集常驻 CPU（自旋原型 → `v1.0` → `v2.0.0`） | `~20%` (1C) → `7.20%` (`0.45%` 总) | **`3.42%`** (`0.214%` 总) | **较 `v1.0` `-52.4%`** |
+| 空闲时磁盘写入（`v1.0` 初期 → `v2.0.0`） | `5 ops / 5 s`（状态文件写入） | **`0 ops / 0 B`** | **空闲写入完全清零** |
+| 常驻守护进程 CPU（旧版 `AmdReplayRS`，UI 打开静音） | `0.405%` (`6.48%` 1C) | **`0.339%`** (`5.43%` 1C) | **`-16.3%`** |
+| 常驻句柄数（旧版 `AmdReplayRS` → `v2.0.0`） | `1,396` | **`1,333`** | **`-63` 句柄** |
+| 设置 UI 空闲 CPU（自适应重绘前 → `v2.0.0`） | `~9.3%` (1C) | **`0.000%`** (`0.0000s / 10s`) | **空闲重绘归零** |
+| 设置 UI 工作集内存（零拷贝 mmap 系统字体） | JA `144.3 MB` / ZH-CN `212.7 MB` | **JA `88.7–98.0 MB`** / **ZH-CN `91.1 MB`** | **JA `-32.1%` / ZH-CN `-57.2%`** |
+| 360 秒快照切片（最坏情况） | `~1.35 GB` 深拷贝 `memcpy` | **`Arc<[u8]>` 零拷贝（`< 1 ms` 持锁）** | **消除拷贝与内存尖峰** |
+| 可执行文件 / 安装包体积 | x64 `5,468,160 B` | **x64 `5,437,952 B`** / x86 `5,359,616 B` / Setup **`5.62 MB`** | **`-30.2 KB`** |
+
+完整测试数据与优化原理请参阅 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)（英文）。
+
+</details>
+
+---
+
+## 安装与快速上手
+
+### 1. 通用安装版（推荐）
+1. 前往 [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) 下载并运行 **`ReplayRS-Setup.exe`**（`5.62 MB`）。
+2. 无需管理员权限，安装程序会根据系统自动部署原生 64 位或 32 位可执行文件。
+3. 启动后静默常驻系统托盘，**左键单击** 托盘图标即可打开设置界面。
+
+### 2. 便携版（不写入注册表）
+在 `ReplayRS.exe` 所在目录中放置一个名为 **`portable.txt`** 的空文件即可启用。配置文件（`config.toml`）与诊断日志（`diagnostic.log`）将全部保存在同目录内，不修改任何 Windows 注册表项。
+
+### 默认快捷键
+- **`Ctrl + Shift + F10`**：立即保存即时回放
+- **`Ctrl + Alt + F9`**：开始 / 停止常规手动录制（零额外 GPU 编码开销）
+
+---
+
+## 主要功能一览
+
+| 分类 | 核心特性 |
+| --- | --- |
+| **画面采集** | 整个显示器（`DXGI` + 双显卡环境下自动回退 `WGC`） · 指定窗口（`WGC` 无边框 / 自动重连） · 多显示器混合 DPI 交互式自定义区域框选（`Region`） · 硬件 HDR→SDR 色调映射 · `15–120 fps` |
+| **编码与缓冲** | **AV1 / HEVC / H.264** · 多厂商硬件 MFT（`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`） · 自动编解码器与 CPU 软件回退 · `5–600 秒` RAM 环形缓冲区（32 位 x86 具备 `768 MB` 上限保护 + `/LARGEADDRESSAWARE`） |
+| **音频处理** | 事件驱动 **WASAPI**（系统声音 + 麦克风同时采集） · 48 kHz / 2048 帧 AAC 对齐 · 默认设备自动跟随（`IMMNotificationClient`） · 内置蓝牙 HFP / 5.1·7.1 声道重采样与混缩 · 单轨混合 / 双轨独立 AAC-LC |
+| **保存与录制** | 零重编码直通 MP4 封装 · **Web/SNS FastStart**（`moov` 前置 + `stco`/`co64` 偏移修正） · 按应用自动分文件夹整理 · 写入前磁盘空间检查 · 无二次编码的常规手动录制 |
+| **UI · 浮层 · 托盘 · 音效** | 融合 Apple HIG × Fluent 2 × Linear 理念的 7 页深色设置 UI（`Ctrl+K` 多语言搜索 · 不清空缓冲的实时生效） · Direct2D 亚克力通知浮层与 `● REC` 指示条（隐私防录默认开启） · 自愈 3 状态系统托盘 · 合成提示音「Velvet Double Tap」 |
+| **多语言与迁移** | **4 种语言运行时即时切换**（`Auto` / `JA` / `EN` / `ZH-CN` / `KO`） · 便携模式 · 自动无感迁移旧版 `AmdReplayRS` 配置与开机自启 |
+
+<details>
+<summary><strong>展开完整功能规格（分辨率、码率、环形缓冲设计、诊断功能等）</strong></summary>
+
+- **分辨率与帧率控制**：`Native` / `1440p` / `1080p` / `720p` / `Custom`（`320×240` – `7680×4320`，自动按 NV12 偶数对齐）。通过高精度 `CreateWaitableTimerExW` 控制 `15–120 fps` 节奏，超过 60 fps 时自动将 NV12 GPU 表面池从 8 槽扩展至 12 槽。
+- **HDR → SDR 色调映射**：DXGI 路径使用 `IDXGIOutput5::DuplicateOutput1`（scRGB fp16 / 10-bit PQ），WGC 路径采集 `R16G16B16A16Float`，通过 `ID3D11VideoContext1` 在硬件端转换为 BT.709 Studio NV12。
+- **码率控制与环形缓冲（`src/ring_buffer.rs`）**：峰值受限 `VBR` / `CBR` / `Quality`，`2–150 Mbps`（默认 `25 Mbps`），GOP `1–5 秒`（默认 `2 秒`），回放缓冲时长 `5–600 秒`（默认 `60 秒`）并实时估算 RAM 占用。采用均摊 O(1) GOP 对齐淘汰与 O(log N) 二分查找快照切片。
+- **音频细节（`src/audio.rs`）**：AAC-LC `96 / 128 / 160 / 192 kbps`，系统声音 / 麦克风独立增益（`0–200%`），基于无锁共享内存（`Local\ReplayRS_Telemetry_V3`）的实时立体声峰值 VU 表，内置相位连续重采样器（`NativeResamplerState`）与多声道混缩。
+- **输出与 FastStart（`src/muxer.rs` / `src/app_detect.rs`）**：按 `{输出目录}/{AppName}/{AppName}_YYYY-MM-DD_HH-MM-SS.mp4` 保存（安全过滤 Windows 保留名 `CON`/`NUL`、非法字符并自动处理重名冲突）。支持在 Discord / X / YouTube 及浏览器中即点即播。
+- **设置 UI 与诊断（`src/ui.rs` / `src/overlay.rs` / `src/sound.rs`）**：概览（Bento Grid 与最近保存片段列表）+ 基本设置（3 页）+ 高级设置（3 页）。内置系统兼容性预检、报告复制、配置导出/导入、保留路径与快捷键的重置、512 KB UTF-8 安全轮转诊断日志查看器、Direct2D 亚克力透明浮层（停留期间 0 次重绘），以及无需外部 WAV 文件的程序化 48 kHz 立体声 PCM 提示音。
+
+</details>
+
+---
+
+## 反作弊安全性与隐私设计
+
+为了在搭载内核级反作弊系统（**Vanguard / Ricochet / Easy Anti-Cheat / BattlEye** 等）的竞技 FPS 游戏中安心常驻，ReplayRS 从底层起仅使用 **只读的标准 Windows API**：
+
+- **零 DLL 注入 / 零 API 钩子**：绝不向游戏进程注入浮层 DLL 或 Hook DirectX `Present()`。画面仅通过 Windows 合成器标准 API（`DXGI Desktop Duplication` / `WGC`）获取，音频仅使用用户态 `WASAPI`。
+- **零游戏内存读取 / 零内核驱动**：按应用自动分文件夹仅调用 `GetForegroundWindow` 与最小权限 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW` 获取可执行文件名；若受保护进程拒绝访问，则安全回退至 `"Desktop"`（绝不请求 `PROCESS_VM_READ` 或调试权限）。
+- **100% 离线 / 零遥测**：`Cargo.toml` 不包含任何 HTTP、网络套接字或统计分析依赖，所有数据严格保留在本地。
+- **隐私防录（默认开启）**：设置窗口、通知浮层与 `● REC` 指示条均启用 `WDA_EXCLUDEFROMCAPTURE`，不会出现在录像或屏幕共享画面中。
+
+---
+
+## 架构与视觉设计
+
+```mermaid
+flowchart TB
+  subgraph Daemon["ReplayRS.exe（常驻守护进程 · CPU 0.214%）"]
+    CAP["DXGI / WGC Capture<br/>(BGRA / HDR fp16 / 10-bit PQ)"]
+    VP["D3D11 VideoProcessor<br/>(GPU 裁剪 / 缩放 / HDR→SDR → NV12 池 8–12)"]
+    ENC["Async HW MFT Encoder<br/>(AMD / NVIDIA / Intel / DX12 · SW 回退)"]
+    AUDIO["WASAPI Loopback & Mic<br/>(2048 帧 AAC-LC 单/双轨)"]
+    RING["RAM Ring Buffer (Arc&lt;[u8]&gt;)<br/>0 ops / 0 B 空闲 SSD 写入"]
+    MUX["Passthrough MP4 Muxer<br/>+ Web/SNS FastStart (moov/stco/co64)"]
+    CAP -->|"VRAM 零拷贝"| VP -->|"SlotLease / IMFTrackedSample"| ENC
+    ENC --> RING
+    AUDIO --> RING
+    RING -->|"保存快捷键 (&lt; 1 ms 零拷贝)"| MUX
+    RING -.->|"LivePacket Tap（零额外 GPU 负载 · 视频+音频）"| MUX
+  end
+
+  subgraph UI["ReplayRS.exe --settings（独立 UI 子进程 · 关闭时 0 MB）"]
+    GUI["eframe / egui 7 页深色 UI<br/>Bento Grid · VU 电平表 · 日志"]
+  end
+
+  Daemon <-->|"Win32 IPC (WM_APP+*) + 无锁共享内存"| UI
+```
+
+所有图标均不依赖外部位图素材，由 Rust 内置的 **超采样 SDF（超椭圆 `n = 4.6`）渲染器**（`src/brand_icon.rs`）按全尺寸与 3 种状态程序化生成：
+
+| 正常 / 回放待机 (`Active`) | 常规手动录制中 (`LiveRecording`) | 已暂停 (`Paused`) |
+| :---: | :---: | :---: |
+| <img src="assets/app_preview_256.png" alt="Active Icon" width="68" /> | <img src="assets/icon_rec_preview_128.png" alt="Live Recording Icon" width="68" /> | <img src="assets/icon_pause_preview_128.png" alt="Paused Icon" width="68" /> |
+| 黑曜石 + 红宝石核心 | 发光红宝石边框 + 强化核心 | 柔和石墨灰 + 暂停双竖条 |
+
+完整配色令牌与全部 21 个模块的详细设计请参阅 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（英文）。
+
+---
+
+## 兼容性与验证矩阵
+
+下文明确区分了 **已在物理实机验证的项目** 与 **已完成实现但尚未在物理硬件上验证的项目**。
+
+- **系统要求**：Windows 10（1809 / Build 17763+）或 Windows 11（WGC：1903+ / 隐私防录：2004+ / WGC 无边框：Build 20348+）
+- **支持架构**：x64（`x86_64`）与 x86（`i686` 32 位，`/LARGEADDRESSAWARE`）
+
+| 分类 | 项目 | 状态 | 说明 |
+| --- | --- | :---: | --- |
+| **操作系统** | Windows 11 (x64) | ✅ 实机已验证 | 已在 Windows 11 Pro 26H2 (Build 26300) 完成全功能与性能采样验证 |
+| **操作系统** | Windows 10 (1809–22H2) | 🧪 已实现 · 实机未验证 | 已实现 Build 检测与 API 回退；尚未在物理 Win10 主机上全面测试 |
+| **架构** | x64 (`x86_64`) & x86 (`i686`) | ✅ 实机已验证 | 双目标 CI 与单元测试 20/20；x64 HW E2E 5/5；x86 实机 HEVC 录制已确认 |
+| **架构** | ARM64 (`aarch64`) | ⚠️ 未验证 | 可在 Win11 ARM64 上通过 x64 模拟运行；原生 ARM64 构建未测试 |
+| **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 实机已验证 | 已在 Radeon RX 9070 XT 上验证 H.264 / HEVC / AV1 硬件录制与回放 |
+| **GPU** | NVIDIA (NVENC) / Intel (QSV) | 🧪 已实现 · 实机未验证 | 已实现并单元测试 PCI ID（`0x10DE`/`0x8086`）与 MFT 厂商选择；实机未验证 |
+| **GPU** | CPU 软件 H.264 回退 | ✅ 实机已验证 | 已通过 `hw_e2e_software_cpu_fallback_h264` 验证 MP4 生成 |
+| **采集** | DXGI / Region / WGC 窗口与显示器 | ✅ 实机已验证 | 已在 `2560×1440@200Hz` (125% DPI) + `1080×1920` 环境下验证 |
+| **采集** | HDR10 / scRGB → SDR 色调映射 | 🧪 已实现 · 实机未验证 | 已实现 `DuplicateOutput1` / WGC fp16；尚未连接物理 HDR 显示器验证 |
+| **音频** | WASAPI 环回、麦克风、1/2 轨 AAC | ✅ 实机已验证 | 已通过 HW E2E 测试验证单/双轨分离与播放 |
+| **音频** | 蓝牙 HFP / 5.1·7.1 环绕声转换 | 🧪 已单测 · 实机未验证 | 相位连续重采样与混缩已通过单元测试；物理蓝牙/环绕声设备未验证 |
+| **输出 / 分发** | MP4 FastStart 与通用安装包 | ✅ 实机已验证 | 已验证 `moov`/`stco`/`co64` 及 Inno Setup 6.7.3 安装与卸载 |
+| **不在支持范围** | Windows 7/8/8.1 · macOS/Linux · RTMP 推流 | ❌ 不支持 | 专为 Windows 10/11 原生本地录制设计 |
+
+> **欢迎提交实机报告**：如果你在 NVIDIA / Intel GPU、HDR 显示器、Windows 10 或蓝牙 / 环绕声设备上进行了测试，欢迎通过 [Hardware Compatibility Report](https://github.com/Warabimochiy/ReplayRS/issues/new?template=compat_report.yml) 分享结果（可运行 `ReplayRS.exe --compat-report` 自动生成诊断摘要）。
+
+---
+
+## 从源码构建、测试与 CLI
+
+前置条件：**Rust (stable, edition 2021)** + **Visual Studio Build Tools (Windows MSVC)**（若使用 `llvm-mingw`，请参阅 [`.cargo/config.toml.example`](.cargo/config.toml.example)）。仅生成安装包时需要 **Inno Setup 6**（建议 6.6+）。
+
+```powershell
+# 构建 64 位 / 32 位 Release 可执行文件（Windows MSVC）
+cargo build --release --target x86_64-pc-windows-msvc
+cargo build --release --target i686-pc-windows-msvc
+
+# 运行 20 项硬件无关单元测试 / 5 项实机硬件 E2E 测试
+cargo test
+cargo test -- --ignored --test-threads=1
+
+# 生成通用安装程序（dist\ReplayRS-Setup.exe）
+ISCC.exe /DX64ExePath="..\target\x86_64-pc-windows-msvc\release\ReplayRS.exe" `
+         /DX86ExePath="..\target\i686-pc-windows-msvc\release\ReplayRS.exe" `
+         installer\ReplayRS.iss
+```
+
+<details>
+<summary><strong>展开高级 / 验证用 CLI 参数一览</strong></summary>
+
+| 命令 | 说明 |
+| --- | --- |
+| `ReplayRS.exe` | 启动后台常驻守护进程（系统托盘） |
+| `ReplayRS.exe --settings [--tab <page>] [--search <query>] [--lang <auto\|ja\|en\|zh\|ko>] [--allow-capture]` | 直接打开独立设置 UI（可指定页面、搜索词、临时语言、允许被录屏） |
+| `ReplayRS.exe --compat-report [--out <path>] [--lang <auto\|ja\|en\|zh\|ko>]` | 输出或保存 OS、GPU、MFT 编码器与磁盘可用空间兼容性报告 |
+| `ReplayRS.exe --test-overlay [--with-pill] [--allow-capture] [--lang <auto\|ja\|en\|zh\|ko>]` | 预览亚克力通知浮层（及可选的 `● REC` 指示条） |
+| `ReplayRS.exe --test-record [h264\|hevc\|av1] [secs] [out_dir] [report]` | 使用指定编解码器运行自动回放录制与 MP4 保存 E2E 测试 |
+| `ReplayRS.exe --test-targets [out_dir] [report]` | 运行 Region 与 WGC Window 采集自动测试 |
+| `ReplayRS.exe --gen-icons [out_dir]` | 重新生成程序化 `.ico` 与预览 PNG 图标素材 |
+| `ReplayRS.exe --refresh-shell-icons` | 通知 Windows 资源管理器刷新外壳图标缓存 |
+
+</details>
+
+---
+
+## AI 辅助开发说明
+
+ReplayRS 在开发过程中 **积极使用了 AI（生成式 AI / 编程辅助代理）**：
+
+- **人类主导部分**：需求定义、设计方向与 UI/UX 决策、Windows 11 物理实机测试与性能分析、最终代码审查及发布决策均由作者（`warabiy`）主导。
+- **AI 辅助部分**：用于辅助编写底层 Windows API 的 Rust 实现（DXGI / WGC / Media Foundation / WASAPI / Win32 与 Direct2D）、基于性能分析的瓶颈排查与优化、4 语言本地化及文档撰写。
+- **质量保障**：所有公开的指标与可用性声明均经过自动单元测试（x64 / x86 CI）、实机硬件 E2E 测试与实测性能采样验证；尚未在物理硬件上验证的功能已在上方的兼容性矩阵中明确标注。
+
+---
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE)（`Copyright (c) 2026 warabiy`）开源。

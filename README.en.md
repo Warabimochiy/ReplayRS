@@ -14,7 +14,9 @@
 [![Dev](https://img.shields.io/badge/Dev-Human%20%2B%20AI-5E5CE6?style=flat)](#ai-assisted-development)
 [![License](https://img.shields.io/badge/License-MIT-A1A1AA?style=flat)](LICENSE)
 
-[日本語](README.md) · **English** · [Benchmarks](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
+[日本語](README.md) · **English** · [简体中文](README.zh-CN.md) · [한국어](README.ko.md)
+
+[Benchmarks](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
