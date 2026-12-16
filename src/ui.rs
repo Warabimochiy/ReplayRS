@@ -1,0 +1,4642 @@
+use crate::brand_icon::{self, IconState};
+use crate::compat::{self, CompatReport};
+use crate::config::{
+    self, vk_to_name, AppConfig, AudioTrackMode, CaptureBackend, CaptureTargetMode,
+    EncoderPreference, HotkeyConfig, OverlayCorner, ProcessPriority, RateControlMode,
+    ResolutionPreset, VideoCodec,
+};
+use crate::devices::{
+    enumerate_audio_devices, enumerate_capturable_windows, enumerate_monitors, AudioDeviceInfo,
+    MonitorInfo, WindowInfo,
+};
+use crate::diag;
+use crate::i18n::{self, Language, ResolvedLang};
+use crate::overlay::{self, OverlayTone};
+use crate::region_select::{self, SelectedRegion};
+use crate::sound;
+use crate::telemetry::{SharedTelemetry, TelemetrySnapshot};
+use crate::tray;
+use eframe::egui::{
+    self, Color32, FontFamily, FontId, Margin, Pos2, Rect, Rounding, Sense, Stroke, TextStyle, Vec2,
+};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::Receiver;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, GENERIC_READ, HWND, LPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWINDOWATTRIBUTE,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, GetFileSizeEx, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    OPEN_EXISTING,
+};
+use windows::Win32::System::Memory::{
+    CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
+};
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+};
+
+const SETTINGS_WINDOW_TITLE: &str = "ReplayRS";
+
+// =========================================================================
+// Design Tokens — Apple HIG Dark Neutral + Fluent Design 2 Dark + Linear
+// =========================================================================
+const BG_CANVAS: Color32 = Color32::from_rgb(19, 19, 22);        // #131316
+const BG_SIDEBAR: Color32 = Color32::from_rgb(24, 24, 28);       // #18181C
+const BG_CARD: Color32 = Color32::from_rgb(29, 29, 34);          // #1D1D22
+const BG_CONTROL: Color32 = Color32::from_rgb(38, 38, 44);       // #26262C
+const BG_CONTROL_HOVER: Color32 = Color32::from_rgb(48, 48, 56); // #303038
+const BG_WELL: Color32 = Color32::from_rgb(16, 16, 19);          // #101013
+
+const BORDER_HAIRLINE: Color32 = Color32::from_rgb(42, 42, 49);  // #2A2A31
+const BORDER_STRONG: Color32 = Color32::from_rgb(62, 62, 72);    // #3E3E48
+const GLASS_TOP_HIGHLIGHT: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
+
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(245, 245, 247);  // #F5F5F7 Apple Label
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(161, 161, 170);// #A1A1AA
+const TEXT_MUTED: Color32 = Color32::from_rgb(113, 113, 122);    // #71717A
+
+// macOS System Blue (Primary Accent)
+const ACCENT_BLUE: Color32 = Color32::from_rgb(10, 132, 255);    // #0A84FF
+const ACCENT_BLUE_SOFT: Color32 = Color32::from_rgb(21, 44, 70);
+const ACCENT_BLUE_STROKE: Color32 = Color32::from_rgb(38, 126, 226);
+
+// macOS System Red (Strictly for Recording Indicators & Errors)
+const ACCENT_RED: Color32 = Color32::from_rgb(255, 69, 58);      // #FF453A
+const ACCENT_RED_SOFT: Color32 = Color32::from_rgb(56, 24, 24);
+
+// macOS System Green & Amber
+const ACCENT_GREEN: Color32 = Color32::from_rgb(48, 209, 88);    // #30D158
+const ACCENT_GREEN_SOFT: Color32 = Color32::from_rgb(21, 48, 32);
+const ACCENT_AMBER: Color32 = Color32::from_rgb(255, 159, 10);   // #FF9F0A
+const ACCENT_AMBER_SOFT: Color32 = Color32::from_rgb(54, 39, 17);
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+enum NavPage {
+    Overview,
+    // Basic
+    BasicCapture,
+    BasicAudio,
+    BasicOverlaySave,
+    // Advanced
+    AdvEncode,
+    AdvPrivacyBehavior,
+    AdvDiagnostics,
+}
+
+impl NavPage {
+    fn from_cli_arg(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "overview" => Some(Self::Overview),
+            "capture" | "video" => Some(Self::BasicCapture),
+            "audio" => Some(Self::BasicAudio),
+            "overlay" | "save" => Some(Self::BasicOverlaySave),
+            "encode" | "advanced" | "compat" => Some(Self::AdvEncode),
+            "privacy" | "language" | "lang" => Some(Self::AdvPrivacyBehavior),
+            "diagnostics" | "diag" | "system" => Some(Self::AdvDiagnostics),
+            _ => None,
+        }
+    }
+
+    fn breadcrumb(&self, lang: ResolvedLang) -> &'static str {
+        let tr = i18n::strings(lang);
+        match self {
+            NavPage::Overview => tr.bc_overview,
+            NavPage::BasicCapture => tr.bc_capture,
+            NavPage::BasicAudio => tr.bc_audio,
+            NavPage::BasicOverlaySave => tr.bc_overlay_save,
+            NavPage::AdvEncode => tr.bc_encode,
+            NavPage::AdvPrivacyBehavior => tr.bc_privacy,
+            NavPage::AdvDiagnostics => tr.bc_diagnostics,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum HotkeyCaptureTarget {
+    None,
+    SaveReplay,
+    RecordToggle,
+}
+
+#[derive(Clone)]
+struct RecentClip {
+    path: PathBuf,
+    app_name: String,
+    file_name: String,
+    size_mb: f64,
+    modified_label: String,
+    modified_time: SystemTime,
+}
+
+struct SearchEntry {
+    page: NavPage,
+    card_key: &'static str,
+    title: &'static str,
+    desc: &'static str,
+    keywords: &'static str,
+}
+
+fn build_search_index(lang: ResolvedLang) -> Vec<SearchEntry> {
+    let tr = i18n::strings(lang);
+    vec![
+        SearchEntry {
+            page: NavPage::Overview,
+            card_key: "overview_clips",
+            title: tr.ov_card_clips,
+            desc: tr.ov_subtitle,
+            keywords: "clip recent mp4 play クリップ 再生 動画 履歴 片段 播放 클립 재생",
+        },
+        SearchEntry {
+            page: NavPage::Overview,
+            card_key: "overview_meter",
+            title: tr.ov_card_meter,
+            desc: tr.ov_meter_hint,
+            keywords: "meter audio peak level 音量 メーター 波形 电平 오디오 레벨",
+        },
+        SearchEntry {
+            page: NavPage::BasicCapture,
+            card_key: "capture_target",
+            title: tr.cap_card_target,
+            desc: tr.cap_mode_monitor_desc,
+            keywords: "target monitor window region capture モニター ウィンドウ 範囲 ドラッグ 显示器 窗口 区域 모니터 창 영역",
+        },
+        SearchEntry {
+            page: NavPage::BasicCapture,
+            card_key: "capture_res_fps",
+            title: tr.cap_card_res_fps,
+            desc: tr.cap_fps_hint,
+            keywords: "resolution fps 1080p 1440p 720p 60fps 120fps 解像度 フレームレート 分辨率 帧率 해상도 프레임",
+        },
+        SearchEntry {
+            page: NavPage::BasicCapture,
+            card_key: "capture_compat",
+            title: tr.cap_card_compat,
+            desc: tr.cap_backend_hint,
+            keywords: "wgc dxgi hdr tonemap cursor backend compat キャプチャ 互換性 カーソル 采集 后端 光标 호환성 커서",
+        },
+        SearchEntry {
+            page: NavPage::BasicCapture,
+            card_key: "capture_buffer",
+            title: tr.cap_card_buffer,
+            desc: tr.cap_duration_hint,
+            keywords: "replay buffer duration ram memory リプレイ 保持 時間 メモリ 秒 回放 缓冲 内存 버퍼 시간 메모리",
+        },
+        SearchEntry {
+            page: NavPage::BasicAudio,
+            card_key: "audio_sys",
+            title: tr.aud_card_sys,
+            desc: tr.aud_toggle_sys_hint,
+            keywords: "system audio loopback game speaker headset ゲーム音 システム 出力 音量 系统声音 播放 시스템 오디오",
+        },
+        SearchEntry {
+            page: NavPage::BasicAudio,
+            card_key: "audio_mic",
+            title: tr.aud_card_mic,
+            desc: tr.aud_toggle_mic_hint,
+            keywords: "mic microphone voice マイク 入力 ゲイン 麦克风 增益 마이크 게인",
+        },
+        SearchEntry {
+            page: NavPage::BasicOverlaySave,
+            card_key: "overlay_hud",
+            title: tr.ovs_card_hud,
+            desc: tr.ovs_toggle_toast_hint,
+            keywords: "overlay hud acrylic toast glass rec pill オーバーレイ 通知 透過 ピル 浮层 提示 오버레이 알림",
+        },
+        SearchEntry {
+            page: NavPage::BasicOverlaySave,
+            card_key: "save_folder",
+            title: tr.ovs_card_save,
+            desc: tr.ovs_out_dir_hint,
+            keywords: "folder output dir save organize app project root 保存先 フォルダ 分類 文件夹 归类 저장 폴더",
+        },
+        SearchEntry {
+            page: NavPage::BasicOverlaySave,
+            card_key: "save_hotkeys",
+            title: tr.ovs_card_hotkeys,
+            desc: tr.ovs_hk_supported_hint,
+            keywords: "hotkey shortcut keybind conflict ホットキー ショートカット キー 競合 快捷键 冲突 단축키 충돌",
+        },
+        SearchEntry {
+            page: NavPage::BasicOverlaySave,
+            card_key: "save_sound",
+            title: tr.ovs_card_sound,
+            desc: tr.ovs_toggle_sound_hint,
+            keywords: "sound chime velvet audio volume 確認音 効果音 音量 提示音 音效 확인음 볼륨",
+        },
+        SearchEntry {
+            page: NavPage::AdvEncode,
+            card_key: "adv_codec",
+            title: tr.enc_card_codec,
+            desc: tr.enc_subtitle,
+            keywords: "codec hevc h265 av1 h264 avc gpu encoder コーデック エンコード 编码器 显卡 코덱 인코더",
+        },
+        SearchEntry {
+            page: NavPage::AdvEncode,
+            card_key: "adv_compat",
+            title: tr.enc_card_compat,
+            desc: tr.enc_toggle_faststart_hint,
+            keywords: "amd nvidia intel nvenc qsv cpu software fallback faststart moov discord web sns 互換性 フォールバック 兼容 回退 호환성 폴백",
+        },
+        SearchEntry {
+            page: NavPage::AdvEncode,
+            card_key: "adv_bitrate",
+            title: tr.enc_card_bitrate,
+            desc: tr.enc_rate_ctrl_hint,
+            keywords: "bitrate mbps gop keyframe vbr cbr quality ビットレート 画質 キーフレーム 码率 关键帧 비트레이트 키프레임",
+        },
+        SearchEntry {
+            page: NavPage::AdvEncode,
+            card_key: "adv_audio_tracks",
+            title: tr.enc_card_audio,
+            desc: tr.enc_track_sep_desc,
+            keywords: "track separate mixed aac kbps トラック 分離 合成 ビットレート 音轨 分离 트랙 분리",
+        },
+        SearchEntry {
+            page: NavPage::AdvPrivacyBehavior,
+            card_key: "adv_lang",
+            title: tr.prv_card_lang,
+            desc: tr.prv_lang_hint,
+            keywords: "language locale i18n english japanese chinese korean 言語 日本語 英語 語言 语言 中文 한국어 언어",
+        },
+        SearchEntry {
+            page: NavPage::AdvPrivacyBehavior,
+            card_key: "adv_wda",
+            title: tr.prv_card_wda,
+            desc: tr.prv_toggle_wda_hint,
+            keywords: "wda exclude capture privacy hide overlay 映さない 除外 プライバシー 隐私 隐藏 개인정보 제외",
+        },
+        SearchEntry {
+            page: NavPage::AdvPrivacyBehavior,
+            card_key: "adv_startup",
+            title: tr.prv_card_startup,
+            desc: tr.prv_priority_hint,
+            keywords: "startup autostart boot windows priority 起動 スタートアップ 常時 優先度 开机 自启 优先级 시작 우선순위",
+        },
+        SearchEntry {
+            page: NavPage::AdvDiagnostics,
+            card_key: "adv_compat_check",
+            title: tr.dgn_card_compat,
+            desc: tr.dgn_subtitle,
+            keywords: "compat preflight os gpu portable export import report 互換性 ポータブル エクスポート インポート 便携 导出 导入 호환성 포터블",
+        },
+        SearchEntry {
+            page: NavPage::AdvDiagnostics,
+            card_key: "adv_recovery",
+            title: tr.dgn_card_recovery,
+            desc: tr.dgn_btn_redetect,
+            keywords: "recovery redetect monitor audio device tray 復旧 再検出 デバイス トレイ 恢复 重检 복구 재감지",
+        },
+        SearchEntry {
+            page: NavPage::AdvDiagnostics,
+            card_key: "adv_logs",
+            title: tr.dgn_card_logs,
+            desc: tr.dgn_logs_hint,
+            keywords: "log diagnostic debug error crash ログ 診断 エラー 日志 诊断 로그 진단",
+        },
+    ]
+}
+
+struct MeterSmoothed {
+    level: f32,
+    peak_hold: f32,
+    peak_hold_timer: f32,
+}
+
+impl Default for MeterSmoothed {
+    fn default() -> Self {
+        Self {
+            level: 0.0,
+            peak_hold: 0.0,
+            peak_hold_timer: 0.0,
+        }
+    }
+}
+
+impl MeterSmoothed {
+    fn update(&mut self, target: f32, dt: f32) {
+        let clamped = target.clamp(0.0, 1.0);
+        if clamped >= self.level {
+            self.level = clamped;
+        } else {
+            self.level = (self.level - dt * 1.45).max(clamped);
+        }
+        if clamped >= self.peak_hold {
+            self.peak_hold = clamped;
+            self.peak_hold_timer = 0.75;
+        } else if self.peak_hold_timer > 0.0 {
+            self.peak_hold_timer -= dt;
+        } else {
+            self.peak_hold = (self.peak_hold - dt * 0.65).max(self.level);
+        }
+    }
+}
+
+struct HotkeyConflictCache {
+    lang: ResolvedLang,
+    save_hk: HotkeyConfig,
+    rec_hk: HotkeyConfig,
+    rec_enabled: bool,
+    saved_save_hk: HotkeyConfig,
+    saved_rec_hk: HotkeyConfig,
+    saved_rec_enabled: bool,
+    live_save_ok: bool,
+    live_rec_ok: bool,
+    daemon_running: bool,
+    save_warning: Option<String>,
+    rec_warning: Option<String>,
+}
+
+struct SettingsApp {
+    cfg: AppConfig,
+    saved_cfg: AppConfig,
+    loaded_font_lang: ResolvedLang,
+    config_mtime: Option<SystemTime>,
+    page: NavPage,
+    search_query: String,
+    focus_search_next: bool,
+    highlight_card: Option<(&'static str, Instant)>,
+    scroll_to_highlight: bool,
+
+    monitors: Vec<MonitorInfo>,
+    windows: Vec<WindowInfo>,
+    render_devices: Vec<AudioDeviceInfo>,
+    capture_devices: Vec<AudioDeviceInfo>,
+    is_portable: bool,
+    compat: Option<CompatReport>,
+    brand_icon: egui::TextureHandle,
+    total_system_ram_mb: f64,
+
+    telemetry: Option<SharedTelemetry>,
+    live: TelemetrySnapshot,
+    daemon_running: bool,
+    last_poll: Instant,
+    last_frame_time: Instant,
+    meter_sys_l: MeterSmoothed,
+    meter_sys_r: MeterSmoothed,
+    meter_mic_l: MeterSmoothed,
+    meter_mic_r: MeterSmoothed,
+
+    recent_clips: Vec<RecentClip>,
+    clips_rx: Option<Receiver<Vec<RecentClip>>>,
+    last_seen_saved: String,
+
+    diag_logs: Vec<String>,
+    last_log_refresh: Instant,
+
+    toast_msg: Option<(String, bool, Instant)>,
+    confirm_reset: bool,
+    capture_target: HotkeyCaptureTarget,
+    capture_armed_at: Instant,
+    capture_latches_flushed: bool,
+    hk_conflict: HotkeyConflictCache,
+    region_rx: Option<Receiver<Option<SelectedRegion>>>,
+
+    native_hwnd: Option<HWND>,
+    applied_exclude_affinity: Option<bool>,
+    cli_allow_capture: bool,
+}
+
+impl SettingsApp {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_page: NavPage,
+        initial_search: String,
+        cli_allow_capture: bool,
+        cli_lang_override: Option<Language>,
+    ) -> Self {
+        let mut cfg = config::load_config();
+        if let Some(ov) = cli_lang_override {
+            cfg.language = ov;
+        }
+        let resolved_lang = cfg.resolved_lang();
+        install_fonts_for_lang(&cc.egui_ctx, resolved_lang);
+        configure_apple_theme(&cc.egui_ctx);
+
+        let config_mtime = config::config_file_mtime();
+        let monitors = enumerate_monitors();
+        let windows = enumerate_capturable_windows();
+        let render_devices = enumerate_audio_devices(false);
+        let capture_devices = enumerate_audio_devices(true);
+        let is_portable = config::is_portable_mode();
+
+        let icon_rgba = brand_icon::render_rgba(IconState::Active, 128);
+        let brand_img = egui::ColorImage::from_rgba_unmultiplied([128, 128], &icon_rgba);
+        let brand_icon = cc.egui_ctx.load_texture(
+            "brand_logo_v3",
+            brand_img,
+            egui::TextureOptions::LINEAR,
+        );
+
+        let total_system_ram_mb = query_total_system_ram_mb();
+        let daemon_running = tray::is_daemon_running();
+        if daemon_running {
+            let _ = tray::notify_daemon_refresh_telemetry();
+        }
+        let telemetry = SharedTelemetry::open_existing();
+        let live = telemetry
+            .as_ref()
+            .map(|t| {
+                t.touch_ui_heartbeat();
+                t.read_snapshot()
+            })
+            .unwrap_or_default();
+
+        let hk_conflict =
+            compute_hotkey_conflicts(&cfg, &cfg, &live, daemon_running, resolved_lang);
+        let diag_logs = diag::read_recent_logs(250);
+
+        let mut app = Self {
+            saved_cfg: cfg.clone(),
+            loaded_font_lang: resolved_lang,
+            last_seen_saved: live.last_saved.clone(),
+            cfg,
+            config_mtime,
+            page: initial_page,
+            search_query: initial_search,
+            focus_search_next: false,
+            highlight_card: None,
+            scroll_to_highlight: false,
+            monitors,
+            windows,
+            render_devices,
+            capture_devices,
+            is_portable,
+            compat: None,
+            brand_icon,
+            total_system_ram_mb,
+            telemetry,
+            live,
+            daemon_running,
+            last_poll: Instant::now(),
+            last_frame_time: Instant::now(),
+            meter_sys_l: MeterSmoothed::default(),
+            meter_sys_r: MeterSmoothed::default(),
+            meter_mic_l: MeterSmoothed::default(),
+            meter_mic_r: MeterSmoothed::default(),
+            recent_clips: Vec::new(),
+            clips_rx: None,
+            diag_logs,
+            last_log_refresh: Instant::now(),
+            toast_msg: None,
+            confirm_reset: false,
+            capture_target: HotkeyCaptureTarget::None,
+            capture_armed_at: Instant::now(),
+            capture_latches_flushed: false,
+            hk_conflict,
+            region_rx: None,
+            native_hwnd: None,
+            applied_exclude_affinity: None,
+            cli_allow_capture,
+        };
+        app.trigger_recent_clips_scan();
+        app
+    }
+
+    fn lang(&self) -> ResolvedLang {
+        self.cfg.resolved_lang()
+    }
+
+    fn on_language_changed(&mut self, ctx: &egui::Context, new_lang: Language) {
+        if self.cfg.language == new_lang {
+            return;
+        }
+        let only_lang_dirty = self.cfg == self.saved_cfg;
+        self.cfg.language = new_lang;
+        let resolved = self.cfg.resolved_lang();
+        if resolved != self.loaded_font_lang {
+            install_fonts_for_lang(ctx, resolved);
+            self.loaded_font_lang = resolved;
+        }
+        // If no other settings are unsaved, immediately persist and hot-update daemon language
+        // without restarting the capture engine or clearing the replay buffer!
+        if only_lang_dirty {
+            if config::save_config(&self.cfg).is_ok() {
+                self.saved_cfg = self.cfg.clone();
+                self.config_mtime = config::config_file_mtime();
+                let _ = tray::notify_daemon_reload();
+                self.set_toast(i18n::strings(resolved).toast_lang_updated, false);
+            }
+        }
+    }
+
+    fn ensure_native_chrome(&mut self) {
+        if self.native_hwnd.is_none() {
+            self.native_hwnd = find_own_settings_hwnd();
+            if let Some(hwnd) = self.native_hwnd {
+                apply_win11_dark_chrome(hwnd);
+            }
+        }
+        if let Some(hwnd) = self.native_hwnd {
+            let want_excl = self.cfg.exclude_from_capture && !self.cli_allow_capture;
+            if self.applied_exclude_affinity != Some(want_excl) {
+                unsafe {
+                    let aff = if want_excl {
+                        WDA_EXCLUDEFROMCAPTURE
+                    } else {
+                        WDA_NONE
+                    };
+                    let _ = SetWindowDisplayAffinity(hwnd, aff);
+                }
+                self.applied_exclude_affinity = Some(want_excl);
+            }
+        }
+    }
+
+    fn trigger_recent_clips_scan(&mut self) {
+        if self.clips_rx.is_some() {
+            return;
+        }
+        let dir = self.cfg.output_dir.clone();
+        let root_lbl = i18n::strings(self.lang()).root_folder_label.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.clips_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("recent_clips_scan".to_string())
+            .spawn(move || {
+                let clips = scan_recent_clips(&dir, &root_lbl, 7);
+                let _ = tx.send(clips);
+            });
+    }
+
+    fn start_region_picker(&mut self, ctx: &egui::Context) {
+        if self.region_rx.is_some() {
+            return;
+        }
+        let exclude = self.cfg.exclude_from_capture;
+        let lang = self.lang();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.region_rx = Some(rx);
+        let ctx_clone = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("ui_region_picker".to_string())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                let res = region_select::select_region_interactive(exclude, lang);
+                let _ = tx.send(res);
+                ctx_clone.request_repaint();
+            });
+    }
+
+    fn ensure_compat_loaded(&mut self) -> &CompatReport {
+        if self.compat.is_none() {
+            self.compat = Some(compat::probe_system_compat(&self.cfg.output_dir));
+        }
+        self.compat.as_ref().unwrap()
+    }
+
+    fn refresh_all_devices(&mut self) {
+        self.monitors = enumerate_monitors();
+        self.windows = enumerate_capturable_windows();
+        self.render_devices = enumerate_audio_devices(false);
+        self.capture_devices = enumerate_audio_devices(true);
+        if self.compat.is_some() {
+            self.compat = Some(compat::probe_system_compat(&self.cfg.output_dir));
+        }
+        let tr = i18n::strings(self.lang());
+        if tray::notify_daemon_redetect() {
+            self.set_toast(tr.toast_redetected_daemon, false);
+        } else {
+            self.set_toast(tr.toast_redetected_local, false);
+        }
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.toast_msg = Some((msg.into(), is_error, Instant::now()));
+    }
+
+    fn has_unsaved_changes(&self) -> bool {
+        self.cfg != self.saved_cfg
+    }
+
+    fn apply_and_save(&mut self) {
+        let tr = i18n::strings(self.lang());
+        self.cfg.sanitize();
+        let needs_restart = self.saved_cfg.requires_engine_restart(&self.cfg);
+        if let Err(e) = config::save_config(&self.cfg) {
+            self.set_toast(format!("{}: {}", tr.err_save_config, e), true);
+            return;
+        }
+        let autostart_err = if !self.is_portable
+            && (self.cfg.auto_start_windows != self.saved_cfg.auto_start_windows
+                || self.cfg.auto_start_windows)
+        {
+            config::apply_windows_autostart(self.cfg.auto_start_windows).err()
+        } else {
+            None
+        };
+        if let Some(ref e) = autostart_err {
+            diag::log_warn("autostart", &format!("Failed to update Run key: {}", e));
+        }
+        let dir_changed = self.saved_cfg.output_dir != self.cfg.output_dir;
+        self.saved_cfg = self.cfg.clone();
+        self.config_mtime = config::config_file_mtime();
+        if dir_changed {
+            if let Some(ref mut rep) = self.compat {
+                rep.output_free_gb = compat::query_free_disk_gb(&self.cfg.output_dir);
+            }
+            self.trigger_recent_clips_scan();
+        }
+
+        if tray::notify_daemon_reload() {
+            if let Some(e) = autostart_err {
+                self.set_toast(format!("{} (autostart: {})", tr.toast_applied_live, e), true);
+            } else if needs_restart {
+                self.set_toast(tr.toast_applied_restart, false);
+            } else {
+                self.set_toast(tr.toast_applied_live, false);
+            }
+        } else if let Ok(exe) = std::env::current_exe() {
+            let _ = Command::new(exe).spawn();
+            if let Some(e) = autostart_err {
+                self.set_toast(format!("{} (autostart: {})", tr.toast_daemon_started, e), true);
+            } else {
+                self.set_toast(tr.toast_daemon_started, false);
+            }
+        }
+    }
+
+    fn preview_overlay(&self) {
+        let lang = self.lang();
+        let tr = i18n::strings(lang);
+        if tray::is_daemon_running() && !self.has_unsaved_changes() {
+            let _ = tray::notify_daemon_test_overlay();
+        } else {
+            overlay::show_overlay_notification(
+                self.cfg.monitor_index,
+                self.cfg.overlay_corner,
+                self.cfg.overlay_duration_ms,
+                self.cfg.exclude_from_capture,
+                lang,
+                OverlayTone::Success,
+                tr.ov_title_replay_saved.to_string(),
+                format!(
+                    "{}{}  •  {}  •  {}",
+                    self.cfg.replay_duration_sec,
+                    tr.unit_sec,
+                    tr.ov_preview_label,
+                    self.cfg.codec.short_name()
+                ),
+            );
+        }
+    }
+
+    fn card_highlight(&mut self, key: &str) -> (bool, bool) {
+        if let Some((k, since)) = self.highlight_card {
+            if k == key && since.elapsed() < Duration::from_millis(2600) {
+                let do_scroll = self.scroll_to_highlight;
+                if do_scroll {
+                    self.scroll_to_highlight = false;
+                }
+                return (true, do_scroll);
+            }
+        }
+        (false, false)
+    }
+
+    fn arm_hotkey_capture(&mut self, target: HotkeyCaptureTarget) {
+        self.capture_target = target;
+        self.capture_armed_at = Instant::now();
+        self.capture_latches_flushed = false;
+    }
+
+    fn poll_win32_hotkey_capture(&mut self) {
+        if self.capture_target == HotkeyCaptureTarget::None {
+            return;
+        }
+        if let Some(own) = self.native_hwnd {
+            if unsafe { GetForegroundWindow() } != own {
+                return;
+            }
+        }
+        if self.capture_armed_at.elapsed() < Duration::from_millis(140) {
+            return;
+        }
+        unsafe {
+            if !self.capture_latches_flushed {
+                for vk in 0x08u32..=0xFEu32 {
+                    let _ = GetAsyncKeyState(vk as i32);
+                }
+                self.capture_latches_flushed = true;
+                return;
+            }
+            if (GetAsyncKeyState(0x1B) as u16 & 0x8001) != 0 {
+                self.capture_target = HotkeyCaptureTarget::None;
+                return;
+            }
+            let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
+            let alt = (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0;
+            let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0;
+
+            for vk in 0x08u32..=0xFEu32 {
+                if matches!(
+                    vk,
+                    0x09
+                        | 0x0D
+                        | 0x10..=0x12
+                        | 0x14
+                        | 0x15..=0x1A
+                        | 0x1B
+                        | 0x5B..=0x5D
+                        | 0x90
+                        | 0xA0..=0xA5
+                        | 0xE5
+                        | 0xE7
+                        | 0xF3..=0xF5
+                ) {
+                    continue;
+                }
+                if (GetAsyncKeyState(vk as i32) as u16 & 0x8001) != 0 {
+                    let target_hk = match self.capture_target {
+                        HotkeyCaptureTarget::SaveReplay => &mut self.cfg.save_hotkey,
+                        HotkeyCaptureTarget::RecordToggle => &mut self.cfg.record_hotkey,
+                        HotkeyCaptureTarget::None => unreachable!(),
+                    };
+                    target_hk.ctrl = ctrl;
+                    target_hk.alt = alt;
+                    target_hk.shift = shift;
+                    target_hk.vk_code = vk;
+                    self.capture_target = HotkeyCaptureTarget::None;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SettingsApp {
+    fn drop(&mut self) {
+        if let Some(ref shm) = self.telemetry {
+            shm.clear_ui_heartbeat();
+        }
+    }
+}
+
+impl eframe::App for SettingsApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ensure_native_chrome();
+
+        // Reload dynamic CJK fonts if language changed externally (e.g., config import)
+        let active_lang = self.lang();
+        if active_lang != self.loaded_font_lang {
+            install_fonts_for_lang(ctx, active_lang);
+            self.loaded_font_lang = active_lang;
+        }
+
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.last_frame_time)
+            .as_secs_f32()
+            .clamp(0.004, 0.25);
+        self.last_frame_time = now;
+
+        if self.capture_target == HotkeyCaptureTarget::None {
+            ctx.input(|i| {
+                if i.modifiers.ctrl && (i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::F))
+                {
+                    self.focus_search_next = true;
+                }
+                if i.key_pressed(egui::Key::Escape) && !self.search_query.is_empty() {
+                    self.search_query.clear();
+                }
+            });
+        }
+
+        if let Some(ref rx) = self.region_rx {
+            if let Ok(picked) = rx.try_recv() {
+                self.region_rx = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                if let Some(reg) = picked {
+                    self.cfg.capture_target = CaptureTargetMode::Region;
+                    self.cfg.monitor_index = reg.monitor_index;
+                    self.cfg.region_x = reg.x;
+                    self.cfg.region_y = reg.y;
+                    self.cfg.region_width = reg.width;
+                    self.cfg.region_height = reg.height;
+                    self.set_toast(format!("{}×{} px", reg.width, reg.height), false);
+                } else {
+                    self.set_toast(i18n::strings(self.lang()).toast_region_cancelled, false);
+                }
+            }
+        }
+
+        if let Some(ref rx) = self.clips_rx {
+            if let Ok(clips) = rx.try_recv() {
+                self.clips_rx = None;
+                self.recent_clips = clips;
+            }
+        }
+
+        let is_minimized = self
+            .native_hwnd
+            .map(|h| unsafe { IsIconic(h).as_bool() })
+            .unwrap_or(false);
+
+        // Skip polling completely while minimized so minimized UI uses ~0.00% CPU
+        if !is_minimized && self.last_poll.elapsed() >= Duration::from_millis(850) {
+            self.daemon_running = tray::is_daemon_running();
+            if self.telemetry.is_none() && self.daemon_running {
+                self.telemetry = SharedTelemetry::open_existing();
+                if self.telemetry.is_some() {
+                    let _ = tray::notify_daemon_refresh_telemetry();
+                }
+            }
+            if let Some(ref shm) = self.telemetry {
+                self.live = shm.read_snapshot();
+                if !self.live.last_saved.is_empty() && self.live.last_saved != self.last_seen_saved
+                {
+                    self.last_seen_saved = self.live.last_saved.clone();
+                    self.trigger_recent_clips_scan();
+                }
+            } else {
+                self.live = TelemetrySnapshot::default();
+            }
+
+            if !self.has_unsaved_changes() {
+                let mtime = config::config_file_mtime();
+                if mtime.is_some() && mtime != self.config_mtime {
+                    let prev_dir = self.saved_cfg.output_dir.clone();
+                    let fresh = config::load_config();
+                    let dir_changed = fresh.output_dir != prev_dir;
+                    self.cfg = fresh.clone();
+                    self.saved_cfg = fresh;
+                    self.config_mtime = mtime;
+                    if dir_changed {
+                        self.trigger_recent_clips_scan();
+                    }
+                }
+            }
+
+            self.last_poll = Instant::now();
+        }
+
+        let wants_live_meter = !is_minimized
+            && matches!(self.page, NavPage::Overview | NavPage::BasicAudio)
+            && self.search_query.trim().is_empty();
+        let mut meter_animating = false;
+        if let Some(ref shm) = self.telemetry {
+            if wants_live_meter {
+                shm.touch_ui_heartbeat();
+                let lv = shm.read_audio_peaks();
+                self.meter_sys_l.update(lv.sys_l, dt);
+                self.meter_sys_r.update(lv.sys_r, dt);
+                self.meter_mic_l.update(lv.mic_l, dt);
+                self.meter_mic_r.update(lv.mic_r, dt);
+                meter_animating = lv.sys_l > 0.0005
+                    || lv.sys_r > 0.0005
+                    || lv.mic_l > 0.0005
+                    || lv.mic_r > 0.0005
+                    || self.meter_sys_l.level > 0.0005
+                    || self.meter_sys_r.level > 0.0005
+                    || self.meter_mic_l.level > 0.0005
+                    || self.meter_mic_r.level > 0.0005
+                    || self.meter_sys_l.peak_hold > 0.0005
+                    || self.meter_sys_r.peak_hold > 0.0005
+                    || self.meter_mic_l.peak_hold > 0.0005
+                    || self.meter_mic_r.peak_hold > 0.0005;
+            } else {
+                shm.clear_ui_heartbeat();
+            }
+        }
+
+        if !is_minimized
+            && self.page == NavPage::AdvDiagnostics
+            && self.last_log_refresh.elapsed() >= Duration::from_millis(2500)
+        {
+            self.diag_logs = diag::read_recent_logs(250);
+            self.last_log_refresh = Instant::now();
+        }
+
+        let cur_lang = self.lang();
+        if self.hk_conflict.lang != cur_lang
+            || self.hk_conflict.save_hk != self.cfg.save_hotkey
+            || self.hk_conflict.rec_hk != self.cfg.record_hotkey
+            || self.hk_conflict.rec_enabled != self.cfg.enable_record_hotkey
+            || self.hk_conflict.saved_save_hk != self.saved_cfg.save_hotkey
+            || self.hk_conflict.saved_rec_hk != self.saved_cfg.record_hotkey
+            || self.hk_conflict.saved_rec_enabled != self.saved_cfg.enable_record_hotkey
+            || self.hk_conflict.live_save_ok != self.live.save_hotkey_ok
+            || self.hk_conflict.live_rec_ok != self.live.record_hotkey_ok
+            || self.hk_conflict.daemon_running != self.daemon_running
+        {
+            self.hk_conflict = compute_hotkey_conflicts(
+                &self.cfg,
+                &self.saved_cfg,
+                &self.live,
+                self.daemon_running,
+                cur_lang,
+            );
+        }
+
+        // Ultra-low-CPU adaptive repaint scheduling:
+        // 50Hz hotkey capture, 0Hz minimized (OS wakes on restore), 30Hz active audio meter,
+        // 2.5Hz silent meter watch, 1Hz other pages
+        if self.capture_target != HotkeyCaptureTarget::None {
+            self.poll_win32_hotkey_capture();
+            ctx.request_repaint_after(Duration::from_millis(20));
+        } else if is_minimized {
+            // Do not schedule periodic repaints while minimized; Windows WM_SIZE/WM_ACTIVATE
+            // wakes winit immediately on restore, achieving literal 0.000% minimized CPU.
+        } else if wants_live_meter && self.live.running && !self.live.paused {
+            if meter_animating {
+                ctx.request_repaint_after(Duration::from_millis(33));
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(400));
+            }
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(1000));
+        }
+
+        // Left Sidebar
+        egui::SidePanel::left("apple_sidebar")
+            .exact_width(240.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::none()
+                    .fill(BG_SIDEBAR)
+                    .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                    .inner_margin(Margin::symmetric(14.0, 14.0)),
+            )
+            .show(ctx, |ui| {
+                self.draw_sidebar(ui);
+            });
+
+        // Bottom Footer Bar
+        egui::TopBottomPanel::bottom("apple_footer")
+            .exact_height(56.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(BG_SIDEBAR)
+                    .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                    .inner_margin(Margin::symmetric(22.0, 10.0)),
+            )
+            .show(ctx, |ui| {
+                self.draw_footer(ui);
+            });
+
+        // Main Content Canvas
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(BG_CANVAS)
+                    .inner_margin(Margin::symmetric(26.0, 20.0)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if !self.search_query.trim().is_empty() {
+                            self.draw_search_results(ui);
+                        } else {
+                            match self.page {
+                                NavPage::Overview => self.draw_overview_bento(ui),
+                                NavPage::BasicCapture => self.draw_basic_capture(ui),
+                                NavPage::BasicAudio => self.draw_basic_audio(ui),
+                                NavPage::BasicOverlaySave => self.draw_basic_overlay_save(ui),
+                                NavPage::AdvEncode => self.draw_adv_encode(ui),
+                                NavPage::AdvPrivacyBehavior => self.draw_adv_privacy_behavior(ui),
+                                NavPage::AdvDiagnostics => self.draw_adv_diagnostics(ui),
+                            }
+                        }
+                    });
+            });
+    }
+}
+
+impl SettingsApp {
+    fn draw_sidebar(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang();
+        let tr = i18n::strings(lang);
+
+        // Brand Identity Header
+        ui.horizontal(|ui| {
+            ui.add(egui::Image::new(&self.brand_icon).fit_to_exact_size(Vec2::splat(32.0)));
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.add_space(1.0);
+                ui.horizontal(|ui| {
+                    ui.label(semibold_text("ReplayRS", 14.5, TEXT_PRIMARY));
+                    if self.is_portable {
+                        status_pill(ui, "Portable", BG_CONTROL, TEXT_SECONDARY, None);
+                    }
+                });
+                let daemon_up = self.daemon_running;
+                let (dot_col, lbl) = if !daemon_up {
+                    (TEXT_MUTED, tr.status_stopped)
+                } else if self.live.live_rec {
+                    (ACCENT_RED, tr.status_live_rec)
+                } else if self.live.paused {
+                    (ACCENT_AMBER, tr.status_paused)
+                } else {
+                    (ACCENT_GREEN, tr.status_running)
+                };
+                ui.horizontal(|ui| {
+                    draw_dot(ui, dot_col, 3.2);
+                    ui.label(egui::RichText::new(lbl).size(11.0).color(TEXT_SECONDARY));
+                });
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // Spotlight Search Bar
+        let search_id = ui.make_persistent_id("sidebar_search_input");
+        egui::Frame::none()
+            .fill(BG_WELL)
+            .stroke(Stroke::new(
+                1.0_f32,
+                if ui.memory(|m| m.has_focus(search_id)) {
+                    ACCENT_BLUE
+                } else {
+                    BORDER_HAIRLINE
+                },
+            ))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::symmetric(9.0, 5.5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (ic_rect, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                    let c = Pos2::new(ic_rect.left() + 5.5, ic_rect.top() + 5.5);
+                    ui.painter()
+                        .circle_stroke(c, 4.2, Stroke::new(1.3_f32, TEXT_MUTED));
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(c.x + 3.0, c.y + 3.0),
+                            Pos2::new(ic_rect.right() - 1.0, ic_rect.bottom() - 1.0),
+                        ],
+                        Stroke::new(1.4_f32, TEXT_MUTED),
+                    );
+
+                    let te_w = (ui.available_width() - 38.0).max(80.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search_query)
+                            .id(search_id)
+                            .frame(false)
+                            .desired_width(te_w)
+                            .hint_text(
+                                egui::RichText::new(tr.search_placeholder)
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                            ),
+                    );
+                    if self.focus_search_next {
+                        resp.request_focus();
+                        self.focus_search_next = false;
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !self.search_query.is_empty() {
+                            let clr = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new("×").size(12.0).color(TEXT_SECONDARY),
+                                )
+                                .frame(false),
+                            );
+                            if clr.clicked() {
+                                self.search_query.clear();
+                            }
+                        } else {
+                            egui::Frame::none()
+                                .fill(BG_CONTROL)
+                                .rounding(Rounding::same(4.0))
+                                .inner_margin(Margin::symmetric(4.5, 1.0))
+                                .show(ui, |ui| {
+                                    ui.label(mono_text("Ctrl+K", 9.5, TEXT_MUTED));
+                                });
+                        }
+                    });
+                });
+            });
+
+        ui.add_space(14.0);
+
+        let searching = !self.search_query.trim().is_empty();
+
+        if sidebar_nav_row(
+            ui,
+            tr.nav_overview,
+            NavGlyph::Overview,
+            !searching && self.page == NavPage::Overview,
+        ) {
+            self.search_query.clear();
+            self.page = NavPage::Overview;
+        }
+
+        ui.add_space(12.0);
+        sidebar_section_label(ui, tr.nav_sec_basic);
+        ui.add_space(4.0);
+
+        if sidebar_nav_row(
+            ui,
+            tr.nav_capture,
+            NavGlyph::Capture,
+            !searching && self.page == NavPage::BasicCapture,
+        ) {
+            self.search_query.clear();
+            self.page = NavPage::BasicCapture;
+        }
+        ui.add_space(2.0);
+        if sidebar_nav_row(
+            ui,
+            tr.nav_audio,
+            NavGlyph::Audio,
+            !searching && self.page == NavPage::BasicAudio,
+        ) {
+            self.search_query.clear();
+            self.page = NavPage::BasicAudio;
+        }
+        ui.add_space(2.0);
+        if sidebar_nav_row(
+            ui,
+            tr.nav_overlay_save,
+            NavGlyph::Overlay,
+            !searching && self.page == NavPage::BasicOverlaySave,
+        ) {
+            self.search_query.clear();
+            self.page = NavPage::BasicOverlaySave;
+        }
+
+        ui.add_space(12.0);
+        sidebar_section_label(ui, tr.nav_sec_advanced);
+        ui.add_space(4.0);
+
+        if sidebar_nav_row(
+            ui,
+            tr.nav_encode,
+            NavGlyph::Encode,
+            !searching && self.page == NavPage::AdvEncode,
+        ) {
+            self.search_query.clear();
+            self.page = NavPage::AdvEncode;
+        }
+        ui.add_space(2.0);
+        if sidebar_nav_row(
+            ui,
+            tr.nav_privacy,
+            NavGlyph::Privacy,
+            !searching && self.page == NavPage::AdvPrivacyBehavior,
+        ) {
+            self.search_query.clear();
+            self.page = NavPage::AdvPrivacyBehavior;
+        }
+        ui.add_space(2.0);
+        if sidebar_nav_row(
+            ui,
+            tr.nav_diagnostics,
+            NavGlyph::Diagnostics,
+            !searching && self.page == NavPage::AdvDiagnostics,
+        ) {
+            self.search_query.clear();
+            self.page = NavPage::AdvDiagnostics;
+            self.diag_logs = diag::read_recent_logs(250);
+        }
+
+        // Bottom-anchored Folder action + Instant Language Switcher
+        let mut chosen_lang = self.cfg.language;
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            let folder_btn = egui::Button::new(
+                egui::RichText::new(tr.btn_open_folder)
+                    .size(12.0)
+                    .color(TEXT_SECONDARY),
+            )
+            .fill(BG_CARD)
+            .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+            .rounding(Rounding::same(8.0))
+            .min_size(Vec2::new(ui.available_width(), 32.0));
+            if ui.add(folder_btn).clicked() {
+                tray::open_folder(&self.cfg.output_dir);
+            }
+
+            ui.add_space(6.0);
+
+            // Subtle compact globe language selector
+            let cur_lbl = self.cfg.language.dropdown_label(lang);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(tr.language_label).size(11.0).color(TEXT_MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("sidebar_lang_combo")
+                        .selected_text(cur_lbl)
+                        .width(136.0)
+                        .show_ui(ui, |ui| {
+                            for &opt in Language::ALL {
+                                ui.selectable_value(
+                                    &mut chosen_lang,
+                                    opt,
+                                    opt.dropdown_label(lang),
+                                );
+                            }
+                        });
+                });
+            });
+        });
+
+        if chosen_lang != self.cfg.language {
+            self.on_language_changed(ui.ctx(), chosen_lang);
+        }
+    }
+
+    fn draw_footer(&mut self, ui: &mut egui::Ui) {
+        let tr = i18n::strings(self.lang());
+        ui.horizontal_centered(|ui| {
+            if self.confirm_reset {
+                draw_dot(ui, ACCENT_AMBER, 3.8);
+                ui.label(
+                    egui::RichText::new(tr.reset_confirm_prompt)
+                        .size(12.0)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let yes_btn =
+                        egui::Button::new(semibold_text(tr.btn_reset_confirm, 12.0, Color32::WHITE))
+                            .fill(ACCENT_BLUE)
+                            .rounding(Rounding::same(7.0))
+                            .min_size(Vec2::new(104.0, 32.0));
+                    if ui.add(yes_btn).clicked() {
+                        self.cfg = self.cfg.reset_preserving_user_paths();
+                        self.confirm_reset = false;
+                        self.set_toast(tr.toast_reset_done, false);
+                    }
+                    ui.add_space(6.0);
+                    let no_btn = egui::Button::new(
+                        egui::RichText::new(tr.btn_cancel)
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                    )
+                    .fill(BG_CONTROL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                    .rounding(Rounding::same(7.0))
+                    .min_size(Vec2::new(84.0, 32.0));
+                    if ui.add(no_btn).clicked() {
+                        self.confirm_reset = false;
+                    }
+                });
+                return;
+            }
+
+            if let Some((_, _, when)) = self.toast_msg {
+                if when.elapsed() >= Duration::from_secs(5) {
+                    self.toast_msg = None;
+                }
+            }
+
+            if let Some((ref msg, is_err, _)) = self.toast_msg {
+                let col = if is_err { ACCENT_RED } else { ACCENT_GREEN };
+                draw_dot(ui, col, 3.8);
+                ui.colored_label(col, egui::RichText::new(msg).size(12.0));
+            } else if self.has_unsaved_changes() {
+                draw_dot(ui, ACCENT_AMBER, 3.8);
+                ui.colored_label(
+                    ACCENT_AMBER,
+                    egui::RichText::new(tr.footer_unsaved).size(12.0),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new(tr.footer_save_hotkey)
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+                keycap_badge(ui, &self.saved_cfg.save_hotkey.display_string());
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let dirty = self.has_unsaved_changes();
+                let apply_btn = egui::Button::new(semibold_text(
+                    if dirty {
+                        tr.btn_apply_dirty
+                    } else {
+                        tr.btn_apply_clean
+                    },
+                    12.5,
+                    Color32::WHITE,
+                ))
+                .fill(if dirty {
+                    ACCENT_BLUE
+                } else {
+                    Color32::from_rgb(38, 92, 160)
+                })
+                .rounding(Rounding::same(8.0))
+                .min_size(Vec2::new(152.0, 33.0));
+                if ui.add(apply_btn).clicked() {
+                    self.apply_and_save();
+                }
+
+                ui.add_space(6.0);
+                let reset_btn = egui::Button::new(
+                    egui::RichText::new(tr.btn_reset)
+                        .size(12.0)
+                        .color(TEXT_SECONDARY),
+                )
+                .fill(BG_CONTROL)
+                .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                .rounding(Rounding::same(8.0))
+                .min_size(Vec2::new(98.0, 33.0));
+                if ui.add(reset_btn).clicked() {
+                    self.confirm_reset = true;
+                }
+            });
+        });
+    }
+
+    // =====================================================================
+    // Cross-Setting Unified Search Results View
+    // =====================================================================
+    fn draw_search_results(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang();
+        let tr = i18n::strings(lang);
+        let q = self.search_query.trim().to_lowercase();
+        let terms: Vec<&str> = q.split_whitespace().collect();
+
+        let index = build_search_index(lang);
+        let matches: Vec<SearchEntry> = index
+            .into_iter()
+            .filter(|entry| {
+                let hay = format!(
+                    "{} {} {} {}",
+                    entry.title,
+                    entry.desc,
+                    entry.keywords,
+                    entry.page.breadcrumb(lang)
+                )
+                .to_lowercase();
+                terms.iter().all(|t| hay.contains(t))
+            })
+            .collect();
+
+        page_header(
+            ui,
+            &format!("\"{}\"", self.search_query.trim()),
+            &i18n::fmt_search_matches(lang, matches.len()),
+        );
+
+        if matches.is_empty() {
+            bento_card(ui, None, (false, false), |ui| {
+                ui.add_space(16.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(semibold_text(
+                        tr.search_results_empty_title,
+                        14.0,
+                        TEXT_PRIMARY,
+                    ));
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(tr.search_results_empty_hint)
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                });
+                ui.add_space(16.0);
+            });
+            return;
+        }
+
+        for entry in matches {
+            let mut jump = false;
+            bento_card(ui, None, (false, false), |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        let is_adv = matches!(
+                            entry.page,
+                            NavPage::AdvEncode
+                                | NavPage::AdvPrivacyBehavior
+                                | NavPage::AdvDiagnostics
+                        );
+                        let (pill_bg, pill_fg) = if is_adv {
+                            (BG_CONTROL, TEXT_SECONDARY)
+                        } else {
+                            (ACCENT_BLUE_SOFT, ACCENT_BLUE)
+                        };
+                        status_pill(ui, entry.page.breadcrumb(lang), pill_bg, pill_fg, None);
+                        ui.add_space(5.0);
+                        ui.label(semibold_text(entry.title, 13.5, TEXT_PRIMARY));
+                        ui.label(
+                            egui::RichText::new(entry.desc)
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn = egui::Button::new(semibold_text(
+                            tr.btn_open_arrow,
+                            12.0,
+                            Color32::WHITE,
+                        ))
+                        .fill(ACCENT_BLUE)
+                        .rounding(Rounding::same(7.0))
+                        .min_size(Vec2::new(78.0, 30.0));
+                        if ui.add(btn).clicked() {
+                            jump = true;
+                        }
+                    });
+                });
+            });
+            if jump {
+                self.page = entry.page;
+                self.highlight_card = Some((entry.card_key, Instant::now()));
+                self.scroll_to_highlight = true;
+                self.search_query.clear();
+                if entry.page == NavPage::AdvDiagnostics {
+                    self.diag_logs = diag::read_recent_logs(250);
+                }
+                break;
+            }
+            ui.add_space(8.0);
+        }
+    }
+
+    // =====================================================================
+    // Page 0: Overview — Apple / Linear Bento Grid Dashboard
+    // =====================================================================
+    fn draw_overview_bento(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang();
+        let tr = i18n::strings(lang);
+        page_header(ui, tr.nav_overview, tr.ov_subtitle);
+
+        let total_w = ui.available_width();
+        let gap = 12.0f32;
+        let daemon_up = self.daemon_running;
+
+        // Row 1: Hero Telemetry Bento (57% / 43%)
+        let w_left = ((total_w - gap) * 0.57).floor();
+        let w_right = (total_w - gap - w_left).max(200.0);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+
+            // Tile 1: Replay Buffer & Live Engine State
+            ui.allocate_ui_with_layout(
+                Vec2::new(w_left, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    bento_card(ui, None, (false, false), |ui| {
+                        ui.set_min_height(152.0);
+                        ui.horizontal(|ui| {
+                            let rec_lbl = format!(
+                                "{}  {:02}:{:02}",
+                                tr.status_live_rec,
+                                self.live.live_rec_sec / 60,
+                                self.live.live_rec_sec % 60
+                            );
+                            let (bg, fg, dot, lbl) = if !daemon_up {
+                                (BG_CONTROL, TEXT_MUTED, TEXT_MUTED, tr.ov_pill_stopped)
+                            } else if self.live.live_rec {
+                                (ACCENT_RED_SOFT, ACCENT_RED, ACCENT_RED, rec_lbl.as_str())
+                            } else if self.live.paused {
+                                (ACCENT_AMBER_SOFT, ACCENT_AMBER, ACCENT_AMBER, tr.ov_pill_paused)
+                            } else {
+                                (ACCENT_GREEN_SOFT, ACCENT_GREEN, ACCENT_GREEN, tr.ov_pill_running)
+                            };
+                            status_pill(ui, lbl, bg, fg, Some(dot));
+
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if daemon_up && !self.live.live_rec {
+                                        let p_lbl = if self.live.paused {
+                                            tr.ov_btn_resume
+                                        } else {
+                                            tr.ov_btn_pause
+                                        };
+                                        if subtle_chip_button(ui, p_lbl).clicked() {
+                                            let _ = tray::notify_daemon_toggle_pause();
+                                        }
+                                    } else if daemon_up && self.live.live_rec {
+                                        let btn = egui::Button::new(semibold_text(
+                                            tr.ov_btn_stop_rec,
+                                            11.5,
+                                            Color32::WHITE,
+                                        ))
+                                        .fill(ACCENT_RED)
+                                        .rounding(Rounding::same(6.0))
+                                        .min_size(Vec2::new(82.0, 24.0));
+                                        if ui.add(btn).clicked() {
+                                            let _ = tray::notify_daemon_toggle_record();
+                                        }
+                                    }
+                                },
+                            );
+                        });
+
+                        ui.add_space(12.0);
+
+                        let shown_buf_sec = self
+                            .live
+                            .buffered_sec
+                            .min(self.saved_cfg.replay_duration_sec as f64);
+                        ui.columns(3, |cols| {
+                            kpi_metric(
+                                &mut cols[0],
+                                tr.ov_kpi_buffered,
+                                &format!("{:.1}s", shown_buf_sec),
+                                &format!("/ {}s", self.saved_cfg.replay_duration_sec),
+                                TEXT_PRIMARY,
+                            );
+                            kpi_metric(
+                                &mut cols[1],
+                                tr.ov_kpi_ram,
+                                &format!("{:.0} MB", self.live.ram_mb),
+                                &format!("~{:.0} MB", self.saved_cfg.estimated_ram_mb()),
+                                TEXT_PRIMARY,
+                            );
+                            let drop_col = if self.live.dropped == 0 {
+                                ACCENT_GREEN
+                            } else {
+                                ACCENT_AMBER
+                            };
+                            kpi_metric(
+                                &mut cols[2],
+                                tr.ov_kpi_dropped,
+                                &format!("{}", self.live.dropped),
+                                &format!("/ {} f", self.live.frames),
+                                drop_col,
+                            );
+                        });
+
+                        ui.add_space(12.0);
+                        let fill_ratio = (self.live.buffered_sec
+                            / (self.saved_cfg.replay_duration_sec.max(1) as f64))
+                            .clamp(0.0, 1.0) as f32;
+                        let bar_col = if self.live.live_rec {
+                            ACCENT_RED
+                        } else if self.live.paused {
+                            ACCENT_AMBER
+                        } else {
+                            ACCENT_BLUE
+                        };
+                        draw_slim_progress_bar(ui, fill_ratio, bar_col);
+
+                        if !self.live.error.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(&self.live.error)
+                                    .size(11.0)
+                                    .color(ACCENT_RED),
+                            );
+                        }
+                    });
+                },
+            );
+
+            // Tile 2: Capture Profile & Active Pipeline Summary
+            ui.allocate_ui_with_layout(
+                Vec2::new(w_right, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    bento_card(ui, Some(tr.ov_card_profile), (false, false), |ui| {
+                        ui.set_min_height(124.0);
+                        let target_txt = if daemon_up && self.live.running {
+                            tray::target_short_summary(&self.saved_cfg, lang)
+                        } else {
+                            self.saved_cfg.capture_target.short_label_i18n(lang).to_string()
+                        };
+                        let codec_lbl = if !self.live.active_codec.is_empty() {
+                            self.live.active_codec.as_str()
+                        } else {
+                            self.saved_cfg.codec.short_name()
+                        };
+                        summary_kv_row(ui, tr.ov_kv_target, &target_txt);
+                        summary_kv_row(
+                            ui,
+                            tr.ov_kv_video,
+                            &format!(
+                                "{}  •  {} fps  •  {} Mbps",
+                                codec_lbl, self.saved_cfg.fps, self.saved_cfg.video_bitrate_mbps
+                            ),
+                        );
+                        if !self.live.active_encoder.is_empty() {
+                            summary_kv_row(
+                                ui,
+                                tr.ov_kv_encoder,
+                                &truncate_chars(&self.live.active_encoder, 26),
+                            );
+                        }
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(tr.ov_kv_save_key)
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    keycap_badge(ui, &self.saved_cfg.save_hotkey.display_string());
+                                    if (daemon_up && !self.live.save_hotkey_ok)
+                                        || self.hk_conflict.save_warning.is_some()
+                                    {
+                                        ui.label(
+                                            egui::RichText::new(tr.ov_conflict)
+                                                .size(11.0)
+                                                .color(ACCENT_RED),
+                                        );
+                                    }
+                                },
+                            );
+                        });
+                        if self.saved_cfg.enable_record_hotkey {
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr.ov_kv_rec_key)
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        keycap_badge(
+                                            ui,
+                                            &self.saved_cfg.record_hotkey.display_string(),
+                                        );
+                                        if (daemon_up && !self.live.record_hotkey_ok)
+                                            || self.hk_conflict.rec_warning.is_some()
+                                        {
+                                            ui.label(
+                                                egui::RichText::new(tr.ov_conflict)
+                                                    .size(11.0)
+                                                    .color(ACCENT_RED),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    });
+                },
+            );
+        });
+
+        ui.add_space(12.0);
+
+        // Row 2: Real-Time Audio Level Meter (55%) + Stability & Compatibility (45%)
+        let w_m_left = ((total_w - gap) * 0.55).floor();
+        let w_m_right = (total_w - gap - w_m_left).max(200.0);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(w_m_left, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    let hl_meter = self.card_highlight("overview_meter");
+                    bento_card(ui, Some(tr.ov_card_meter), hl_meter, |ui| {
+                        ui.set_min_height(148.0);
+                        let sys_dev = if !self.saved_cfg.capture_system_audio {
+                            String::new()
+                        } else if !self.live.sys_audio_dev.is_empty() {
+                            truncate_chars(&self.live.sys_audio_dev, 28)
+                        } else {
+                            tr.ov_default_playback.to_string()
+                        };
+                        draw_stereo_meter_block(
+                            ui,
+                            tr.ov_sys_audio,
+                            &sys_dev,
+                            self.saved_cfg.capture_system_audio,
+                            tr.ov_off,
+                            &self.meter_sys_l,
+                            &self.meter_sys_r,
+                        );
+
+                        ui.add_space(10.0);
+
+                        let mic_dev = if !self.saved_cfg.capture_mic_audio {
+                            String::new()
+                        } else if !self.live.mic_audio_dev.is_empty() {
+                            truncate_chars(&self.live.mic_audio_dev, 28)
+                        } else {
+                            tr.ov_default_mic.to_string()
+                        };
+                        draw_stereo_meter_block(
+                            ui,
+                            tr.ov_mic_audio,
+                            &mic_dev,
+                            self.saved_cfg.capture_mic_audio,
+                            tr.ov_off,
+                            &self.meter_mic_l,
+                            &self.meter_mic_r,
+                        );
+
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(tr.ov_meter_hint)
+                                .size(10.5)
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                },
+            );
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(w_m_right, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    bento_card(ui, Some(tr.ov_card_health), (false, false), |ui| {
+                        ui.set_min_height(148.0);
+                        let rec_status = if self.live.recovery_count == 0 {
+                            tr.ov_recovery_ok.to_string()
+                        } else {
+                            i18n::fmt_count_times(lang, self.live.recovery_count)
+                        };
+                        summary_kv_row(ui, tr.ov_kv_recovery, &rec_status);
+                        summary_kv_row(
+                            ui,
+                            tr.ov_kv_audio_follow,
+                            &i18n::fmt_count_times(lang, self.live.audio_switch_count),
+                        );
+                        summary_kv_row(
+                            ui,
+                            tr.ov_kv_privacy,
+                            if self.saved_cfg.exclude_from_capture {
+                                tr.ov_privacy_on
+                            } else {
+                                tr.ov_privacy_off
+                            },
+                        );
+
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if subtle_chip_button(ui, tr.ov_btn_redetect).clicked() {
+                                self.refresh_all_devices();
+                            }
+                            if subtle_chip_button(ui, tr.ov_btn_open_logs).clicked() {
+                                self.page = NavPage::AdvDiagnostics;
+                                self.diag_logs = diag::read_recent_logs(250);
+                            }
+                        });
+                    });
+                },
+            );
+        });
+
+        ui.add_space(12.0);
+
+        // Row 3: Recent Saved Clips
+        let mut want_refresh_clips = false;
+        let hl_clips = self.card_highlight("overview_clips");
+        bento_card(ui, None, hl_clips, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(semibold_text(tr.ov_card_clips, 13.5, TEXT_PRIMARY));
+                ui.label(
+                    egui::RichText::new(format!("({})", self.cfg.output_dir))
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let scanning = self.clips_rx.is_some();
+                    if subtle_chip_button(
+                        ui,
+                        if scanning {
+                            tr.ov_btn_scanning
+                        } else {
+                            tr.ov_btn_refresh
+                        },
+                    )
+                    .clicked()
+                        && !scanning
+                    {
+                        want_refresh_clips = true;
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            if self.recent_clips.is_empty() {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(tr.ov_clips_empty)
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(8.0);
+            } else {
+                for (idx, clip) in self.recent_clips.iter().enumerate() {
+                    if idx > 0 {
+                        hairline_divider(ui, 4.0);
+                    }
+                    ui.horizontal(|ui| {
+                        status_pill(ui, &clip.app_name, BG_CONTROL, TEXT_PRIMARY, None);
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(truncate_chars(&clip.file_name, 36))
+                                .size(12.0)
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if subtle_chip_button(ui, tr.ov_btn_reveal).clicked() {
+                                tray::reveal_in_explorer(&clip.path.to_string_lossy());
+                            }
+                            ui.add_space(4.0);
+                            let play_btn =
+                                egui::Button::new(semibold_text(tr.ov_btn_play, 11.5, ACCENT_BLUE))
+                                    .fill(ACCENT_BLUE_SOFT)
+                                    .stroke(Stroke::new(1.0_f32, ACCENT_BLUE_STROKE))
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(50.0, 24.0));
+                            if ui.add(play_btn).clicked() {
+                                tray::open_path(&clip.path.to_string_lossy());
+                            }
+                            ui.add_space(10.0);
+                            ui.label(mono_text(
+                                &format!("{:.0} MB", clip.size_mb),
+                                11.0,
+                                TEXT_SECONDARY,
+                            ));
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(&clip.modified_label)
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+                }
+            }
+        });
+
+        if want_refresh_clips {
+            self.trigger_recent_clips_scan();
+        }
+    }
+
+    // =====================================================================
+    // Page 1 (Basic): Capture & Video
+    // =====================================================================
+    fn draw_basic_capture(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang();
+        let tr = i18n::strings(lang);
+        page_header(ui, tr.nav_capture, tr.cap_subtitle);
+
+        let mut want_region_picker = false;
+
+        // Card 1: Capture Target
+        let hl_target = self.card_highlight("capture_target");
+        bento_card(ui, Some(tr.cap_card_target), hl_target, |ui| {
+            let total_w = ui.available_width();
+            let gap = 10.0f32;
+            let card_w = ((total_w - gap * 2.0) / 3.0).floor();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                if selectable_tile(
+                    ui,
+                    card_w,
+                    tr.cap_mode_monitor,
+                    tr.cap_mode_monitor_desc,
+                    self.cfg.capture_target == CaptureTargetMode::Monitor,
+                ) {
+                    self.cfg.capture_target = CaptureTargetMode::Monitor;
+                }
+                if selectable_tile(
+                    ui,
+                    card_w,
+                    tr.cap_mode_window,
+                    tr.cap_mode_window_desc,
+                    self.cfg.capture_target == CaptureTargetMode::Window,
+                ) {
+                    self.cfg.capture_target = CaptureTargetMode::Window;
+                    self.windows = enumerate_capturable_windows();
+                    if self.cfg.target_window_exe.is_empty()
+                        && self.cfg.target_window_title.is_empty()
+                    {
+                        if let Some(first) = self.windows.first() {
+                            self.cfg.target_window_hwnd = first.hwnd;
+                            self.cfg.target_window_exe = first.exe_stem.clone();
+                            self.cfg.target_window_title = first.title.clone();
+                        }
+                    }
+                }
+                if selectable_tile(
+                    ui,
+                    card_w,
+                    tr.cap_mode_region,
+                    tr.cap_mode_region_desc,
+                    self.cfg.capture_target == CaptureTargetMode::Region,
+                ) {
+                    self.cfg.capture_target = CaptureTargetMode::Region;
+                }
+            });
+
+            hairline_divider(ui, 10.0);
+
+            match self.cfg.capture_target {
+                CaptureTargetMode::Monitor => {
+                    setting_row(ui, tr.cap_target_mon, tr.cap_target_mon_hint, |ui| {
+                        let cur_mon_label = self
+                            .monitors
+                            .get(self.cfg.monitor_index)
+                            .map(|m| m.display_label())
+                            .unwrap_or_else(|| tr.cap_primary_mon.to_string());
+                        egui::ComboBox::from_id_salt("mon_combo_v3")
+                            .selected_text(cur_mon_label)
+                            .width(340.0)
+                            .show_ui(ui, |ui| {
+                                for m in &self.monitors {
+                                    ui.selectable_value(
+                                        &mut self.cfg.monitor_index,
+                                        m.index,
+                                        m.display_label(),
+                                    );
+                                }
+                            });
+                    });
+                }
+                CaptureTargetMode::Window => {
+                    setting_row(ui, tr.cap_target_win, tr.cap_target_win_hint, |ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                let matched = self.windows.iter().find(|w| {
+                                    (self.cfg.target_window_hwnd != 0
+                                        && w.hwnd == self.cfg.target_window_hwnd)
+                                        || (!self.cfg.target_window_exe.is_empty()
+                                            && w.exe_stem
+                                                .eq_ignore_ascii_case(&self.cfg.target_window_exe)
+                                            && w.title == self.cfg.target_window_title)
+                                });
+                                let cur_win_label = if let Some(w) = matched {
+                                    w.display_label()
+                                } else if !self.cfg.target_window_title.is_empty() {
+                                    self.cfg.target_window_title.clone()
+                                } else {
+                                    tr.cap_select_win.to_string()
+                                };
+
+                                egui::ComboBox::from_id_salt("win_combo_v3")
+                                    .selected_text(cur_win_label)
+                                    .width(276.0)
+                                    .show_ui(ui, |ui| {
+                                        if self.windows.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new(tr.cap_no_win)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        }
+                                        for w in &self.windows {
+                                            let selected = self.cfg.target_window_hwnd == w.hwnd
+                                                || (!self.cfg.target_window_exe.is_empty()
+                                                    && self
+                                                        .cfg
+                                                        .target_window_exe
+                                                        .eq_ignore_ascii_case(&w.exe_stem)
+                                                    && self.cfg.target_window_title == w.title);
+                                            if ui
+                                                .selectable_label(selected, w.display_label())
+                                                .clicked()
+                                            {
+                                                self.cfg.target_window_hwnd = w.hwnd;
+                                                self.cfg.target_window_exe = w.exe_stem.clone();
+                                                self.cfg.target_window_title = w.title.clone();
+                                            }
+                                        }
+                                    });
+
+                                if subtle_chip_button(ui, tr.cap_btn_update).clicked() {
+                                    self.windows = enumerate_capturable_windows();
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            if !self.cfg.target_window_exe.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}.exe",
+                                        self.cfg.target_window_exe
+                                    ))
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(tr.cap_select_win_warn)
+                                        .size(11.0)
+                                        .color(ACCENT_AMBER),
+                                );
+                            }
+                        });
+                    });
+                }
+                CaptureTargetMode::Region => {
+                    let (mon_w, mon_h) = self
+                        .monitors
+                        .get(self.cfg.monitor_index)
+                        .map(|m| (m.width, m.height))
+                        .unwrap_or((1920, 1080));
+
+                    setting_row(ui, tr.cap_drag_region, tr.cap_drag_region_hint, |ui| {
+                        ui.vertical(|ui| {
+                            let picking = self.region_rx.is_some();
+                            let pick_btn = egui::Button::new(semibold_text(
+                                if picking {
+                                    tr.cap_btn_picking
+                                } else {
+                                    tr.cap_btn_pick_region
+                                },
+                                12.5,
+                                Color32::WHITE,
+                            ))
+                            .fill(if picking { BG_CONTROL } else { ACCENT_BLUE })
+                            .rounding(Rounding::same(7.0))
+                            .min_size(Vec2::new(204.0, 30.0));
+                            if ui.add_enabled(!picking, pick_btn).clicked() {
+                                want_region_picker = true;
+                            }
+
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if pill_button(ui, tr.cap_preset_center_1080, false) {
+                                    let w = 1920u32.min(mon_w);
+                                    let h = 1080u32.min(mon_h);
+                                    self.cfg.region_width = (w / 2) * 2;
+                                    self.cfg.region_height = (h / 2) * 2;
+                                    self.cfg.region_x = ((mon_w - self.cfg.region_width) / 2) as i32;
+                                    self.cfg.region_y =
+                                        ((mon_h - self.cfg.region_height) / 2) as i32;
+                                }
+                                if pill_button(ui, tr.cap_preset_center_720, false) {
+                                    let w = 1280u32.min(mon_w);
+                                    let h = 720u32.min(mon_h);
+                                    self.cfg.region_width = (w / 2) * 2;
+                                    self.cfg.region_height = (h / 2) * 2;
+                                    self.cfg.region_x = ((mon_w - self.cfg.region_width) / 2) as i32;
+                                    self.cfg.region_y =
+                                        ((mon_h - self.cfg.region_height) / 2) as i32;
+                                }
+                                if pill_button(ui, tr.cap_preset_full_mon, false) {
+                                    self.cfg.region_x = 0;
+                                    self.cfg.region_y = 0;
+                                    self.cfg.region_width = (mon_w / 2) * 2;
+                                    self.cfg.region_height = (mon_h / 2) * 2;
+                                }
+                            });
+                        });
+                    });
+
+                    hairline_divider(ui, 8.0);
+                    setting_row(ui, tr.cap_base_mon, tr.cap_base_mon_hint, |ui| {
+                        let cur_mon_label = self
+                            .monitors
+                            .get(self.cfg.monitor_index)
+                            .map(|m| m.display_label())
+                            .unwrap_or_else(|| tr.cap_primary_mon.to_string());
+                        egui::ComboBox::from_id_salt("reg_mon_combo_v3")
+                            .selected_text(cur_mon_label)
+                            .width(340.0)
+                            .show_ui(ui, |ui| {
+                                for m in &self.monitors {
+                                    ui.selectable_value(
+                                        &mut self.cfg.monitor_index,
+                                        m.index,
+                                        m.display_label(),
+                                    );
+                                }
+                            });
+                    });
+
+                    hairline_divider(ui, 8.0);
+                    setting_row(ui, tr.cap_coords, tr.cap_coords_hint, |ui| {
+                        let max_x = mon_w.saturating_sub(64) as i32;
+                        let max_y = mon_h.saturating_sub(64) as i32;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("X").color(TEXT_SECONDARY));
+                            ui.add(
+                                egui::DragValue::new(&mut self.cfg.region_x)
+                                    .range(0..=max_x)
+                                    .speed(2),
+                            );
+                            ui.label(egui::RichText::new("Y").color(TEXT_SECONDARY));
+                            ui.add(
+                                egui::DragValue::new(&mut self.cfg.region_y)
+                                    .range(0..=max_y)
+                                    .speed(2),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new(tr.cap_width).color(TEXT_SECONDARY));
+                            ui.add(
+                                egui::DragValue::new(&mut self.cfg.region_width)
+                                    .range(64..=mon_w.max(64))
+                                    .speed(2),
+                            );
+                            ui.label(egui::RichText::new(tr.cap_height).color(TEXT_SECONDARY));
+                            ui.add(
+                                egui::DragValue::new(&mut self.cfg.region_height)
+                                    .range(64..=mon_h.max(64))
+                                    .speed(2),
+                            );
+                            ui.label(egui::RichText::new("px").color(TEXT_MUTED));
+                        });
+                    });
+                }
+            }
+        });
+
+        if want_region_picker {
+            self.start_region_picker(ui.ctx());
+        }
+
+        ui.add_space(12.0);
+
+        // Card 2: Resolution & FPS
+        let (eff_src_w, eff_src_h) = match self.cfg.capture_target {
+            CaptureTargetMode::Monitor => self
+                .monitors
+                .get(self.cfg.monitor_index)
+                .map(|m| (m.width, m.height))
+                .unwrap_or((1920, 1080)),
+            CaptureTargetMode::Region => (self.cfg.region_width, self.cfg.region_height),
+            CaptureTargetMode::Window => self
+                .windows
+                .iter()
+                .find(|w| {
+                    (self.cfg.target_window_hwnd != 0 && w.hwnd == self.cfg.target_window_hwnd)
+                        || (!self.cfg.target_window_exe.is_empty()
+                            && w.exe_stem.eq_ignore_ascii_case(&self.cfg.target_window_exe)
+                            && w.title == self.cfg.target_window_title)
+                })
+                .or_else(|| {
+                    self.windows.iter().find(|w| {
+                        !self.cfg.target_window_exe.is_empty()
+                            && w.exe_stem.eq_ignore_ascii_case(&self.cfg.target_window_exe)
+                    })
+                })
+                .map(|w| (w.width, w.height))
+                .unwrap_or((1920, 1080)),
+        };
+        let (out_w, out_h) = self.cfg.resolve_dimensions(eff_src_w, eff_src_h);
+        let native_lbl = match self.cfg.capture_target {
+            CaptureTargetMode::Monitor => tr.cap_preset_native_mon,
+            CaptureTargetMode::Window | CaptureTargetMode::Region => tr.cap_preset_native_other,
+        };
+
+        let hl_res_fps = self.card_highlight("capture_res_fps");
+        bento_card(ui, Some(tr.cap_card_res_fps), hl_res_fps, |ui| {
+            setting_row(
+                ui,
+                tr.cap_out_res,
+                &format!("{} × {} px (GPU)", out_w, out_h),
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for (preset, short) in [
+                                (ResolutionPreset::Native, native_lbl),
+                                (ResolutionPreset::P1440, "1440p"),
+                                (ResolutionPreset::P1080, "1080p"),
+                                (ResolutionPreset::P720, "720p"),
+                                (ResolutionPreset::Custom, tr.cap_preset_custom),
+                            ] {
+                                if pill_button(ui, short, self.cfg.resolution_preset == preset) {
+                                    self.cfg.resolution_preset = preset;
+                                }
+                            }
+                        });
+                        if self.cfg.resolution_preset == ResolutionPreset::Custom {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(tr.cap_width).color(TEXT_SECONDARY));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.cfg.custom_width)
+                                        .range(320..=7680)
+                                        .speed(2),
+                                );
+                                ui.label(egui::RichText::new(tr.cap_height).color(TEXT_SECONDARY));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.cfg.custom_height)
+                                        .range(240..=4320)
+                                        .speed(2),
+                                );
+                                ui.label(egui::RichText::new("px").color(TEXT_MUTED));
+                            });
+                        }
+                    });
+                },
+            );
+
+            hairline_divider(ui, 8.0);
+
+            setting_row(ui, tr.cap_fps, tr.cap_fps_hint, |ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        for preset in [30u32, 60, 120] {
+                            if pill_button(
+                                ui,
+                                &format!("{} fps", preset),
+                                self.cfg.fps == preset,
+                            ) {
+                                self.cfg.fps = preset;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.add(egui::Slider::new(&mut self.cfg.fps, 15..=120).suffix(" fps"));
+                });
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // Card 3: Capture Compatibility Options (Backend / HDR Tone Mapping / Cursor)
+        let hl_compat = self.card_highlight("capture_compat");
+        bento_card(ui, Some(tr.cap_card_compat), hl_compat, |ui| {
+            setting_row(ui, tr.cap_backend, tr.cap_backend_hint, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (bk, lbl) in [
+                        (CaptureBackend::Auto, tr.cap_backend_auto),
+                        (CaptureBackend::DxgiDuplication, tr.cap_backend_dxgi),
+                        (CaptureBackend::Wgc, tr.cap_backend_wgc),
+                    ] {
+                        if pill_button(ui, lbl, self.cfg.capture_backend == bk) {
+                            self.cfg.capture_backend = bk;
+                        }
+                    }
+                });
+            });
+
+            hairline_divider(ui, 8.0);
+
+            toggle_setting_row(
+                ui,
+                tr.cap_hdr_tonemap,
+                tr.cap_hdr_tonemap_hint,
+                &mut self.cfg.hdr_tonemap,
+            );
+
+            hairline_divider(ui, 8.0);
+
+            toggle_setting_row(
+                ui,
+                tr.cap_cursor,
+                tr.cap_cursor_hint,
+                &mut self.cfg.capture_cursor,
+            );
+        });
+
+        ui.add_space(12.0);
+
+        // Card 4: RAM Ring Buffer Duration
+        let hl_buf = self.card_highlight("capture_buffer");
+        bento_card(ui, Some(tr.cap_card_buffer), hl_buf, |ui| {
+            setting_row(ui, tr.cap_duration, tr.cap_duration_hint, |ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for sec in [30u32, 60, 120, 180, 360] {
+                            if pill_button(
+                                ui,
+                                &format!("{}{}", sec, tr.unit_sec),
+                                self.cfg.replay_duration_sec == sec,
+                            ) {
+                                self.cfg.replay_duration_sec = sec;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Slider::new(&mut self.cfg.replay_duration_sec, 5..=600)
+                            .suffix(format!(" {}", tr.unit_sec)),
+                    );
+                });
+            });
+
+            ui.add_space(10.0);
+            let est_mb = self.cfg.estimated_ram_mb();
+            let ram_gb = (self.total_system_ram_mb / 1024.0).round();
+            let pct = ((est_mb / self.total_system_ram_mb.max(4096.0)) * 4.0).clamp(0.03, 1.0)
+                as f32;
+            egui::Frame::none()
+                .fill(BG_WELL)
+                .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(Margin::symmetric(12.0, 9.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(tr.cap_est_ram)
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(semibold_text(
+                                &format!("~{:.0} MB / {:.0} GB RAM", est_mb, ram_gb),
+                                12.5,
+                                ACCENT_GREEN,
+                            ));
+                        });
+                    });
+                    ui.add_space(5.0);
+                    draw_slim_progress_bar(ui, pct, ACCENT_GREEN);
+                });
+        });
+    }
+
+    // =====================================================================
+    // Page 2 (Basic): Audio & Mixer
+    // =====================================================================
+    fn draw_basic_audio(&mut self, ui: &mut egui::Ui) {
+        let tr = i18n::strings(self.lang());
+        page_header(ui, tr.nav_audio, tr.aud_subtitle);
+
+        // Card 1: System Audio
+        let hl_sys = self.card_highlight("audio_sys");
+        bento_card(ui, Some(tr.aud_card_sys), hl_sys, |ui| {
+            toggle_setting_row(
+                ui,
+                tr.aud_toggle_sys,
+                tr.aud_toggle_sys_hint,
+                &mut self.cfg.capture_system_audio,
+            );
+
+            if self.cfg.capture_system_audio {
+                hairline_divider(ui, 6.0);
+                setting_row(ui, tr.aud_playback_dev, tr.aud_playback_dev_hint, |ui| {
+                    let cur_name = if self.cfg.system_audio_device_id.is_empty() {
+                        tr.aud_default_playback_auto.to_string()
+                    } else {
+                        self.render_devices
+                            .iter()
+                            .find(|d| d.id == self.cfg.system_audio_device_id)
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| tr.aud_default_playback_auto.to_string())
+                    };
+                    egui::ComboBox::from_id_salt("sys_audio_combo_v3")
+                        .selected_text(cur_name)
+                        .width(340.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.cfg.system_audio_device_id,
+                                String::new(),
+                                tr.aud_default_playback_auto,
+                            );
+                            for d in &self.render_devices {
+                                ui.selectable_value(
+                                    &mut self.cfg.system_audio_device_id,
+                                    d.id.clone(),
+                                    &d.name,
+                                );
+                            }
+                        });
+                });
+
+                hairline_divider(ui, 6.0);
+                setting_row(ui, tr.aud_gain, tr.aud_gain_hint, |ui| {
+                    let mut pct = (self.cfg.system_audio_volume * 100.0).round() as u32;
+                    if ui
+                        .add(egui::Slider::new(&mut pct, 0..=200).suffix(" %"))
+                        .changed()
+                    {
+                        self.cfg.system_audio_volume = pct as f32 / 100.0;
+                    }
+                });
+
+                hairline_divider(ui, 6.0);
+                let active_lbl = if !self.live.sys_audio_dev.is_empty() {
+                    truncate_chars(&self.live.sys_audio_dev, 36)
+                } else {
+                    tr.aud_live_monitor.to_string()
+                };
+                draw_stereo_meter_block(
+                    ui,
+                    tr.aud_live_level,
+                    &active_lbl,
+                    true,
+                    tr.ov_off,
+                    &self.meter_sys_l,
+                    &self.meter_sys_r,
+                );
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // Card 2: Microphone
+        let hl_mic = self.card_highlight("audio_mic");
+        bento_card(ui, Some(tr.aud_card_mic), hl_mic, |ui| {
+            toggle_setting_row(
+                ui,
+                tr.aud_toggle_mic,
+                tr.aud_toggle_mic_hint,
+                &mut self.cfg.capture_mic_audio,
+            );
+
+            if self.cfg.capture_mic_audio {
+                hairline_divider(ui, 6.0);
+                setting_row(ui, tr.aud_input_dev, tr.aud_input_dev_hint, |ui| {
+                    let cur_name = if self.cfg.mic_audio_device_id.is_empty() {
+                        tr.aud_default_mic_auto.to_string()
+                    } else {
+                        self.capture_devices
+                            .iter()
+                            .find(|d| d.id == self.cfg.mic_audio_device_id)
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| tr.aud_default_mic_auto.to_string())
+                    };
+                    egui::ComboBox::from_id_salt("mic_audio_combo_v3")
+                        .selected_text(cur_name)
+                        .width(340.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.cfg.mic_audio_device_id,
+                                String::new(),
+                                tr.aud_default_mic_auto,
+                            );
+                            for d in &self.capture_devices {
+                                ui.selectable_value(
+                                    &mut self.cfg.mic_audio_device_id,
+                                    d.id.clone(),
+                                    &d.name,
+                                );
+                            }
+                        });
+                });
+
+                hairline_divider(ui, 6.0);
+                setting_row(ui, tr.aud_mic_gain, tr.aud_mic_gain_hint, |ui| {
+                    let mut pct = (self.cfg.mic_audio_volume * 100.0).round() as u32;
+                    if ui
+                        .add(egui::Slider::new(&mut pct, 0..=200).suffix(" %"))
+                        .changed()
+                    {
+                        self.cfg.mic_audio_volume = pct as f32 / 100.0;
+                    }
+                });
+
+                hairline_divider(ui, 6.0);
+                let active_lbl = if !self.live.mic_audio_dev.is_empty() {
+                    truncate_chars(&self.live.mic_audio_dev, 36)
+                } else {
+                    tr.aud_live_monitor.to_string()
+                };
+                draw_stereo_meter_block(
+                    ui,
+                    tr.aud_live_level,
+                    &active_lbl,
+                    true,
+                    tr.ov_off,
+                    &self.meter_mic_l,
+                    &self.meter_mic_r,
+                );
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(tr.aud_adv_link_prefix)
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+            );
+            if subtle_chip_button(ui, tr.bc_encode).clicked() {
+                self.page = NavPage::AdvEncode;
+            }
+            ui.label(
+                egui::RichText::new(tr.aud_adv_link_suffix)
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+            );
+        });
+    }
+
+    // =====================================================================
+    // Page 3 (Basic): Overlay, Save & Hotkeys
+    // =====================================================================
+    fn draw_basic_overlay_save(&mut self, ui: &mut egui::Ui) {
+        let tr = i18n::strings(self.lang());
+        page_header(ui, tr.ovs_title, tr.ovs_subtitle);
+
+        // Card 1: Acrylic In-Game Overlay & Live REC Pill
+        let hl_hud = self.card_highlight("overlay_hud");
+        bento_card(ui, Some(tr.ovs_card_hud), hl_hud, |ui| {
+            toggle_setting_row(
+                ui,
+                tr.ovs_toggle_toast,
+                tr.ovs_toggle_toast_hint,
+                &mut self.cfg.show_save_overlay,
+            );
+
+            hairline_divider(ui, 8.0);
+
+            toggle_setting_row(
+                ui,
+                tr.ovs_toggle_pill,
+                tr.ovs_toggle_pill_hint,
+                &mut self.cfg.show_live_rec_pill,
+            );
+
+            if self.cfg.show_save_overlay || self.cfg.show_live_rec_pill {
+                hairline_divider(ui, 8.0);
+                setting_row(ui, tr.ovs_corner, tr.ovs_corner_hint, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (c, lbl) in [
+                            (OverlayCorner::TopLeft, tr.corner_tl),
+                            (OverlayCorner::TopRight, tr.corner_tr),
+                            (OverlayCorner::BottomLeft, tr.corner_bl),
+                            (OverlayCorner::BottomRight, tr.corner_br),
+                        ] {
+                            if pill_button(ui, lbl, self.cfg.overlay_corner == c) {
+                                self.cfg.overlay_corner = c;
+                            }
+                        }
+                    });
+                });
+            }
+
+            if self.cfg.show_save_overlay {
+                hairline_divider(ui, 8.0);
+                setting_row(ui, tr.ovs_dur_preview, tr.ovs_dur_preview_hint, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut sec = self.cfg.overlay_duration_ms as f32 / 1000.0;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut sec, 1.0..=6.0)
+                                    .fixed_decimals(1)
+                                    .suffix(format!(" {}", tr.unit_sec)),
+                            )
+                            .changed()
+                        {
+                            self.cfg.overlay_duration_ms = (sec * 1000.0).round() as u32;
+                        }
+                        ui.add_space(8.0);
+                        let test_btn =
+                            egui::Button::new(semibold_text(tr.ovs_btn_preview, 11.5, ACCENT_BLUE))
+                                .fill(ACCENT_BLUE_SOFT)
+                                .stroke(Stroke::new(1.0_f32, ACCENT_BLUE_STROKE))
+                                .rounding(Rounding::same(7.0))
+                                .min_size(Vec2::new(100.0, 26.0));
+                        if ui.add(test_btn).clicked() {
+                            self.preview_overlay();
+                        }
+                    });
+                });
+            }
+        });
+
+        ui.add_space(12.0);
+
+        // Card 2: Save Path & App Organization (NO filename prefix UI — preserved preference)
+        let hl_folder = self.card_highlight("save_folder");
+        bento_card(ui, Some(tr.ovs_card_save), hl_folder, |ui| {
+            setting_row(ui, tr.ovs_out_dir, tr.ovs_out_dir_hint, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.cfg.output_dir)
+                            .desired_width(270.0)
+                            .margin(Margin::symmetric(8.0, 5.0)),
+                    );
+                    if subtle_chip_button(ui, tr.ovs_btn_browse).clicked() {
+                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                            self.cfg.output_dir = folder.to_string_lossy().to_string();
+                        }
+                    }
+                });
+            });
+
+            hairline_divider(ui, 8.0);
+
+            let sort_hint = if self.cfg.organize_by_app {
+                tr.ovs_org_hint_on
+            } else {
+                tr.ovs_org_hint_off
+            };
+            toggle_setting_row(
+                ui,
+                tr.ovs_toggle_org,
+                sort_hint,
+                &mut self.cfg.organize_by_app,
+            );
+
+            hairline_divider(ui, 8.0);
+
+            setting_row(ui, tr.ovs_proj_root, tr.ovs_proj_root_hint, |ui| {
+                if subtle_chip_button(ui, tr.ovs_btn_proj_root).clicked() {
+                    let root = config::project_root_dir();
+                    tray::open_folder(&root.to_string_lossy());
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // Card 3: Hotkeys + Real-Time Conflict Warning
+        let hl_hk = self.card_highlight("save_hotkeys");
+        bento_card(ui, Some(tr.ovs_card_hotkeys), hl_hk, |ui| {
+            setting_row(
+                ui,
+                tr.ovs_save_key,
+                &self.cfg.save_hotkey.display_string(),
+                |ui| {
+                    ui.vertical(|ui| {
+                        draw_hotkey_editor(ui, "save_vk_v3", &mut self.cfg.save_hotkey);
+                        ui.add_space(6.0);
+                        let capturing = self.capture_target == HotkeyCaptureTarget::SaveReplay;
+                        if hotkey_capture_button(ui, capturing, tr).clicked() {
+                            if capturing {
+                                self.capture_target = HotkeyCaptureTarget::None;
+                            } else {
+                                self.arm_hotkey_capture(HotkeyCaptureTarget::SaveReplay);
+                            }
+                        }
+                        if capturing {
+                            ui.add_space(3.0);
+                            ui.label(
+                                egui::RichText::new(tr.ovs_hk_supported_hint)
+                                    .size(10.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                        if let Some(ref warn) = self.hk_conflict.save_warning {
+                            ui.add_space(5.0);
+                            warning_banner(ui, warn);
+                        }
+                    });
+                },
+            );
+
+            hairline_divider(ui, 8.0);
+
+            let rec_hint = if self.cfg.enable_record_hotkey {
+                self.cfg.record_hotkey.display_string()
+            } else {
+                tr.ovs_rec_hk_off_hint.to_string()
+            };
+            toggle_setting_row(
+                ui,
+                tr.ovs_rec_hk_toggle,
+                &rec_hint,
+                &mut self.cfg.enable_record_hotkey,
+            );
+            if self.cfg.enable_record_hotkey {
+                ui.add_space(8.0);
+                setting_row(ui, tr.ovs_rec_key_assign, tr.ovs_rec_key_assign_hint, |ui| {
+                    ui.vertical(|ui| {
+                        draw_hotkey_editor(ui, "rec_vk_v3", &mut self.cfg.record_hotkey);
+                        ui.add_space(6.0);
+                        let capturing = self.capture_target == HotkeyCaptureTarget::RecordToggle;
+                        if hotkey_capture_button(ui, capturing, tr).clicked() {
+                            if capturing {
+                                self.capture_target = HotkeyCaptureTarget::None;
+                            } else {
+                                self.arm_hotkey_capture(HotkeyCaptureTarget::RecordToggle);
+                            }
+                        }
+                        if capturing {
+                            ui.add_space(3.0);
+                            ui.label(
+                                egui::RichText::new(tr.ovs_hk_supported_hint)
+                                    .size(10.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                        if let Some(ref warn) = self.hk_conflict.rec_warning {
+                            ui.add_space(5.0);
+                            warning_banner(ui, warn);
+                        }
+                    });
+                });
+            }
+        });
+
+        ui.add_space(12.0);
+
+        // Card 4: Confirmation Sound (Velvet Double Tap #6 + volume slider)
+        let hl_snd = self.card_highlight("save_sound");
+        bento_card(ui, Some(tr.ovs_card_sound), hl_snd, |ui| {
+            let total_w = ui.available_width();
+            let text_w = (total_w - 154.0).max(200.0);
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(text_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.label(semibold_text(tr.ovs_toggle_sound, 12.8, TEXT_PRIMARY));
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(tr.ovs_toggle_sound_hint)
+                                .size(11.2)
+                                .color(TEXT_MUTED),
+                        );
+                    },
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    apple_toggle(ui, &mut self.cfg.play_save_sound);
+                    ui.add_space(10.0);
+                    if subtle_chip_button(ui, tr.ovs_btn_test_sound).clicked() {
+                        sound::play_save_chime(self.cfg.save_sound_volume);
+                    }
+                });
+            });
+            if self.cfg.play_save_sound {
+                hairline_divider(ui, 8.0);
+                setting_row(ui, tr.ovs_sound_vol, tr.ovs_sound_vol_hint, |ui| {
+                    let mut pct = (self.cfg.save_sound_volume * 100.0).round() as u32;
+                    if ui
+                        .add(egui::Slider::new(&mut pct, 0..=200).suffix(" %"))
+                        .changed()
+                    {
+                        self.cfg.save_sound_volume = pct as f32 / 100.0;
+                    }
+                });
+            }
+        });
+    }
+
+    // =====================================================================
+    // Page 4 (Advanced): Encode & Compatibility
+    // =====================================================================
+    fn draw_adv_encode(&mut self, ui: &mut egui::Ui) {
+        let codecs = self.ensure_compat_loaded().codecs.clone();
+        let tr = i18n::strings(self.lang());
+        page_header(ui, tr.nav_encode, tr.enc_subtitle);
+
+        // Card 1: Video Codec
+        let hl_codec = self.card_highlight("adv_codec");
+        bento_card(ui, Some(tr.enc_card_codec), hl_codec, |ui| {
+            let total_w = ui.available_width();
+            let gap = 10.0f32;
+            let card_w = ((total_w - gap * 2.0) / 3.0).floor();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                if codec_tile(
+                    ui,
+                    card_w,
+                    "HEVC (H.265)",
+                    tr.enc_hevc_desc,
+                    codecs.hevc_hw,
+                    codecs.hevc_sw,
+                    tr,
+                    self.cfg.codec == VideoCodec::Hevc,
+                ) {
+                    self.cfg.codec = VideoCodec::Hevc;
+                }
+                if codec_tile(
+                    ui,
+                    card_w,
+                    "AV1",
+                    tr.enc_av1_desc,
+                    codecs.av1_hw,
+                    codecs.av1_sw,
+                    tr,
+                    self.cfg.codec == VideoCodec::Av1,
+                ) {
+                    self.cfg.codec = VideoCodec::Av1;
+                }
+                if codec_tile(
+                    ui,
+                    card_w,
+                    "H.264 (AVC)",
+                    tr.enc_h264_desc,
+                    codecs.h264_hw,
+                    codecs.h264_sw,
+                    tr,
+                    self.cfg.codec == VideoCodec::H264,
+                ) {
+                    self.cfg.codec = VideoCodec::H264;
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // Card 2: Multi-GPU & Distribution Compatibility
+        let hl_compat = self.card_highlight("adv_compat");
+        bento_card(ui, Some(tr.enc_card_compat), hl_compat, |ui| {
+            setting_row(ui, tr.enc_vendor_pref, tr.enc_vendor_pref_hint, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (pref, lbl) in [
+                        (EncoderPreference::Auto, tr.enc_pref_auto),
+                        (EncoderPreference::HardwareOnly, tr.enc_pref_hw_only),
+                        (EncoderPreference::Amd, "AMD"),
+                        (EncoderPreference::Nvidia, "NVIDIA"),
+                        (EncoderPreference::Intel, "Intel"),
+                        (EncoderPreference::Software, tr.enc_pref_software),
+                    ] {
+                        if pill_button(ui, lbl, self.cfg.encoder_preference == pref) {
+                            self.cfg.encoder_preference = pref;
+                        }
+                    }
+                });
+            });
+
+            hairline_divider(ui, 8.0);
+
+            toggle_setting_row(
+                ui,
+                tr.enc_toggle_codec_fb,
+                tr.enc_toggle_codec_fb_hint,
+                &mut self.cfg.auto_codec_fallback,
+            );
+
+            hairline_divider(ui, 8.0);
+
+            toggle_setting_row(
+                ui,
+                tr.enc_toggle_sw_fb,
+                tr.enc_toggle_sw_fb_hint,
+                &mut self.cfg.allow_software_fallback,
+            );
+
+            hairline_divider(ui, 8.0);
+
+            toggle_setting_row(
+                ui,
+                tr.enc_toggle_faststart,
+                tr.enc_toggle_faststart_hint,
+                &mut self.cfg.mp4_faststart,
+            );
+        });
+
+        ui.add_space(12.0);
+
+        // Card 3: Bitrate, Rate Control & GOP
+        let hl_br = self.card_highlight("adv_bitrate");
+        bento_card(ui, Some(tr.enc_card_bitrate), hl_br, |ui| {
+            let quality_hint = match self.cfg.video_bitrate_mbps {
+                0..=12 => tr.enc_q_light,
+                13..=35 => tr.enc_q_standard,
+                36..=70 => tr.enc_q_ultra,
+                _ => tr.enc_q_master,
+            };
+            setting_row(ui, tr.enc_bitrate, quality_hint, |ui| {
+                ui.add(
+                    egui::Slider::new(&mut self.cfg.video_bitrate_mbps, 2..=150).suffix(" Mbps"),
+                );
+            });
+
+            hairline_divider(ui, 8.0);
+
+            setting_row(ui, tr.enc_rate_ctrl, tr.enc_rate_ctrl_hint, |ui| {
+                ui.horizontal(|ui| {
+                    for (rc, lbl) in [
+                        (RateControlMode::Vbr, tr.enc_rc_vbr),
+                        (RateControlMode::Cbr, tr.enc_rc_cbr),
+                        (RateControlMode::Quality, tr.enc_rc_quality),
+                    ] {
+                        if pill_button(ui, lbl, self.cfg.rate_control == rc) {
+                            self.cfg.rate_control = rc;
+                        }
+                    }
+                });
+            });
+
+            hairline_divider(ui, 8.0);
+
+            setting_row(ui, tr.enc_gop, tr.enc_gop_hint, |ui| {
+                ui.horizontal(|ui| {
+                    for sec in 1u32..=5 {
+                        if pill_button(
+                            ui,
+                            &format!("{}{}", sec, tr.unit_sec),
+                            self.cfg.keyframe_interval_sec == sec,
+                        ) {
+                            self.cfg.keyframe_interval_sec = sec;
+                        }
+                    }
+                });
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // Card 4: Audio Track Architecture & AAC Bitrate
+        let hl_tr = self.card_highlight("adv_audio_tracks");
+        bento_card(ui, Some(tr.enc_card_audio), hl_tr, |ui| {
+            let gap = 10.0f32;
+            let half_w = ((ui.available_width() - gap) / 2.0).floor();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                if selectable_tile(
+                    ui,
+                    half_w,
+                    tr.enc_track_mixed,
+                    tr.enc_track_mixed_desc,
+                    self.cfg.audio_track_mode == AudioTrackMode::MixedSingleTrack,
+                ) {
+                    self.cfg.audio_track_mode = AudioTrackMode::MixedSingleTrack;
+                }
+                if selectable_tile(
+                    ui,
+                    half_w,
+                    tr.enc_track_sep,
+                    tr.enc_track_sep_desc,
+                    self.cfg.audio_track_mode == AudioTrackMode::SeparateTwoTracks,
+                ) {
+                    self.cfg.audio_track_mode = AudioTrackMode::SeparateTwoTracks;
+                }
+            });
+
+            hairline_divider(ui, 8.0);
+
+            setting_row(ui, tr.enc_aac_br, tr.enc_aac_br_hint, |ui| {
+                ui.horizontal(|ui| {
+                    for br in [96u32, 128, 160, 192] {
+                        if pill_button(
+                            ui,
+                            &format!("{} kbps", br),
+                            self.cfg.audio_bitrate_kbps == br,
+                        ) {
+                            self.cfg.audio_bitrate_kbps = br;
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    // =====================================================================
+    // Page 5 (Advanced): Language, Privacy & Startup Behavior
+    // =====================================================================
+    fn draw_adv_privacy_behavior(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang();
+        let tr = i18n::strings(lang);
+        page_header(ui, tr.nav_privacy, tr.prv_subtitle);
+
+        // Card 1: Display Language
+        let mut chosen_lang = self.cfg.language;
+        let hl_lang = self.card_highlight("adv_lang");
+        bento_card(ui, Some(tr.prv_card_lang), hl_lang, |ui| {
+            setting_row(ui, tr.prv_lang_row, tr.prv_lang_hint, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for &opt in Language::ALL {
+                        if pill_button(ui, &opt.dropdown_label(lang), chosen_lang == opt) {
+                            chosen_lang = opt;
+                        }
+                    }
+                });
+            });
+        });
+        if chosen_lang != self.cfg.language {
+            self.on_language_changed(ui.ctx(), chosen_lang);
+        }
+
+        ui.add_space(12.0);
+
+        // Card 2: Capture Privacy Shield
+        let hl_wda = self.card_highlight("adv_wda");
+        bento_card(ui, Some(tr.prv_card_wda), hl_wda, |ui| {
+            toggle_setting_row(
+                ui,
+                tr.prv_toggle_wda,
+                tr.prv_toggle_wda_hint,
+                &mut self.cfg.exclude_from_capture,
+            );
+        });
+
+        ui.add_space(12.0);
+
+        // Card 3: Startup & Process Priority
+        let hl_start = self.card_highlight("adv_startup");
+        bento_card(ui, Some(tr.prv_card_startup), hl_start, |ui| {
+            toggle_setting_row(
+                ui,
+                tr.prv_toggle_always_on,
+                tr.prv_toggle_always_on_hint,
+                &mut self.cfg.always_on_startup,
+            );
+
+            hairline_divider(ui, 8.0);
+
+            toggle_setting_row(
+                ui,
+                tr.prv_toggle_autostart,
+                tr.prv_toggle_autostart_hint,
+                &mut self.cfg.auto_start_windows,
+            );
+
+            hairline_divider(ui, 8.0);
+
+            setting_row(ui, tr.prv_priority, tr.prv_priority_hint, |ui| {
+                ui.horizontal(|ui| {
+                    if pill_button(
+                        ui,
+                        tr.prv_prio_above,
+                        self.cfg.process_priority == ProcessPriority::AboveNormal,
+                    ) {
+                        self.cfg.process_priority = ProcessPriority::AboveNormal;
+                    }
+                    if pill_button(
+                        ui,
+                        tr.prv_prio_normal,
+                        self.cfg.process_priority == ProcessPriority::Normal,
+                    ) {
+                        self.cfg.process_priority = ProcessPriority::Normal;
+                    }
+                });
+            });
+        });
+    }
+
+    // =====================================================================
+    // Page 6 (Advanced): System & Diagnostics
+    // =====================================================================
+    fn draw_adv_diagnostics(&mut self, ui: &mut egui::Ui) {
+        let compat_snap = self.ensure_compat_loaded().clone();
+        let lang = self.lang();
+        let tr = i18n::strings(lang);
+        page_header(ui, tr.nav_diagnostics, tr.dgn_subtitle);
+
+        // Card 1: System Compatibility Preflight + Config Export / Import
+        let hl_compat = self.card_highlight("adv_compat_check");
+        bento_card(ui, Some(tr.dgn_card_compat), hl_compat, |ui| {
+            let os_caps = format!(
+                "{}  •  WGC: {}  •  WDA: {}",
+                compat_snap.os.display_label(),
+                if compat_snap.os.supports_wgc { "OK" } else { "N/A" },
+                if compat_snap.os.supports_wda_exclude {
+                    "OK"
+                } else {
+                    "N/A"
+                }
+            );
+            summary_kv_row(ui, tr.dgn_os_label, &os_caps);
+
+            let gpu_summary = if compat_snap.gpus.is_empty() {
+                "N/A".to_string()
+            } else {
+                compat_snap
+                    .gpus
+                    .iter()
+                    .take(2)
+                    .map(|g| {
+                        let hdr = if g.has_hdr_output { " [HDR]" } else { "" };
+                        if g.vram_mb > 0 {
+                            format!("{} ({:.1} GB){}", g.name, g.vram_mb as f64 / 1024.0, hdr)
+                        } else {
+                            format!("{}{}", g.name, hdr)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            };
+            summary_kv_row(ui, tr.dgn_gpu_label, &truncate_chars(&gpu_summary, 64));
+
+            let active_pipe = if !self.live.active_backend.is_empty()
+                || !self.live.active_encoder.is_empty()
+            {
+                format!(
+                    "{}  →  {} ({})",
+                    self.live.active_backend, self.live.active_encoder, self.live.active_codec
+                )
+            } else {
+                tr.status_stopped.to_string()
+            };
+            summary_kv_row(ui, tr.dgn_active_pipe_label, &truncate_chars(&active_pipe, 64));
+
+            summary_kv_row(
+                ui,
+                tr.dgn_storage_label,
+                if compat_snap.is_portable {
+                    tr.dgn_storage_portable
+                } else {
+                    tr.dgn_storage_standard
+                },
+            );
+
+            let disk_str = match compat_snap.output_free_gb {
+                Some(gb) => format!("{:.1} GB  ({})", gb, self.cfg.output_dir),
+                None => format!("N/A  ({})", self.cfg.output_dir),
+            };
+            summary_kv_row(ui, tr.dgn_disk_label, &truncate_chars(&disk_str, 58));
+
+            hairline_divider(ui, 8.0);
+
+            ui.horizontal_wrapped(|ui| {
+                let copy_btn = egui::Button::new(semibold_text(
+                    tr.dgn_btn_copy_report,
+                    11.8,
+                    Color32::WHITE,
+                ))
+                .fill(ACCENT_BLUE)
+                .rounding(Rounding::same(7.0))
+                .min_size(Vec2::new(150.0, 28.0));
+                if ui.add(copy_btn).clicked() {
+                    let report_txt = compat_snap.format_text_report(
+                        lang,
+                        &self.live.active_backend,
+                        &self.live.active_encoder,
+                        &self.cfg.output_dir,
+                    );
+                    ui.output_mut(|o| o.copied_text = report_txt);
+                    self.set_toast(tr.toast_compat_copied, false);
+                }
+
+                if subtle_chip_button(ui, tr.dgn_btn_export_cfg).clicked() {
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name("ReplayRS_config.toml")
+                        .add_filter("TOML", &["toml"])
+                        .save_file()
+                    {
+                        match config::export_config_to(&self.cfg, &dest) {
+                            Ok(()) => self.set_toast(tr.toast_cfg_exported, false),
+                            Err(e) => self.set_toast(e, true),
+                        }
+                    }
+                }
+
+                if subtle_chip_button(ui, tr.dgn_btn_import_cfg).clicked() {
+                    if let Some(src) = rfd::FileDialog::new()
+                        .add_filter("TOML", &["toml"])
+                        .pick_file()
+                    {
+                        match config::import_config_from(&src) {
+                            Ok(imported) => {
+                                self.cfg = imported;
+                                let new_tr = i18n::strings(self.cfg.resolved_lang());
+                                self.set_toast(new_tr.toast_cfg_imported, false);
+                            }
+                            Err(e) => self.set_toast(e, true),
+                        }
+                    }
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // Card 2: Auto-Recovery Status & Redetect Controls
+        let hl_rec = self.card_highlight("adv_recovery");
+        bento_card(ui, Some(tr.dgn_card_recovery), hl_rec, |ui| {
+            ui.columns(3, |cols| {
+                kpi_metric(
+                    &mut cols[0],
+                    tr.dgn_kpi_rec,
+                    &i18n::fmt_count_times(lang, self.live.recovery_count),
+                    if self.live.last_recovery.is_empty() {
+                        tr.dgn_kpi_rec_none
+                    } else {
+                        &self.live.last_recovery
+                    },
+                    if self.live.recovery_count == 0 {
+                        ACCENT_GREEN
+                    } else {
+                        ACCENT_AMBER
+                    },
+                );
+                let sys_dev_short = if self.live.sys_audio_dev.is_empty() {
+                    tr.dgn_not_connected.to_string()
+                } else {
+                    truncate_chars(&self.live.sys_audio_dev, 20)
+                };
+                kpi_metric(
+                    &mut cols[1],
+                    tr.dgn_kpi_audio,
+                    &i18n::fmt_count_times(lang, self.live.audio_switch_count),
+                    &sys_dev_short,
+                    ACCENT_BLUE,
+                );
+                kpi_metric(
+                    &mut cols[2],
+                    tr.dgn_kpi_devices,
+                    &format!("{} {}", self.monitors.len(), tr.unit_screens),
+                    &i18n::fmt_audio_io_counts(
+                        lang,
+                        self.render_devices.len(),
+                        self.capture_devices.len(),
+                    ),
+                    TEXT_PRIMARY,
+                );
+            });
+
+            hairline_divider(ui, 10.0);
+
+            ui.horizontal_wrapped(|ui| {
+                let redetect_btn = egui::Button::new(semibold_text(
+                    tr.dgn_btn_redetect,
+                    12.0,
+                    Color32::WHITE,
+                ))
+                .fill(ACCENT_BLUE)
+                .rounding(Rounding::same(7.0))
+                .min_size(Vec2::new(196.0, 30.0));
+                if ui.add(redetect_btn).clicked() {
+                    self.refresh_all_devices();
+                }
+
+                if subtle_chip_button(ui, tr.dgn_btn_restore_tray).clicked() {
+                    if tray::notify_daemon_ensure_tray() {
+                        self.set_toast(tr.toast_tray_verify_sent, false);
+                    } else {
+                        self.set_toast(tr.toast_daemon_not_running, true);
+                    }
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // Card 3: Diagnostic Log Viewer
+        let hl_logs = self.card_highlight("adv_logs");
+        bento_card(ui, None, hl_logs, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(semibold_text(tr.dgn_card_logs, 13.5, TEXT_PRIMARY));
+                    ui.label(
+                        egui::RichText::new(tr.dgn_logs_hint)
+                            .size(10.8)
+                            .color(TEXT_MUTED),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if subtle_chip_button(ui, tr.dgn_btn_clear).clicked() {
+                        if let Err(e) = diag::clear_logs() {
+                            self.set_toast(format!("{}: {}", tr.err_clear_logs, e), true);
+                        } else {
+                            self.diag_logs.clear();
+                            self.set_toast(tr.toast_logs_cleared, false);
+                        }
+                    }
+                    ui.add_space(4.0);
+                    if subtle_chip_button(ui, tr.dgn_btn_copy).clicked() {
+                        ui.output_mut(|o| o.copied_text = self.diag_logs.join("\n"));
+                        self.set_toast(tr.toast_logs_copied, false);
+                    }
+                    ui.add_space(4.0);
+                    if subtle_chip_button(ui, tr.dgn_btn_log_folder).clicked() {
+                        let dir = config::config_dir();
+                        tray::open_folder(&dir.to_string_lossy());
+                    }
+                    ui.add_space(4.0);
+                    if subtle_chip_button(ui, tr.cap_btn_update).clicked() {
+                        self.diag_logs = diag::read_recent_logs(250);
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            egui::Frame::none()
+                .fill(BG_WELL)
+                .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(Margin::same(10.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt("diag_log_scroll")
+                        .max_height(240.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            if self.diag_logs.is_empty() {
+                                ui.label(mono_text(tr.dgn_logs_empty, 11.0, TEXT_MUTED));
+                            } else {
+                                for line in &self.diag_logs {
+                                    let col =
+                                        if line.contains("[ERROR]") || line.contains("[PANIC]") {
+                                            ACCENT_RED
+                                        } else if line.contains("[WARN]") {
+                                            ACCENT_AMBER
+                                        } else {
+                                            TEXT_SECONDARY
+                                        };
+                                    ui.label(mono_text(line, 11.0, col));
+                                }
+                            }
+                        });
+                });
+        });
+    }
+}
+
+// =========================================================================
+// Reusable Apple HIG / Linear / Bento UI Primitives
+// =========================================================================
+
+fn semibold_text(text: &str, size: f32, color: Color32) -> egui::RichText {
+    egui::RichText::new(text)
+        .font(FontId::new(size, FontFamily::Name("SemiBold".into())))
+        .color(color)
+}
+
+fn mono_text(text: &str, size: f32, color: Color32) -> egui::RichText {
+    egui::RichText::new(text)
+        .font(FontId::new(size, FontFamily::Monospace))
+        .color(color)
+}
+
+fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    ui.label(semibold_text(title, 21.0, TEXT_PRIMARY));
+    ui.add_space(3.0);
+    ui.label(
+        egui::RichText::new(subtitle)
+            .size(12.0)
+            .color(TEXT_SECONDARY),
+    );
+    ui.add_space(16.0);
+}
+
+fn sidebar_section_label(ui: &mut egui::Ui, text: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.label(semibold_text(text, 10.5, TEXT_MUTED));
+    });
+}
+
+fn bento_card(
+    ui: &mut egui::Ui,
+    title: Option<&str>,
+    highlight: (bool, bool),
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    let (highlighted, scroll_into_view) = highlight;
+    let stroke = if highlighted {
+        Stroke::new(1.5_f32, ACCENT_BLUE)
+    } else {
+        Stroke::new(1.0_f32, BORDER_HAIRLINE)
+    };
+    let resp = egui::Frame::none()
+        .fill(BG_CARD)
+        .stroke(stroke)
+        .rounding(Rounding::same(12.0))
+        .inner_margin(Margin::same(16.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some(t) = title {
+                ui.label(semibold_text(t, 13.0, TEXT_PRIMARY));
+                ui.add_space(10.0);
+            }
+            body(ui);
+        })
+        .response;
+
+    if scroll_into_view {
+        resp.scroll_to_me(Some(egui::Align::Center));
+    }
+
+    let r = resp.rect;
+    ui.painter().line_segment(
+        [
+            Pos2::new(r.left() + 12.0, r.top() + 0.8),
+            Pos2::new(r.right() - 12.0, r.top() + 0.8),
+        ],
+        Stroke::new(1.0_f32, GLASS_TOP_HIGHLIGHT),
+    );
+}
+
+fn setting_row(ui: &mut egui::Ui, label: &str, hint: &str, control: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(224.0, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.label(semibold_text(label, 12.8, TEXT_PRIMARY));
+                if !hint.is_empty() {
+                    ui.add_space(1.5);
+                    ui.label(egui::RichText::new(hint).size(11.0).color(TEXT_MUTED));
+                }
+            },
+        );
+        ui.add_space(12.0);
+        ui.vertical(|ui| {
+            control(ui);
+        });
+    });
+}
+
+fn toggle_setting_row(ui: &mut egui::Ui, label: &str, hint: &str, on: &mut bool) -> bool {
+    let mut changed = false;
+    let total_w = ui.available_width();
+    let text_w = (total_w - 64.0).max(200.0);
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(text_w, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.label(semibold_text(label, 12.8, TEXT_PRIMARY));
+                if !hint.is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new(hint).size(11.2).color(TEXT_MUTED));
+                }
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            changed = apple_toggle(ui, on);
+        });
+    });
+    changed
+}
+
+fn hairline_divider(ui: &mut egui::Ui, pad: f32) {
+    ui.add_space(pad);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, Rounding::ZERO, BORDER_HAIRLINE);
+    ui.add_space(pad);
+}
+
+fn status_pill(ui: &mut egui::Ui, label: &str, bg: Color32, fg: Color32, dot: Option<Color32>) {
+    egui::Frame::none()
+        .fill(bg)
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::symmetric(8.5, 3.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if let Some(d) = dot {
+                    draw_dot(ui, d, 3.3);
+                }
+                ui.label(semibold_text(label, 11.2, fg));
+            });
+        });
+}
+
+fn keycap_badge(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::none()
+        .fill(BG_CONTROL)
+        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+        .rounding(Rounding::same(5.5))
+        .inner_margin(Margin::symmetric(7.0, 2.0))
+        .show(ui, |ui| {
+            ui.label(mono_text(text, 11.0, TEXT_PRIMARY));
+        });
+}
+
+fn subtle_chip_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let btn = egui::Button::new(egui::RichText::new(label).size(11.5).color(TEXT_PRIMARY))
+        .fill(BG_CONTROL)
+        .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
+        .rounding(Rounding::same(7.0))
+        .min_size(Vec2::new(0.0, 25.0));
+    ui.add(btn)
+}
+
+fn pill_button(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+    let (fill, stroke, text_col) = if selected {
+        (ACCENT_BLUE_SOFT, ACCENT_BLUE_STROKE, Color32::WHITE)
+    } else {
+        (BG_CONTROL, BORDER_HAIRLINE, TEXT_SECONDARY)
+    };
+    let btn = egui::Button::new(egui::RichText::new(label).size(12.0).color(text_col))
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, stroke))
+        .rounding(Rounding::same(7.0))
+        .min_size(Vec2::new(0.0, 26.0));
+    ui.add(btn).clicked()
+}
+
+fn apple_toggle(ui: &mut egui::Ui, on: &mut bool) -> bool {
+    let desired = Vec2::new(40.0, 22.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool(resp.id, *on);
+    let bg = if *on {
+        ACCENT_GREEN
+    } else {
+        Color32::from_rgb(56, 56, 64)
+    };
+    let r = rect.height() * 0.5;
+    ui.painter().rect_filled(rect, Rounding::same(r), bg);
+    let knob_x = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
+    ui.painter()
+        .circle_filled(Pos2::new(knob_x, rect.center().y), r - 2.6, Color32::WHITE);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .changed()
+}
+
+fn selectable_tile(
+    ui: &mut egui::Ui,
+    width: f32,
+    title: &str,
+    desc: &str,
+    selected: bool,
+) -> bool {
+    let inner_w = (width - 22.0).max(80.0);
+    let desired = Vec2::new(width, 74.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let hovered = resp.hovered();
+    let (fill, stroke) = if selected {
+        (ACCENT_BLUE_SOFT, Stroke::new(1.5_f32, ACCENT_BLUE))
+    } else if hovered {
+        (BG_CONTROL_HOVER, Stroke::new(1.0_f32, BORDER_STRONG))
+    } else {
+        (BG_CONTROL, Stroke::new(1.0_f32, BORDER_HAIRLINE))
+    };
+    ui.painter().rect(rect, Rounding::same(10.0), fill, stroke);
+    let content_rect = rect.shrink2(Vec2::new(11.0, 11.0));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_min_size(
+                content_rect.min,
+                Vec2::new(inner_w, content_rect.height()),
+            ))
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    child.horizontal(|ui| {
+        draw_dot(ui, if selected { ACCENT_BLUE } else { BORDER_STRONG }, 3.5);
+        ui.label(semibold_text(title, 12.8, TEXT_PRIMARY));
+    });
+    child.add_space(4.0);
+    child.label(egui::RichText::new(desc).size(10.8).color(TEXT_SECONDARY));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn codec_tile(
+    ui: &mut egui::Ui,
+    width: f32,
+    name: &str,
+    desc: &str,
+    hw_ok: bool,
+    sw_ok: bool,
+    tr: &i18n::Strings,
+    selected: bool,
+) -> bool {
+    let inner_w = (width - 22.0).max(80.0);
+    let desired = Vec2::new(width, 74.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let hovered = resp.hovered();
+    let (fill, stroke) = if selected {
+        (ACCENT_BLUE_SOFT, Stroke::new(1.5_f32, ACCENT_BLUE))
+    } else if hovered {
+        (BG_CONTROL_HOVER, Stroke::new(1.0_f32, BORDER_STRONG))
+    } else {
+        (BG_CONTROL, Stroke::new(1.0_f32, BORDER_HAIRLINE))
+    };
+    ui.painter().rect(rect, Rounding::same(10.0), fill, stroke);
+    let content_rect = rect.shrink2(Vec2::new(11.0, 11.0));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_min_size(
+                content_rect.min,
+                Vec2::new(inner_w, content_rect.height()),
+            ))
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    child.horizontal(|ui| {
+        ui.label(semibold_text(name, 12.8, TEXT_PRIMARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (col, txt) = if hw_ok {
+                (ACCENT_GREEN, tr.enc_hw_ok)
+            } else if sw_ok {
+                (ACCENT_AMBER, tr.enc_sw_only)
+            } else {
+                (TEXT_MUTED, tr.enc_not_found)
+            };
+            ui.label(semibold_text(txt, 10.2, col));
+        });
+    });
+    child.add_space(4.0);
+    child.label(egui::RichText::new(desc).size(10.8).color(TEXT_SECONDARY));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+fn kpi_metric(ui: &mut egui::Ui, label: &str, big_val: &str, sub: &str, val_col: Color32) {
+    ui.vertical(|ui| {
+        ui.label(egui::RichText::new(label).size(11.0).color(TEXT_MUTED));
+        ui.add_space(2.0);
+        ui.label(semibold_text(big_val, 18.0, val_col));
+        ui.label(mono_text(sub, 10.5, TEXT_MUTED));
+    });
+}
+
+fn summary_kv_row(ui: &mut egui::Ui, k: &str, v: &str) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(k).size(11.5).color(TEXT_MUTED));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(v).size(11.8).color(TEXT_PRIMARY));
+        });
+    });
+    ui.add_space(3.0);
+}
+
+fn draw_slim_progress_bar(ui: &mut egui::Ui, ratio: f32, color: Color32) {
+    let h = 5.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(2.5), BG_WELL);
+    let fw = (rect.width() * ratio.clamp(0.0, 1.0)).max(if ratio > 0.001 { 4.0 } else { 0.0 });
+    if fw > 0.0 {
+        p.rect_filled(
+            Rect::from_min_size(rect.min, Vec2::new(fw, h)),
+            Rounding::same(2.5),
+            color,
+        );
+    }
+}
+
+fn draw_stereo_meter_block(
+    ui: &mut egui::Ui,
+    title: &str,
+    device_lbl: &str,
+    enabled: bool,
+    off_label: &str,
+    left: &MeterSmoothed,
+    right: &MeterSmoothed,
+) {
+    ui.horizontal(|ui| {
+        ui.label(semibold_text(
+            title,
+            11.8,
+            if enabled { TEXT_PRIMARY } else { TEXT_MUTED },
+        ));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let db_val = if !enabled {
+                off_label.to_string()
+            } else {
+                let peak = left.level.max(right.level);
+                if peak <= 0.0005 {
+                    "-∞ dB".to_string()
+                } else {
+                    format!("{:+.1} dB", 20.0 * peak.log10())
+                }
+            };
+            ui.label(mono_text(
+                &db_val,
+                10.5,
+                if enabled { TEXT_SECONDARY } else { TEXT_MUTED },
+            ));
+            if !device_lbl.is_empty() {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(device_lbl).size(10.5).color(TEXT_MUTED));
+            }
+        });
+    });
+    ui.add_space(4.0);
+    draw_single_vu_bar(
+        ui,
+        if enabled { left.level } else { 0.0 },
+        if enabled { left.peak_hold } else { 0.0 },
+    );
+    ui.add_space(2.5);
+    draw_single_vu_bar(
+        ui,
+        if enabled { right.level } else { 0.0 },
+        if enabled { right.peak_hold } else { 0.0 },
+    );
+}
+
+fn draw_single_vu_bar(ui: &mut egui::Ui, level: f32, peak_hold: f32) {
+    let h = 5.5;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(2.75), BG_WELL);
+
+    let mapped = level.clamp(0.0, 1.0).powf(0.52);
+    let mapped_hold = peak_hold.clamp(0.0, 1.0).powf(0.52);
+
+    if mapped > 0.004 {
+        let w_total = rect.width();
+        let fill_w = (w_total * mapped).clamp(2.0, w_total);
+        let g_w = fill_w.min(w_total * 0.72);
+        p.rect_filled(
+            Rect::from_min_size(rect.min, Vec2::new(g_w, h)),
+            Rounding::same(2.75),
+            ACCENT_GREEN,
+        );
+        if fill_w > w_total * 0.72 {
+            let a_start = rect.left() + w_total * 0.72;
+            let a_w = (fill_w - w_total * 0.72).min(w_total * 0.18);
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(a_start, rect.top()), Vec2::new(a_w, h)),
+                Rounding::ZERO,
+                ACCENT_AMBER,
+            );
+        }
+        if fill_w > w_total * 0.90 {
+            let r_start = rect.left() + w_total * 0.90;
+            let r_w = fill_w - w_total * 0.90;
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(r_start, rect.top()), Vec2::new(r_w, h)),
+                Rounding::same(2.0),
+                ACCENT_RED,
+            );
+        }
+    }
+
+    if mapped_hold > 0.02 {
+        let hx = (rect.left() + rect.width() * mapped_hold)
+            .clamp(rect.left() + 2.0, rect.right() - 2.0);
+        let h_col = if mapped_hold > 0.90 {
+            ACCENT_RED
+        } else if mapped_hold > 0.72 {
+            ACCENT_AMBER
+        } else {
+            TEXT_PRIMARY
+        };
+        p.rect_filled(
+            Rect::from_min_size(Pos2::new(hx - 1.0, rect.top()), Vec2::new(2.0, h)),
+            Rounding::same(1.0),
+            h_col,
+        );
+    }
+}
+
+fn draw_hotkey_editor(ui: &mut egui::Ui, combo_id: &str, hk: &mut HotkeyConfig) {
+    ui.horizontal(|ui| {
+        if pill_button(ui, "Ctrl", hk.ctrl) {
+            hk.ctrl = !hk.ctrl;
+        }
+        if pill_button(ui, "Alt", hk.alt) {
+            hk.alt = !hk.alt;
+        }
+        if pill_button(ui, "Shift", hk.shift) {
+            hk.shift = !hk.shift;
+        }
+        ui.label(egui::RichText::new("+").color(TEXT_MUTED));
+        let key_choices: &[(u32, &str)] = &[
+            (0x70, "F1"),
+            (0x71, "F2"),
+            (0x72, "F3"),
+            (0x73, "F4"),
+            (0x74, "F5"),
+            (0x75, "F6"),
+            (0x76, "F7"),
+            (0x77, "F8"),
+            (0x78, "F9"),
+            (0x79, "F10"),
+            (0x7A, "F11"),
+            (0x7B, "F12"),
+            (0xBF, "/"),
+            (0x53, "S"),
+            (0x52, "R"),
+            (0x2D, "Insert"),
+            (0x24, "Home"),
+            (0x2C, "PrintScreen"),
+            (0x13, "Pause"),
+        ];
+        egui::ComboBox::from_id_salt(combo_id)
+            .selected_text(vk_to_name(hk.vk_code))
+            .width(96.0)
+            .show_ui(ui, |ui| {
+                for &(vk, lbl) in key_choices {
+                    ui.selectable_value(&mut hk.vk_code, vk, lbl);
+                }
+            });
+    });
+}
+
+fn hotkey_capture_button(
+    ui: &mut egui::Ui,
+    capturing: bool,
+    tr: &i18n::Strings,
+) -> egui::Response {
+    let (lbl, bg, stroke) = if capturing {
+        (tr.ovs_hk_press_prompt, ACCENT_BLUE_SOFT, ACCENT_BLUE)
+    } else {
+        (tr.ovs_hk_btn_bind, BG_CONTROL, BORDER_STRONG)
+    };
+    let btn = egui::Button::new(egui::RichText::new(lbl).size(11.5).color(TEXT_PRIMARY))
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, stroke))
+        .rounding(Rounding::same(7.0))
+        .min_size(Vec2::new(0.0, 26.0));
+    ui.add(btn)
+}
+
+fn warning_banner(ui: &mut egui::Ui, msg: &str) {
+    egui::Frame::none()
+        .fill(ACCENT_AMBER_SOFT)
+        .stroke(Stroke::new(1.0_f32, ACCENT_AMBER))
+        .rounding(Rounding::same(7.0))
+        .inner_margin(Margin::symmetric(9.0, 5.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                draw_dot(ui, ACCENT_AMBER, 3.2);
+                ui.label(egui::RichText::new(msg).size(11.2).color(ACCENT_AMBER));
+            });
+        });
+}
+
+#[derive(Clone, Copy)]
+enum NavGlyph {
+    Overview,
+    Capture,
+    Audio,
+    Overlay,
+    Encode,
+    Privacy,
+    Diagnostics,
+}
+
+fn sidebar_nav_row(ui: &mut egui::Ui, label: &str, glyph: NavGlyph, active: bool) -> bool {
+    let desired = Vec2::new(ui.available_width(), 34.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let bg = if active {
+        ACCENT_BLUE_SOFT
+    } else if resp.hovered() {
+        BG_CONTROL
+    } else {
+        Color32::TRANSPARENT
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(8.0), bg);
+    if active {
+        let pill = Rect::from_min_size(
+            Pos2::new(rect.left() + 2.0, rect.top() + 8.0),
+            Vec2::new(3.0, rect.height() - 16.0),
+        );
+        p.rect_filled(pill, Rounding::same(1.5), ACCENT_BLUE);
+    }
+
+    let c = Pos2::new(rect.left() + 20.0, rect.center().y);
+    let ic = if active { ACCENT_BLUE } else { TEXT_SECONDARY };
+    match glyph {
+        NavGlyph::Overview => {
+            for (dx, dy) in [(-4.2, -4.2), (1.2, -4.2), (-4.2, 1.2), (1.2, 1.2)] {
+                p.rect_stroke(
+                    Rect::from_min_size(Pos2::new(c.x + dx, c.y + dy), Vec2::splat(3.8)),
+                    Rounding::same(1.0),
+                    Stroke::new(1.2_f32, ic),
+                );
+            }
+        }
+        NavGlyph::Capture => {
+            let r = Rect::from_center_size(c, Vec2::new(13.0, 9.5));
+            p.rect_stroke(r, Rounding::same(2.0), Stroke::new(1.35_f32, ic));
+            p.line_segment(
+                [
+                    Pos2::new(c.x - 3.5, r.bottom() + 2.5),
+                    Pos2::new(c.x + 3.5, r.bottom() + 2.5),
+                ],
+                Stroke::new(1.35_f32, ic),
+            );
+        }
+        NavGlyph::Audio => {
+            for (dx, h) in [(-4.5, 5.0), (-1.5, 11.0), (1.5, 8.0), (4.5, 4.5)] {
+                p.line_segment(
+                    [
+                        Pos2::new(c.x + dx, c.y - h * 0.5),
+                        Pos2::new(c.x + dx, c.y + h * 0.5),
+                    ],
+                    Stroke::new(1.6_f32, ic),
+                );
+            }
+        }
+        NavGlyph::Overlay => {
+            let r = Rect::from_center_size(c, Vec2::new(13.0, 9.5));
+            p.rect_stroke(r, Rounding::same(2.0), Stroke::new(1.35_f32, ic));
+            p.rect_filled(
+                Rect::from_min_size(
+                    Pos2::new(r.right() - 5.5, r.top() + 2.0),
+                    Vec2::new(3.5, 2.5),
+                ),
+                Rounding::same(1.0),
+                if active { ACCENT_BLUE } else { ACCENT_GREEN },
+            );
+        }
+        NavGlyph::Encode => {
+            let r = Rect::from_center_size(c, Vec2::splat(9.5));
+            p.rect_stroke(r, Rounding::same(2.0), Stroke::new(1.35_f32, ic));
+            p.circle_filled(c, 2.0, ic);
+        }
+        NavGlyph::Privacy => {
+            let pts = vec![
+                Pos2::new(c.x, c.y - 6.0),
+                Pos2::new(c.x + 5.2, c.y - 3.5),
+                Pos2::new(c.x + 4.5, c.y + 2.0),
+                Pos2::new(c.x, c.y + 6.0),
+                Pos2::new(c.x - 4.5, c.y + 2.0),
+                Pos2::new(c.x - 5.2, c.y - 3.5),
+            ];
+            p.add(egui::Shape::closed_line(pts, Stroke::new(1.35_f32, ic)));
+        }
+        NavGlyph::Diagnostics => {
+            let pts = vec![
+                Pos2::new(c.x - 6.5, c.y),
+                Pos2::new(c.x - 3.2, c.y),
+                Pos2::new(c.x - 1.2, c.y - 5.0),
+                Pos2::new(c.x + 1.4, c.y + 4.8),
+                Pos2::new(c.x + 3.4, c.y),
+                Pos2::new(c.x + 6.5, c.y),
+            ];
+            p.add(egui::Shape::line(pts, Stroke::new(1.4_f32, ic)));
+        }
+    }
+
+    let font = if active {
+        FontId::new(12.8, FontFamily::Name("SemiBold".into()))
+    } else {
+        FontId::new(12.5, FontFamily::Proportional)
+    };
+    p.text(
+        Pos2::new(rect.left() + 35.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+    );
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+fn draw_dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(radius * 2.0 + 2.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), radius, color);
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() > max_chars {
+        format!("{}…", s.chars().take(max_chars).collect::<String>())
+    } else {
+        s.to_string()
+    }
+}
+
+// =========================================================================
+// Real-Time Hotkey Conflict Probing
+// =========================================================================
+
+fn compute_hotkey_conflicts(
+    cfg: &AppConfig,
+    saved: &AppConfig,
+    live: &TelemetrySnapshot,
+    daemon_running: bool,
+    lang: ResolvedLang,
+) -> HotkeyConflictCache {
+    compute_hotkey_conflicts_with_probe(cfg, saved, live, daemon_running, lang, probe_hotkey_occupied)
+}
+
+fn compute_hotkey_conflicts_with_probe(
+    cfg: &AppConfig,
+    saved: &AppConfig,
+    live: &TelemetrySnapshot,
+    daemon_running: bool,
+    lang: ResolvedLang,
+    probe_occupied: impl Fn(&HotkeyConfig) -> bool,
+) -> HotkeyConflictCache {
+    let tr = i18n::strings(lang);
+    let mut save_warn = None;
+    let mut rec_warn = None;
+
+    if !cfg.save_hotkey.ctrl && !cfg.save_hotkey.alt && !cfg.save_hotkey.shift {
+        save_warn = Some(tr.hk_warn_no_mod_save.to_string());
+    }
+    if cfg.enable_record_hotkey
+        && !cfg.record_hotkey.ctrl
+        && !cfg.record_hotkey.alt
+        && !cfg.record_hotkey.shift
+    {
+        rec_warn = Some(tr.hk_warn_no_mod_rec.to_string());
+    }
+
+    if cfg.enable_record_hotkey && cfg.save_hotkey == cfg.record_hotkey {
+        let msg = tr.hk_warn_duplicate.to_string();
+        save_warn = Some(msg.clone());
+        rec_warn = Some(msg);
+    }
+
+    if save_warn.is_none() {
+        if daemon_running && cfg.save_hotkey == saved.save_hotkey {
+            if !live.save_hotkey_ok {
+                save_warn = Some(tr.hk_warn_reg_failed.to_string());
+            }
+        } else if daemon_running
+            && saved.enable_record_hotkey
+            && cfg.save_hotkey == saved.record_hotkey
+        {
+            if !live.record_hotkey_ok {
+                save_warn = Some(tr.hk_warn_reg_failed.to_string());
+            }
+        } else if probe_occupied(&cfg.save_hotkey) {
+            save_warn = Some(tr.hk_warn_in_use.to_string());
+        }
+    }
+
+    if cfg.enable_record_hotkey && rec_warn.is_none() {
+        if daemon_running && saved.enable_record_hotkey && cfg.record_hotkey == saved.record_hotkey
+        {
+            if !live.record_hotkey_ok {
+                rec_warn = Some(tr.hk_warn_reg_failed.to_string());
+            }
+        } else if daemon_running && cfg.record_hotkey == saved.save_hotkey {
+            if !live.save_hotkey_ok {
+                rec_warn = Some(tr.hk_warn_reg_failed.to_string());
+            }
+        } else if probe_occupied(&cfg.record_hotkey) {
+            rec_warn = Some(tr.hk_warn_in_use.to_string());
+        }
+    }
+
+    HotkeyConflictCache {
+        lang,
+        save_hk: cfg.save_hotkey.clone(),
+        rec_hk: cfg.record_hotkey.clone(),
+        rec_enabled: cfg.enable_record_hotkey,
+        saved_save_hk: saved.save_hotkey.clone(),
+        saved_rec_hk: saved.record_hotkey.clone(),
+        saved_rec_enabled: saved.enable_record_hotkey,
+        live_save_ok: live.save_hotkey_ok,
+        live_rec_ok: live.record_hotkey_ok,
+        daemon_running,
+        save_warning: save_warn,
+        rec_warning: rec_warn,
+    }
+}
+
+fn probe_hotkey_occupied(hk: &HotkeyConfig) -> bool {
+    const PROBE_ID: i32 = 0x5A7E;
+    unsafe {
+        let mods = HOT_KEY_MODIFIERS(hk.modifiers_win32());
+        if RegisterHotKey(None, PROBE_ID, mods, hk.vk_code).is_ok() {
+            let _ = UnregisterHotKey(None, PROBE_ID);
+            false
+        } else {
+            true
+        }
+    }
+}
+
+// =========================================================================
+// Background Recent Saved Clips Scanner (2-level scan, 0 UI block)
+// =========================================================================
+
+fn scan_recent_clips(root_dir: &str, root_label: &str, max_items: usize) -> Vec<RecentClip> {
+    let root = Path::new(root_dir);
+    let mut found: Vec<RecentClip> = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else {
+        return found;
+    };
+
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if let Some(c) = build_clip_entry(&p, root_label) {
+                found.push(c);
+            }
+        } else if p.is_dir() {
+            let folder_name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "App".to_string());
+            if let Ok(sub_entries) = fs::read_dir(&p) {
+                for sub in sub_entries.flatten() {
+                    let sp = sub.path();
+                    if sp.is_file() {
+                        if let Some(c) = build_clip_entry(&sp, &folder_name) {
+                            found.push(c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    found.sort_by(|a, b| b.modified_time.cmp(&a.modified_time));
+    found.truncate(max_items);
+    found
+}
+
+fn build_clip_entry(path: &Path, app_name: &str) -> Option<RecentClip> {
+    let ext = path.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("mp4") {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let dt: chrono::DateTime<chrono::Local> = modified.into();
+    Some(RecentClip {
+        path: path.to_path_buf(),
+        app_name: app_name.to_string(),
+        file_name: path.file_name()?.to_string_lossy().to_string(),
+        size_mb: meta.len() as f64 / (1024.0 * 1024.0),
+        modified_label: dt.format("%m/%d %H:%M").to_string(),
+        modified_time: modified,
+    })
+}
+
+// =========================================================================
+// Win10/11 Dark Unified Titlebar Chrome + Multilingual Dynamic Typography
+// =========================================================================
+
+fn find_own_settings_hwnd() -> Option<HWND> {
+    struct Ctx {
+        pid: u32,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut wpid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut wpid));
+        if wpid != ctx.pid {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 64];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title == SETTINGS_WINDOW_TITLE {
+                ctx.found = Some(hwnd);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        pid: unsafe { GetCurrentProcessId() },
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.found
+}
+
+fn apply_win11_dark_chrome(hwnd: HWND) {
+    unsafe {
+        let dark: i32 = 1;
+        if DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+        )
+        .is_err()
+        {
+            // Windows 10 1809-1909 fallback attribute 19
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(19),
+                &dark as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+        let caption_bgr: u32 = 0x001C_1818;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            &caption_bgr as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let border_bgr: u32 = 0x0031_2A2A;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border_bgr as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            std::mem::size_of_val(&corner) as u32,
+        );
+    }
+}
+
+fn query_total_system_ram_mb() -> f64 {
+    unsafe {
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if GlobalMemoryStatusEx(&mut status).is_ok() && status.ullTotalPhys > 0 {
+            return status.ullTotalPhys as f64 / (1024.0 * 1024.0);
+        }
+    }
+    16384.0
+}
+
+fn windows_fonts_dir() -> PathBuf {
+    let root = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .unwrap_or_else(|_| "C:\\Windows".to_string());
+    PathBuf::from(root).join("Fonts")
+}
+
+struct MappedFontCache {
+    slices: HashMap<PathBuf, &'static [u8]>,
+    _mapping_handles: Vec<usize>,
+}
+
+static FONT_MMAP_CACHE: OnceLock<Mutex<MappedFontCache>> = OnceLock::new();
+
+/// Map a system font file read-only into process address space and return `&'static [u8]`.
+/// Because it is a read-only file-backed shared mapping + `Cow::Borrowed`, it consumes
+/// ZERO Private Bytes, avoids `epaint`/`ab_glyph`'s 3x `Vec<u8>` heap cloning (~30-110 MB saved!),
+/// and demand-pages only the glyphs actually rendered!
+fn map_system_font_static(path: &Path) -> Option<&'static [u8]> {
+    let cache_lock = FONT_MMAP_CACHE.get_or_init(|| {
+        Mutex::new(MappedFontCache {
+            slices: HashMap::new(),
+            _mapping_handles: Vec::new(),
+        })
+    });
+    if let Ok(guard) = cache_lock.lock() {
+        if let Some(&existing) = guard.slices.get(path) {
+            return Some(existing);
+        }
+    }
+
+    let wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mapped: Option<(&'static [u8], Option<usize>)> = unsafe {
+        if let Ok(hfile) = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        ) {
+            let mut size_i64 = 0i64;
+            let sz_ok = GetFileSizeEx(hfile, &mut size_i64).is_ok();
+            let res = if sz_ok && size_i64 > 0 && size_i64 <= 64 * 1024 * 1024 {
+                if let Ok(hmap) = CreateFileMappingW(
+                    hfile,
+                    None,
+                    PAGE_READONLY,
+                    0,
+                    0,
+                    PCWSTR::null(),
+                ) {
+                    let view = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, size_i64 as usize);
+                    if !view.Value.is_null() {
+                        let slice = std::slice::from_raw_parts(
+                            view.Value as *const u8,
+                            size_i64 as usize,
+                        );
+                        Some((slice, Some(hmap.0 as usize)))
+                    } else {
+                        let _ = CloseHandle(hmap);
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let _ = CloseHandle(hfile);
+            res
+        } else {
+            None
+        }
+    };
+
+    let (slice, hmap_opt) = match mapped {
+        Some(pair) => pair,
+        None => {
+            // Safe fallback if file mapping is disallowed on an unusual FS
+            let bytes = fs::read(path).ok()?;
+            let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+            (leaked, None)
+        }
+    };
+
+    if let Ok(mut guard) = cache_lock.lock() {
+        guard.slices.insert(path.to_path_buf(), slice);
+        if let Some(h) = hmap_opt {
+            guard._mapping_handles.push(h);
+        }
+    }
+    Some(slice)
+}
+
+/// Dynamic Multilingual 3-Family Typography (resolves `%SystemRoot%\Fonts`, Win10 Consolas fallback,
+/// and memory-maps only the CJK font pack needed for `(active_lang, os_lang)` with ZERO Private Bytes!).
+fn install_fonts_for_lang(ctx: &egui::Context, active_lang: ResolvedLang) {
+    let mut fonts = egui::FontDefinitions::default();
+    let fonts_dir = windows_fonts_dir();
+
+    let mut load = |key: &str, filename: &str| -> bool {
+        let path = fonts_dir.join(filename);
+        if let Some(bytes) = map_system_font_static(&path) {
+            fonts
+                .font_data
+                .insert(key.to_owned(), egui::FontData::from_static(bytes));
+            true
+        } else {
+            false
+        }
+    };
+
+    let has_segoe = load("segoe_reg", "segoeui.ttf");
+    let has_segoe_sb = load("segoe_sb", "seguisb.ttf");
+    let has_mono = load("mono_primary", "CascadiaMono.ttf") || load("mono_primary", "consola.ttf");
+
+    let os_lang = i18n::detect_os_language();
+    let need_ja = active_lang == ResolvedLang::Ja || os_lang == ResolvedLang::Ja;
+    let need_zh = active_lang == ResolvedLang::ZhCn || os_lang == ResolvedLang::ZhCn;
+    let need_ko = active_lang == ResolvedLang::Ko || os_lang == ResolvedLang::Ko;
+
+    let mut cjk_reg_keys: Vec<String> = Vec::new();
+    let mut cjk_bold_keys: Vec<String> = Vec::new();
+
+    // Load the active language's CJK font FIRST so glyph priority matches the chosen script
+    let mut load_script = |script: ResolvedLang, load_bold: bool| match script {
+        ResolvedLang::Ja => {
+            if let Some(k) = [
+                ("ja_r", "BIZ-UDGothicR.ttc"),
+                ("ja_r", "YuGothM.ttc"),
+                ("ja_r", "meiryo.ttc"),
+                ("ja_r", "msgothic.ttc"),
+            ]
+            .into_iter()
+            .find(|(k, f)| load(k, f))
+            .map(|(k, _)| k.to_owned())
+            {
+                cjk_reg_keys.push(k);
+            }
+            if load_bold {
+                if let Some(k) = [
+                    ("ja_b", "BIZ-UDGothicB.ttc"),
+                    ("ja_b", "YuGothB.ttc"),
+                    ("ja_b", "meiryob.ttc"),
+                ]
+                .into_iter()
+                .find(|(k, f)| load(k, f))
+                .map(|(k, _)| k.to_owned())
+                {
+                    cjk_bold_keys.push(k);
+                }
+            }
+        }
+        ResolvedLang::ZhCn => {
+            if let Some(k) = [
+                ("zh_r", "msyh.ttc"),
+                ("zh_r", "simsun.ttc"),
+                ("zh_r", "simhei.ttf"),
+            ]
+                .into_iter()
+                .find(|(k, f)| load(k, f))
+                .map(|(k, _)| k.to_owned())
+            {
+                cjk_reg_keys.push(k);
+            }
+            if load_bold && load("zh_b", "msyhbd.ttc") {
+                cjk_bold_keys.push("zh_b".to_owned());
+            }
+        }
+        ResolvedLang::Ko => {
+            if load("ko_r", "malgun.ttf") {
+                cjk_reg_keys.push("ko_r".to_owned());
+            }
+            if load_bold && load("ko_b", "malgunbd.ttf") {
+                cjk_bold_keys.push("ko_b".to_owned());
+            }
+        }
+        ResolvedLang::En => {}
+    };
+
+    // Priority 1: Active UI script (both regular + bold)
+    load_script(active_lang, true);
+    // Priority 2: OS locale fallback (regular only, so device/file names never show tofu boxes!)
+    if os_lang != active_lang {
+        if (os_lang == ResolvedLang::Ja && need_ja)
+            || (os_lang == ResolvedLang::ZhCn && need_zh)
+            || (os_lang == ResolvedLang::Ko && need_ko)
+        {
+            load_script(os_lang, false);
+        }
+    }
+
+    // 1. Proportional
+    let mut prop = Vec::new();
+    if has_segoe {
+        prop.push("segoe_reg".to_owned());
+    }
+    for k in &cjk_reg_keys {
+        prop.push(k.clone());
+    }
+    if !prop.is_empty() {
+        let fam = fonts.families.entry(FontFamily::Proportional).or_default();
+        for (i, k) in prop.iter().enumerate() {
+            fam.insert(i, k.clone());
+        }
+    }
+
+    // 2. SemiBold
+    let mut sb = Vec::new();
+    if has_segoe_sb {
+        sb.push("segoe_sb".to_owned());
+    } else if has_segoe {
+        sb.push("segoe_reg".to_owned());
+    }
+    for k in &cjk_bold_keys {
+        sb.push(k.clone());
+    }
+    for k in &cjk_reg_keys {
+        if !sb.contains(k) {
+            sb.push(k.clone());
+        }
+    }
+    if let Some(existing) = fonts.families.get(&FontFamily::Proportional).cloned() {
+        for f in existing {
+            if !sb.contains(&f) {
+                sb.push(f);
+            }
+        }
+    }
+    fonts.families.insert(FontFamily::Name("SemiBold".into()), sb);
+
+    // 3. Monospace
+    let mut mono = Vec::new();
+    if has_mono {
+        mono.push("mono_primary".to_owned());
+    }
+    for k in &cjk_reg_keys {
+        mono.push(k.clone());
+    }
+    if !mono.is_empty() {
+        let fam = fonts.families.entry(FontFamily::Monospace).or_default();
+        for (i, k) in mono.iter().enumerate() {
+            fam.insert(i, k.clone());
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+fn configure_apple_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.text_styles = [
+        (
+            TextStyle::Heading,
+            FontId::new(20.0, FontFamily::Name("SemiBold".into())),
+        ),
+        (TextStyle::Body, FontId::new(12.8, FontFamily::Proportional)),
+        (
+            TextStyle::Monospace,
+            FontId::new(11.8, FontFamily::Monospace),
+        ),
+        (
+            TextStyle::Button,
+            FontId::new(12.2, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Small,
+            FontId::new(11.0, FontFamily::Proportional),
+        ),
+    ]
+    .into();
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.slider_width = 195.0;
+    style.spacing.combo_width = 230.0;
+
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = BG_CANVAS;
+    v.window_fill = BG_CARD;
+    v.extreme_bg_color = BG_WELL;
+    v.faint_bg_color = BG_CONTROL;
+    v.widgets.noninteractive.bg_fill = BG_CARD;
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    v.widgets.inactive.bg_fill = BG_CONTROL;
+    v.widgets.inactive.weak_bg_fill = BG_CONTROL;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_HAIRLINE);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    v.widgets.inactive.rounding = Rounding::same(7.0);
+    v.widgets.hovered.bg_fill = BG_CONTROL_HOVER;
+    v.widgets.hovered.weak_bg_fill = BG_CONTROL_HOVER;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
+    v.widgets.hovered.rounding = Rounding::same(7.0);
+    v.widgets.active.bg_fill = ACCENT_BLUE_SOFT;
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_BLUE);
+    v.widgets.active.rounding = Rounding::same(7.0);
+    v.selection.bg_fill = ACCENT_BLUE_SOFT;
+    v.selection.stroke = Stroke::new(1.0_f32, ACCENT_BLUE);
+    style.visuals = v;
+    ctx.set_style(style);
+}
+
+pub fn run_settings_ui() {
+    diag::install_panic_hook();
+
+    let args: Vec<String> = std::env::args().collect();
+    let initial_page = args
+        .iter()
+        .position(|a| a == "--tab")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| NavPage::from_cli_arg(s))
+        .unwrap_or(NavPage::Overview);
+    let initial_search = args
+        .iter()
+        .position(|a| a == "--search")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_default();
+    let cli_lang_override = args
+        .iter()
+        .position(|a| a == "--lang")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| Language::from_cli_str(s));
+    let cli_allow_capture = args.iter().any(|a| a == "--allow-capture");
+
+    let _mutex_guard = unsafe {
+        let name: Vec<u16> = tray::SETTINGS_UI_MUTEX_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let h = CreateMutexW(None, true, PCWSTR(name.as_ptr()));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(handle) = h {
+                let _ = CloseHandle(handle);
+            }
+            let _ = tray::focus_existing_settings_window();
+            return;
+        }
+        h
+    };
+
+    let icon_rgba = brand_icon::render_rgba(IconState::Active, 64);
+    let icon = egui::IconData {
+        rgba: icon_rgba,
+        width: 64,
+        height: 64,
+    };
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([990.0, 690.0])
+            .with_min_inner_size([860.0, 580.0])
+            .with_title(SETTINGS_WINDOW_TITLE)
+            .with_icon(std::sync::Arc::new(icon)),
+        ..Default::default()
+    };
+
+    let _ = eframe::run_native(
+        SETTINGS_WINDOW_TITLE,
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(SettingsApp::new(
+                cc,
+                initial_page,
+                initial_search,
+                cli_allow_capture,
+                cli_lang_override,
+            )))
+        }),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swapping_save_and_record_hotkeys_has_no_false_positive() {
+        let mut saved = AppConfig::default();
+        saved.enable_record_hotkey = true;
+        let mut edited = saved.clone();
+        std::mem::swap(&mut edited.save_hotkey, &mut edited.record_hotkey);
+
+        let mut live = TelemetrySnapshot::default();
+        live.save_hotkey_ok = true;
+        live.record_hotkey_ok = true;
+
+        let res = compute_hotkey_conflicts_with_probe(
+            &edited,
+            &saved,
+            &live,
+            true,
+            ResolvedLang::En,
+            |hk| *hk == saved.save_hotkey || *hk == saved.record_hotkey,
+        );
+        assert!(res.save_warning.is_none(), "unexpected save warn: {:?}", res.save_warning);
+        assert!(res.rec_warning.is_none(), "unexpected rec warn: {:?}", res.rec_warning);
+
+        edited.record_hotkey = edited.save_hotkey.clone();
+        let dup = compute_hotkey_conflicts_with_probe(
+            &edited,
+            &saved,
+            &live,
+            true,
+            ResolvedLang::En,
+            |_| false,
+        );
+        assert!(dup.save_warning.is_some());
+        assert!(dup.rec_warning.is_some());
+    }
+
+    #[test]
+    fn search_index_finds_language_and_compat_across_all_locales() {
+        for lang in [
+            ResolvedLang::Ja,
+            ResolvedLang::En,
+            ResolvedLang::ZhCn,
+            ResolvedLang::Ko,
+        ] {
+            let idx = build_search_index(lang);
+            assert!(idx.iter().any(|e| e.card_key == "adv_lang" && e.keywords.contains("language")));
+            assert!(idx.iter().any(|e| e.card_key == "adv_compat" && e.keywords.contains("faststart")));
+            assert!(idx.iter().any(|e| e.card_key == "capture_compat" && e.keywords.contains("wgc")));
+        }
+    }
+}

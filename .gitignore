@@ -1,0 +1,39 @@
+# Rust / Cargo build outputs
+/target/
+
+# Machine-local Cargo toolchain override (may contain local user paths)
+# Copy .cargo/config.toml.example if building with llvm-mingw instead of default MSVC
+/.cargo/config.toml
+
+# Local binaries, installer outputs & release staging (distribute via GitHub Releases, not Git history)
+/ReplayRS.exe
+/dist/
+/release_stage/
+/release_out/
+*.exe
+*.msi
+*.zip
+*.pdb
+*.tmp*
+
+# Runtime config, exported personal configs, portable mode markers, and diagnostic logs
+config.toml
+ReplayRS_config.toml
+diagnostic.log
+*.log
+portable
+portable.flag
+portable.txt
+ReplayRS.portable
+
+# Personal captures / test outputs
+*.mp4
+*.mkv
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp

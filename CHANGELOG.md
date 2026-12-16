@@ -1,0 +1,30 @@
+# Changelog
+
+All notable changes to **ReplayRS** are documented in this file.
+
+## [2.0.0] - 2026-12-16
+
+Initial public release of **ReplayRS 2.0.0** (evolved from the legacy `AmdReplayRS` prototype into a multi-vendor, multi-language universal Windows instant replay and screen recorder).
+
+### Added
+- **Zero-Copy GPU Capture & Encode Pipeline**
+  - Monitor capture via `DXGI Desktop Duplication` with automatic hybrid-GPU / access-lost fallback to `WGC Monitor`.
+  - Window capture via `Windows Graphics Capture (WGC)` with borderless mode (Build 20348+), dynamic resize tracking, and target re-attach.
+  - Region capture with an interactive multi-monitor, mixed-DPI drag selector overlay and GPU-cropped D3D11 VideoProcessor pipeline.
+  - Hardware HDR → SDR tone mapping (`IDXGIOutput5::DuplicateOutput1` scRGB fp16 / 10-bit PQ & WGC `R16G16B16A16Float` → BT.709 Studio NV12 via `ID3D11VideoContext1`).
+  - Adaptive 8–12 surface NV12 GPU pool synchronized by lock-free `IMFTrackedSample` / `SlotLease` callbacks.
+  - Multi-vendor Media Foundation HW encoders (AMD AMF / NVIDIA NVENC / Intel QSV / Microsoft DX12) supporting AV1, HEVC (H.265), and H.264 (AVC), automatic codec fallback (`AV1 → HEVC → H.264`), and CPU software H.264 fallback.
+- **Zero-Copy RAM Ring Buffer & Zero-Extra-GPU-Cost Live Recording**
+  - `Arc<[u8]>` zero-copy snapshots, O(1) amortized GOP-aligned trimming, O(log N) binary-search slicing, and 0 ops / 0 B idle SSD writes.
+  - `LivePacket` ring tap for manual live recording with zero additional GPU encoding load (auto-unpauses when started from paused state).
+  - 32-bit x86 virtual-memory protection (`768 MB` ring buffer ceiling + `/LARGEADDRESSAWARE`).
+- **WASAPI Audio Pipeline & MP4 Output**
+  - Event-driven WASAPI system loopback + microphone capture at 48 kHz stereo (2048-frame chunks aligned to 2× AAC-LC blocks), `IMMNotificationClient` automatic default-device switching, stateful phase-continuous fallback resampler, and 5.1/7.1 surround-to-stereo downmix.
+  - 1-track Mixed or 2-track Separate AAC-LC (`96 / 128 / 160 / 192 kbps`), independent gain (`0–200%`), and real-time stereo peak VU meters via lock-free shared memory (`Local\ReplayRS_Telemetry_V3`).
+  - Zero-reencode passthrough MP4 muxer (`IMFSinkWriter`) with Web/SNS FastStart (`moov`-before-`mdat` + `stco`/`co64` offset patching), free disk space guard, and per-app subfolder organization.
+- **UI, Acrylic HUD, System Tray, Sound & Distribution**
+  - Isolated `--settings` UI process (`eframe`/`egui` + Win11 DWM dark styling) with Apple HIG Dark Neutral × Fluent Design 2 × Linear Minimal × Bento Grid layout, 7 pages, `Ctrl+K`/`Ctrl+F` multilingual search, live non-disruptive config reload, recent clips viewer, compatibility preflight, config export/import, and 512 KB UTF-8-safe rotating diagnostic log viewer.
+  - Direct2D/DirectWrite Acrylic glassmorphism notification toast + optional `● REC` live pill (`WDA_EXCLUDEFROMCAPTURE` default ON).
+  - Unified procedural 4×4 supersampled SDF obsidian/silver/ruby squircle icon across desktop, titlebar, sidebar, and DPI-aware 3-state system tray (with `TaskbarCreated` recovery, self-heal, and single-click settings).
+  - Synthesized 48 kHz stereo PCM "Velvet Double Tap" chime with volume slider (`0–200%`).
+  - 4-language runtime hot-reload (`Auto` / `JA` / `EN` / `ZH-CN` / `KO`), Portable Mode (`portable.txt`), transparent legacy `AmdReplayRS` config & autostart migration, and universal x64/x86 Inno Setup 6 installer (`ReplayRS-Setup.exe`).

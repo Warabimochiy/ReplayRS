@@ -1,0 +1,37 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in ReplayRS
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Problem Description
+      description: Describe what happened and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open ReplayRS
+        2. Configure ...
+        3. Press hotkey ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: compat_report
+    attributes:
+      label: System Compatibility Report
+      description: Run `ReplayRS.exe --compat-report` (or use Settings → Diagnostics → Copy Compatibility Report) and paste the output below. Remove any personal paths if desired.
+      render: text
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Diagnostic Log Lines
+      description: Paste relevant lines from Settings → Diagnostics → Diagnostic Log (`diagnostic.log`).
+      render: text

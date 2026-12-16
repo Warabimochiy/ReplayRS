@@ -1,0 +1,2375 @@
+use crate::app_detect;
+use crate::brand_icon::{self, IconState};
+use crate::config::{self, AppConfig, CaptureTargetMode, ProcessPriority};
+use crate::devices::{enumerate_capturable_windows, enumerate_monitors, MonitorInfo, WindowInfo};
+use crate::diag;
+use crate::engine::{LiveRecordingHandle, ReplayEngine};
+use crate::i18n::{self, ResolvedLang};
+use crate::muxer::save_snapshot_to_mp4;
+use crate::overlay::{self, LiveRecPillHandle, OverlayTone};
+use crate::region_select::{self, SelectedRegion};
+use crate::sound;
+use crate::telemetry::{SharedTelemetry, TelemetrySnapshot};
+use std::cell::RefCell;
+use std::fs;
+use std::path::PathBuf;
+use std::os::windows::process::CommandExt;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    BOOL, CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenMutexW, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS,
+    NORMAL_PRIORITY_CLASS, SYNCHRONIZATION_SYNCHRONIZE,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
+};
+use windows::Win32::UI::Shell::{
+    ShellExecuteW, Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
+    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowTextW, IsIconic, KillTimer,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, HICON, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    SM_CXSMICON, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY,
+    WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW,
+};
+
+pub const DAEMON_CLASS_NAME: &str = "ReplayRS_DaemonWindowClass";
+pub const SETTINGS_UI_MUTEX_NAME: &str = "Local\\ReplayRS_SettingsUI_SingleInstance";
+
+pub const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+pub const WM_RELOAD_CONFIG: u32 = WM_APP + 10;
+pub const WM_SAVE_REPLAY_IPC: u32 = WM_APP + 11;
+pub const WM_TEST_OVERLAY_IPC: u32 = WM_APP + 12;
+const WM_SAVE_FINISHED: u32 = WM_APP + 13;
+pub const WM_TOGGLE_RECORD_IPC: u32 = WM_APP + 14;
+const WM_REGION_SELECTED: u32 = WM_APP + 15;
+pub const WM_ENSURE_TRAY_ICON: u32 = WM_APP + 16;
+const WM_ENGINE_READY: u32 = WM_APP + 17;
+pub const WM_REDETECT_DEVICES_IPC: u32 = WM_APP + 18;
+pub const WM_TOGGLE_PAUSE_IPC: u32 = WM_APP + 19;
+pub const WM_REFRESH_TELEMETRY: u32 = WM_APP + 20;
+
+const HOTKEY_ID_SAVE: i32 = 1;
+const HOTKEY_ID_RECORD: i32 = 2;
+const TIMER_ID_STATUS: usize = 100;
+const TIMER_ID_TRAY_RETRY: usize = 101;
+
+const CMD_SAVE_REPLAY: u32 = 1001;
+const CMD_TOGGLE_RECORD: u32 = 1002;
+const CMD_TOGGLE_PAUSE: u32 = 1003;
+const CMD_OPEN_LAST_SAVED: u32 = 1004;
+const CMD_OPEN_FOLDER: u32 = 1005;
+const CMD_OPEN_SETTINGS: u32 = 1006;
+const CMD_EXIT: u32 = 1007;
+const CMD_TARGET_SELECT_REGION: u32 = 1020;
+const CMD_TARGET_MON_BASE: u32 = 2000;
+const CMD_TARGET_WIN_BASE: u32 = 3000;
+
+enum SaveOutcome {
+    Ok {
+        path: PathBuf,
+        app_name: String,
+        dur_sec: f64,
+        size_mb: f64,
+        codec_name: String,
+        is_manual: bool,
+    },
+    Err {
+        msg: String,
+        is_manual: bool,
+    },
+}
+
+struct EngineReloadOutcome {
+    result: Result<ReplayEngine, String>,
+    notify_toast: Option<String>,
+    finalized_live_rec: Option<(PathBuf, f64)>,
+}
+
+struct DaemonState {
+    hwnd: HWND,
+    wm_taskbar_created: u32,
+    cfg: AppConfig,
+    telemetry: Option<Arc<SharedTelemetry>>,
+    engine: Option<ReplayEngine>,
+    live_rec: Option<LiveRecordingHandle>,
+    rec_pill: Option<LiveRecPillHandle>,
+    icon_active: HICON,
+    icon_pause: HICON,
+    icon_live_rec: HICON,
+    tray_icon_added: bool,
+    save_hotkey_ok: bool,
+    record_hotkey_ok: bool,
+    is_saving: bool,
+    is_reloading: bool,
+    pending_reload: bool,
+    is_selecting_region: bool,
+    save_worker: Option<JoinHandle<()>>,
+    reload_worker: Option<JoinHandle<()>>,
+    save_mailbox: Arc<Mutex<Option<SaveOutcome>>>,
+    reload_mailbox: Arc<Mutex<Option<EngineReloadOutcome>>>,
+    region_mailbox: Arc<Mutex<Option<Option<SelectedRegion>>>>,
+    last_saved: String,
+    last_status_msg: String,
+    last_tray_tip: String,
+    last_tray_icon_raw: isize,
+    last_click_open: Instant,
+    timer_ticks: u64,
+}
+
+thread_local! {
+    static STATE: RefCell<Option<DaemonState>> = const { RefCell::new(None) };
+}
+
+pub fn notify_daemon_reload() -> bool {
+    post_to_daemon(WM_RELOAD_CONFIG)
+}
+
+#[allow(dead_code)]
+pub fn notify_daemon_save() -> bool {
+    post_to_daemon(WM_SAVE_REPLAY_IPC)
+}
+
+pub fn notify_daemon_test_overlay() -> bool {
+    post_to_daemon(WM_TEST_OVERLAY_IPC)
+}
+
+pub fn notify_daemon_redetect() -> bool {
+    post_to_daemon(WM_REDETECT_DEVICES_IPC)
+}
+
+pub fn notify_daemon_toggle_pause() -> bool {
+    post_to_daemon(WM_TOGGLE_PAUSE_IPC)
+}
+
+pub fn notify_daemon_toggle_record() -> bool {
+    post_to_daemon(WM_TOGGLE_RECORD_IPC)
+}
+
+pub fn notify_daemon_ensure_tray() -> bool {
+    post_to_daemon(WM_ENSURE_TRAY_ICON)
+}
+
+pub fn notify_daemon_refresh_telemetry() -> bool {
+    post_to_daemon(WM_REFRESH_TELEMETRY)
+}
+
+pub fn is_daemon_running() -> bool {
+    unsafe {
+        let cls = to_wide(DAEMON_CLASS_NAME);
+        FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null())
+            .map(|h| !h.0.is_null())
+            .unwrap_or(false)
+    }
+}
+
+/// Detect whether the Settings UI process is open via its named single-instance mutex
+/// (immune to window title collisions or minimized state).
+pub fn is_settings_window_open() -> bool {
+    unsafe {
+        let name = to_wide(SETTINGS_UI_MUTEX_NAME);
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+fn post_to_daemon(msg: u32) -> bool {
+    unsafe {
+        let cls = to_wide(DAEMON_CLASS_NAME);
+        if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
+            if !hwnd.0.is_null() {
+                return PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0)).is_ok();
+            }
+        }
+        false
+    }
+}
+
+pub fn run_daemon() {
+    diag::install_panic_hook();
+
+    unsafe {
+        let mutex_name = to_wide("Local\\ReplayRS_Daemon_SingleInstance");
+        let mutex_handle = CreateMutexW(None, true, PCWSTR(mutex_name.as_ptr()));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(h) = mutex_handle {
+                let _ = CloseHandle(h);
+            }
+            let _ = notify_daemon_ensure_tray();
+            spawn_settings_ui();
+            return;
+        }
+        let _mutex = mutex_handle;
+
+        diag::log_info("daemon", "Starting ReplayRS daemon");
+
+        let hinstance = GetModuleHandleW(None).unwrap_or_default();
+        let cls = to_wide(DAEMON_CLASS_NAME);
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance.into(),
+            lpszClassName: PCWSTR(cls.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let hwnd = match CreateWindowExW(
+            Default::default(),
+            PCWSTR(cls.as_ptr()),
+            PCWSTR(to_wide("ReplayRS_Daemon").as_ptr()),
+            Default::default(),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            hinstance,
+            None,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                diag::log_error("daemon", &format!("CreateWindowExW failed: {}", e));
+                return;
+            }
+        };
+
+        let wm_taskbar_created = RegisterWindowMessageW(PCWSTR(to_wide("TaskbarCreated").as_ptr()));
+        for allowed_msg in [
+            wm_taskbar_created,
+            WM_ENSURE_TRAY_ICON,
+            WM_RELOAD_CONFIG,
+            WM_SAVE_REPLAY_IPC,
+            WM_TEST_OVERLAY_IPC,
+            WM_TOGGLE_RECORD_IPC,
+            WM_REDETECT_DEVICES_IPC,
+            WM_TOGGLE_PAUSE_IPC,
+            WM_REFRESH_TELEMETRY,
+        ] {
+            if allowed_msg != 0 {
+                let _ = ChangeWindowMessageFilterEx(hwnd, allowed_msg, MSGFLT_ALLOW, None);
+            }
+        }
+
+        let (icon_active, icon_pause, icon_live_rec) = build_dpi_tray_icons();
+        let telemetry = SharedTelemetry::create_or_open().map(Arc::new);
+
+        let cfg = config::load_config();
+        config::sync_autostart_migration_if_needed(cfg.auto_start_windows);
+        apply_process_priority(cfg.process_priority);
+        let start_msg = i18n::strings(cfg.resolved_lang()).status_starting.to_string();
+        let mut state = DaemonState {
+            hwnd,
+            wm_taskbar_created,
+            cfg,
+            telemetry,
+            engine: None,
+            live_rec: None,
+            rec_pill: None,
+            icon_active,
+            icon_pause,
+            icon_live_rec,
+            tray_icon_added: false,
+            save_hotkey_ok: true,
+            record_hotkey_ok: true,
+            is_saving: false,
+            is_reloading: false,
+            pending_reload: false,
+            is_selecting_region: false,
+            save_worker: None,
+            reload_worker: None,
+            save_mailbox: Arc::new(Mutex::new(None)),
+            reload_mailbox: Arc::new(Mutex::new(None)),
+            region_mailbox: Arc::new(Mutex::new(None)),
+            last_saved: String::new(),
+            last_status_msg: start_msg,
+            last_tray_tip: String::new(),
+            last_tray_icon_raw: 0,
+            last_click_open: Instant::now() - Duration::from_secs(5),
+            timer_ticks: 0,
+        };
+
+        // Add tray icon immediately (with startup retry timer if Explorer shell is still booting)
+        ensure_tray_icon_added(&mut state);
+        if !state.tray_icon_added {
+            let _ = SetTimer(hwnd, TIMER_ID_TRAY_RETRY, 1500, None);
+        }
+
+        start_engine_sync(&mut state);
+        register_hotkeys(&mut state);
+        sync_tray_icon(&mut state);
+        publish_telemetry(&state);
+
+        let _ = SetTimer(hwnd, TIMER_ID_STATUS, 1000, None);
+
+        STATE.with(|s| *s.borrow_mut() = Some(state));
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let _ = KillTimer(hwnd, TIMER_ID_STATUS);
+        let _ = KillTimer(hwnd, TIMER_ID_TRAY_RETRY);
+
+        shutdown_daemon_state();
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+unsafe fn shutdown_daemon_state() {
+    STATE.with(|s| {
+        if let Ok(mut guard) = s.try_borrow_mut() {
+            if let Some(mut st) = guard.take() {
+                diag::log_info("daemon", "Shutting down ReplayRS daemon cleanly");
+                let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_SAVE);
+                let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_RECORD);
+                remove_tray_icon(st.hwnd);
+
+                if let Some(pill) = st.rec_pill.take() {
+                    pill.stop();
+                }
+                if let Some(rec) = st.live_rec.take() {
+                    let _ = rec.stop();
+                }
+                if let Some(h) = st.save_worker.take() {
+                    let _ = h.join();
+                }
+                if let Some(h) = st.reload_worker.take() {
+                    let _ = h.join();
+                }
+                if let Some(eng) = st.engine.take() {
+                    eng.stop();
+                }
+                if let Some(ref shm) = st.telemetry {
+                    shm.write_snapshot(&TelemetrySnapshot::default());
+                }
+                let _ = DestroyIcon(st.icon_active);
+                let _ = DestroyIcon(st.icon_pause);
+                let _ = DestroyIcon(st.icon_live_rec);
+            }
+        }
+    });
+}
+
+fn query_tray_icon_pixel_size() -> i32 {
+    unsafe {
+        // Query live taskbar monitor DPI via Shell_TrayWnd first (reflects runtime DPI/monitor changes),
+        // falling back to GetDpiForSystem() if taskbar window is temporarily absent during Explorer restart.
+        let tray_dpi = FindWindowW(PCWSTR(to_wide("Shell_TrayWnd").as_ptr()), PCWSTR::null())
+            .ok()
+            .filter(|h| !h.0.is_null())
+            .map(|h| GetDpiForWindow(h))
+            .unwrap_or(0);
+        let dpi = if tray_dpi >= 96 {
+            tray_dpi
+        } else {
+            GetDpiForSystem()
+        };
+        let sz = if dpi >= 96 {
+            GetSystemMetricsForDpi(SM_CXSMICON, dpi)
+        } else {
+            GetSystemMetrics(SM_CXSMICON)
+        };
+        sz.clamp(16, 64)
+    }
+}
+
+unsafe fn build_dpi_tray_icons() -> (HICON, HICON, HICON) {
+    let sz = query_tray_icon_pixel_size();
+    diag::log_info("tray", &format!("Rendering native DPI tray icons at {}x{}px", sz, sz));
+    (
+        brand_icon::create_hicon_for_size(IconState::Active, sz),
+        brand_icon::create_hicon_for_size(IconState::Paused, sz),
+        brand_icon::create_hicon_for_size(IconState::LiveRecording, sz),
+    )
+}
+
+unsafe fn rebuild_tray_icons(st: &mut DaemonState) {
+    let (a, p, r) = build_dpi_tray_icons();
+    let old_a = std::mem::replace(&mut st.icon_active, a);
+    let old_p = std::mem::replace(&mut st.icon_pause, p);
+    let old_r = std::mem::replace(&mut st.icon_live_rec, r);
+    let _ = DestroyIcon(old_a);
+    let _ = DestroyIcon(old_p);
+    let _ = DestroyIcon(old_r);
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // Check dynamic Explorer "TaskbarCreated" broadcast first!
+    let is_taskbar_created = STATE.with(|s| {
+        s.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|st| st.wm_taskbar_created != 0 && msg == st.wm_taskbar_created))
+            .unwrap_or(false)
+    });
+    if is_taskbar_created {
+        diag::log_info("tray", "Received TaskbarCreated (Explorer restart); restoring tray icon");
+        STATE.with(|s| {
+            if let Ok(mut guard) = s.try_borrow_mut() {
+                if let Some(st) = guard.as_mut() {
+                    rebuild_tray_icons(st);
+                    st.tray_icon_added = false;
+                    ensure_tray_icon_added(st);
+                    if !st.tray_icon_added {
+                        let _ = SetTimer(st.hwnd, TIMER_ID_TRAY_RETRY, 1500, None);
+                    }
+                }
+            }
+        });
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_ENSURE_TRAY_ICON => {
+            STATE.with(|s| {
+                if let Ok(mut guard) = s.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        force_recreate_tray_icon(st);
+                        publish_telemetry(st);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_REFRESH_TELEMETRY => {
+            STATE.with(|s| {
+                if let Ok(guard) = s.try_borrow() {
+                    if let Some(st) = guard.as_ref() {
+                        publish_telemetry(st);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            STATE.with(|s| {
+                if let Ok(mut guard) = s.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        rebuild_tray_icons(st);
+                        sync_tray_icon(st);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            diag::log_info("daemon", "WM_DISPLAYCHANGE received; requesting capture re-init");
+            STATE.with(|s| {
+                if let Ok(guard) = s.try_borrow() {
+                    if let Some(st) = guard.as_ref() {
+                        if let Some(ref eng) = st.engine {
+                            eng.request_reinit();
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            let ev = wparam.0 as u32;
+            if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+                diag::log_info("daemon", "System wake from sleep detected; requesting capture/audio re-init");
+                STATE.with(|s| {
+                    if let Ok(mut guard) = s.try_borrow_mut() {
+                        if let Some(st) = guard.as_mut() {
+                            if let Some(ref eng) = st.engine {
+                                eng.request_reinit();
+                            }
+                            sync_tray_icon(st);
+                        }
+                    }
+                });
+            }
+            LRESULT(1)
+        }
+        WM_HOTKEY => {
+            let id = wparam.0 as i32;
+            if id == HOTKEY_ID_SAVE {
+                begin_async_save_replay();
+            } else if id == HOTKEY_ID_RECORD {
+                toggle_live_recording();
+            }
+            LRESULT(0)
+        }
+        WM_RELOAD_CONFIG => {
+            handle_reload_config_ipc();
+            LRESULT(0)
+        }
+        WM_ENGINE_READY => {
+            handle_engine_ready();
+            LRESULT(0)
+        }
+        WM_REDETECT_DEVICES_IPC => {
+            diag::log_info("daemon", "Manual audio/monitor redetect requested from Settings UI");
+            STATE.with(|s| {
+                if let Ok(guard) = s.try_borrow() {
+                    if let Some(st) = guard.as_ref() {
+                        if let Some(ref eng) = st.engine {
+                            eng.request_reinit();
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TOGGLE_PAUSE_IPC => {
+            toggle_pause_state();
+            LRESULT(0)
+        }
+        WM_SAVE_REPLAY_IPC => {
+            begin_async_save_replay();
+            LRESULT(0)
+        }
+        WM_TOGGLE_RECORD_IPC => {
+            toggle_live_recording();
+            LRESULT(0)
+        }
+        WM_TEST_OVERLAY_IPC => {
+            let info = STATE.with(|s| {
+                s.try_borrow().ok().and_then(|g| {
+                    g.as_ref().map(|st| {
+                        (
+                            st.cfg.monitor_index,
+                            st.cfg.overlay_corner,
+                            st.cfg.overlay_duration_ms,
+                            st.cfg.exclude_from_capture,
+                            st.cfg.resolved_lang(),
+                            st.cfg.codec.short_name().to_string(),
+                            st.cfg.replay_duration_sec,
+                        )
+                    })
+                })
+            });
+            if let Some((mon, corner, dur_ms, exclude, lang, codec, sec)) = info {
+                let tr = i18n::strings(lang);
+                overlay::show_overlay_notification(
+                    mon,
+                    corner,
+                    dur_ms,
+                    exclude,
+                    lang,
+                    OverlayTone::Success,
+                    tr.ov_title_replay_saved.to_string(),
+                    format!("{}{}  •  {}  •  {}", sec, tr.unit_sec, tr.ov_preview_label, codec),
+                );
+            }
+            LRESULT(0)
+        }
+        WM_SAVE_FINISHED => {
+            handle_save_finished();
+            LRESULT(0)
+        }
+        WM_REGION_SELECTED => {
+            handle_region_selected();
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_ID_TRAY_RETRY {
+                STATE.with(|s| {
+                    if let Ok(mut guard) = s.try_borrow_mut() {
+                        if let Some(st) = guard.as_mut() {
+                            if !st.tray_icon_added {
+                                ensure_tray_icon_added(st);
+                            }
+                            if st.tray_icon_added {
+                                let _ = KillTimer(st.hwnd, TIMER_ID_TRAY_RETRY);
+                            }
+                        }
+                    }
+                });
+            } else if wparam.0 == TIMER_ID_STATUS {
+                STATE.with(|s| {
+                    if let Ok(mut guard) = s.try_borrow_mut() {
+                        if let Some(st) = guard.as_mut() {
+                            st.timer_ticks = st.timer_ticks.wrapping_add(1);
+                            if is_settings_window_open() {
+                                publish_telemetry(st);
+                            }
+                            let rec_active = st.live_rec.is_some();
+                            if rec_active || !st.tray_icon_added || (st.timer_ticks % 5 == 0) {
+                                let verify_rect = st.timer_ticks % 30 == 0;
+                                sync_tray_icon_checked(st, verify_rect);
+                            }
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_CALLBACK => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            if ev == WM_RBUTTONUP {
+                let monitors = enumerate_monitors();
+                let windows: Vec<WindowInfo> = enumerate_capturable_windows()
+                    .into_iter()
+                    .take(12)
+                    .collect();
+
+                let menu_params = STATE.with(|s| {
+                    s.try_borrow().ok().and_then(|g| {
+                        g.as_ref().map(|st| {
+                            let paused = st.engine.as_ref().map(|e| e.is_paused()).unwrap_or(true);
+                            let rec_elapsed = st.live_rec.as_ref().map(|r| r.started_at.elapsed().as_secs());
+                            let rec_hk = if st.cfg.enable_record_hotkey {
+                                Some(st.cfg.record_hotkey.display_string())
+                            } else {
+                                None
+                            };
+                            let has_last = !st.last_saved.is_empty() && PathBuf::from(&st.last_saved).exists();
+                            (
+                                st.hwnd,
+                                st.cfg.save_hotkey.display_string(),
+                                rec_hk,
+                                rec_elapsed,
+                                paused,
+                                st.is_saving || st.is_reloading,
+                                st.is_selecting_region,
+                                has_last,
+                                st.cfg.clone(),
+                            )
+                        })
+                    })
+                });
+
+                if let Some((
+                    h,
+                    save_hk,
+                    rec_hk,
+                    rec_elapsed,
+                    paused,
+                    busy,
+                    selecting_region,
+                    has_last,
+                    cfg_snap,
+                )) = menu_params
+                {
+                    let cmd = show_context_menu_sync(
+                        h,
+                        &save_hk,
+                        rec_hk.as_deref(),
+                        rec_elapsed,
+                        paused,
+                        busy,
+                        selecting_region,
+                        has_last,
+                        &cfg_snap,
+                        &monitors,
+                        &windows,
+                    );
+                    dispatch_menu_command(cmd, &monitors, &windows);
+                }
+            } else if ev == WM_LBUTTONUP {
+                // Single left-click opens or focuses Settings UI (debounced 450ms against double-click)
+                let should_open = STATE.with(|s| {
+                    s.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut g| {
+                            g.as_mut().map(|st| {
+                                if st.last_click_open.elapsed() >= Duration::from_millis(450) {
+                                    st.last_click_open = Instant::now();
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                        })
+                        .unwrap_or(true)
+                });
+                if should_open {
+                    spawn_settings_ui();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                // Synchronously finalize active MP4s & engine BEFORE returning to Windows shutdown
+                shutdown_daemon_state();
+                PostQuitMessage(0);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn show_context_menu_sync(
+    hwnd: HWND,
+    save_hk: &str,
+    rec_hk: Option<&str>,
+    rec_elapsed: Option<u64>,
+    paused: bool,
+    busy: bool,
+    selecting_region: bool,
+    has_last_saved: bool,
+    cfg: &AppConfig,
+    monitors: &[MonitorInfo],
+    windows: &[WindowInfo],
+) -> u32 {
+    let Ok(menu) = CreatePopupMenu() else {
+        return 0;
+    };
+
+    let lang = cfg.resolved_lang();
+    let tr = i18n::strings(lang);
+
+    let save_lbl = if busy {
+        tr.tray_busy.to_string()
+    } else {
+        i18n::fmt_tray_save(lang, save_hk)
+    };
+
+    let rec_lbl = match (rec_elapsed, rec_hk) {
+        (Some(secs), _) => i18n::fmt_tray_stop_rec(lang, secs),
+        (None, Some(hk)) => i18n::fmt_tray_start_rec_hk(lang, hk),
+        (None, None) => tr.tray_start_rec.to_string(),
+    };
+
+    let save_flags = if busy { MF_STRING | MF_GRAYED } else { MF_STRING };
+    let _ = AppendMenuW(
+        menu,
+        save_flags,
+        CMD_SAVE_REPLAY as usize,
+        PCWSTR(to_wide(&save_lbl).as_ptr()),
+    );
+
+    let rec_flags = if rec_elapsed.is_some() {
+        MF_STRING | MF_CHECKED
+    } else if busy {
+        MF_STRING | MF_GRAYED
+    } else {
+        MF_STRING
+    };
+    let _ = AppendMenuW(
+        menu,
+        rec_flags,
+        CMD_TOGGLE_RECORD as usize,
+        PCWSTR(to_wide(&rec_lbl).as_ptr()),
+    );
+
+    // Preserved user preference: checkmark = paused ONLY
+    let pause_flags = if rec_elapsed.is_some() || busy {
+        MF_STRING | MF_GRAYED
+    } else if paused {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
+    let _ = AppendMenuW(
+        menu,
+        pause_flags,
+        CMD_TOGGLE_PAUSE as usize,
+        PCWSTR(to_wide(tr.tray_pause_buffer).as_ptr()),
+    );
+
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+    if let Ok(target_sub) = CreatePopupMenu() {
+        for (i, m) in monitors.iter().enumerate() {
+            let lbl = i18n::fmt_monitor_full(lang, i + 1, m.width, m.height);
+            let mut flags = MF_STRING;
+            if cfg.capture_target == CaptureTargetMode::Monitor && cfg.monitor_index == m.index {
+                flags |= MF_CHECKED;
+            }
+            if busy {
+                flags |= MF_GRAYED;
+            }
+            let _ = AppendMenuW(
+                target_sub,
+                flags,
+                (CMD_TARGET_MON_BASE as usize) + i,
+                PCWSTR(to_wide(&lbl).as_ptr()),
+            );
+        }
+
+        let reg_lbl = if cfg.capture_target == CaptureTargetMode::Region {
+            format!("{} ({}×{})", tr.tray_drag_region, cfg.region_width, cfg.region_height)
+        } else {
+            tr.tray_drag_region.to_string()
+        };
+        let mut reg_flags = MF_STRING;
+        if cfg.capture_target == CaptureTargetMode::Region {
+            reg_flags |= MF_CHECKED;
+        }
+        if busy || selecting_region {
+            reg_flags |= MF_GRAYED;
+        }
+        let _ = AppendMenuW(
+            target_sub,
+            reg_flags,
+            CMD_TARGET_SELECT_REGION as usize,
+            PCWSTR(to_wide(&reg_lbl).as_ptr()),
+        );
+
+        let _ = AppendMenuW(target_sub, MF_SEPARATOR, 0, PCWSTR::null());
+
+        if windows.is_empty() {
+            let _ = AppendMenuW(
+                target_sub,
+                MF_STRING | MF_GRAYED,
+                0,
+                PCWSTR(to_wide(tr.tray_no_windows).as_ptr()),
+            );
+        } else {
+            for (i, w) in windows.iter().enumerate() {
+                let lbl = i18n::fmt_window_item(lang, &w.menu_label());
+                let is_cur = cfg.capture_target == CaptureTargetMode::Window
+                    && ((cfg.target_window_hwnd != 0 && cfg.target_window_hwnd == w.hwnd)
+                        || (!cfg.target_window_exe.is_empty()
+                            && cfg.target_window_exe.eq_ignore_ascii_case(&w.exe_stem)
+                            && cfg.target_window_title == w.title));
+                let mut flags = MF_STRING;
+                if is_cur {
+                    flags |= MF_CHECKED;
+                }
+                if busy {
+                    flags |= MF_GRAYED;
+                }
+                let _ = AppendMenuW(
+                    target_sub,
+                    flags,
+                    (CMD_TARGET_WIN_BASE as usize) + i,
+                    PCWSTR(to_wide(&lbl).as_ptr()),
+                );
+            }
+        }
+
+        let target_title = i18n::fmt_tray_target_menu(lang, &target_short_summary(cfg, lang));
+        let _ = AppendMenuW(
+            menu,
+            MF_POPUP,
+            target_sub.0 as usize,
+            PCWSTR(to_wide(&target_title).as_ptr()),
+        );
+    }
+
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+    let last_flags = if has_last_saved {
+        MF_STRING
+    } else {
+        MF_STRING | MF_GRAYED
+    };
+    let _ = AppendMenuW(
+        menu,
+        last_flags,
+        CMD_OPEN_LAST_SAVED as usize,
+        PCWSTR(to_wide(tr.tray_open_last).as_ptr()),
+    );
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        CMD_OPEN_FOLDER as usize,
+        PCWSTR(to_wide(tr.tray_open_folder).as_ptr()),
+    );
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        CMD_OPEN_SETTINGS as usize,
+        PCWSTR(to_wide(tr.tray_settings).as_ptr()),
+    );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        CMD_EXIT as usize,
+        PCWSTR(to_wide(tr.tray_exit).as_ptr()),
+    );
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let chosen = TrackPopupMenu(
+        menu,
+        TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    );
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+    let _ = DestroyMenu(menu);
+    chosen.0 as u32
+}
+
+unsafe fn dispatch_menu_command(cmd: u32, monitors: &[MonitorInfo], windows: &[WindowInfo]) {
+    if cmd >= CMD_TARGET_MON_BASE && cmd < CMD_TARGET_MON_BASE + (monitors.len() as u32) {
+        let idx = (cmd - CMD_TARGET_MON_BASE) as usize;
+        if let Some(m) = monitors.get(idx) {
+            let mut new_cfg = config::load_config();
+            new_cfg.capture_target = CaptureTargetMode::Monitor;
+            new_cfg.monitor_index = m.index;
+            new_cfg.sanitize();
+            let lang = new_cfg.resolved_lang();
+            let _ = config::save_config(&new_cfg);
+            begin_async_reload(
+                Some(new_cfg),
+                Some(i18n::fmt_monitor_full(lang, m.index + 1, m.width, m.height)),
+            );
+        }
+        return;
+    }
+
+    if cmd >= CMD_TARGET_WIN_BASE && cmd < CMD_TARGET_WIN_BASE + (windows.len() as u32) {
+        let idx = (cmd - CMD_TARGET_WIN_BASE) as usize;
+        if let Some(w) = windows.get(idx) {
+            let mut new_cfg = config::load_config();
+            new_cfg.capture_target = CaptureTargetMode::Window;
+            new_cfg.target_window_hwnd = w.hwnd;
+            new_cfg.target_window_exe = w.exe_stem.clone();
+            new_cfg.target_window_title = w.title.clone();
+            new_cfg.sanitize();
+            let lang = new_cfg.resolved_lang();
+            let _ = config::save_config(&new_cfg);
+            begin_async_reload(Some(new_cfg), Some(i18n::fmt_window_item(lang, &w.menu_label())));
+        }
+        return;
+    }
+
+    match cmd {
+        CMD_TARGET_SELECT_REGION => begin_async_region_select(),
+        CMD_SAVE_REPLAY => begin_async_save_replay(),
+        CMD_TOGGLE_RECORD => toggle_live_recording(),
+        CMD_TOGGLE_PAUSE => toggle_pause_state(),
+        CMD_OPEN_LAST_SAVED => {
+            let path = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.last_saved.clone()))
+            });
+            if let Some(p) = path {
+                if !p.is_empty() && PathBuf::from(&p).exists() {
+                    open_path(&p);
+                }
+            }
+        }
+        CMD_OPEN_FOLDER => {
+            let dir = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.cfg.output_dir.clone()))
+            });
+            if let Some(d) = dir {
+                open_folder(&d);
+            }
+        }
+        CMD_OPEN_SETTINGS => spawn_settings_ui(),
+        CMD_EXIT => PostQuitMessage(0),
+        _ => {}
+    }
+}
+
+unsafe fn toggle_pause_state() {
+    STATE.with(|s| {
+        if let Ok(mut guard) = s.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                if st.live_rec.is_some() || st.is_reloading {
+                    return;
+                }
+                if let Some(ref eng) = st.engine {
+                    let lang = st.cfg.resolved_lang();
+                    let tr = i18n::strings(lang);
+                    let new_pause = !eng.is_paused();
+                    eng.set_paused(new_pause);
+                    st.last_status_msg = if new_pause {
+                        tr.status_paused.to_string()
+                    } else {
+                        let pipe_codec = eng.pipeline_info().codec_label;
+                        let codec_str = if pipe_codec.is_empty() {
+                            st.cfg.codec.short_name().to_string()
+                        } else {
+                            pipe_codec
+                        };
+                        format!(
+                            "{} ({} {}fps {}Mbps)",
+                            tr.status_running,
+                            codec_str,
+                            st.cfg.fps,
+                            st.cfg.video_bitrate_mbps
+                        )
+                    };
+                }
+                publish_telemetry(st);
+                sync_tray_icon(st);
+            }
+        }
+    });
+}
+
+fn apply_process_priority(prio: ProcessPriority) {
+    unsafe {
+        let cls = match prio {
+            ProcessPriority::AboveNormal => ABOVE_NORMAL_PRIORITY_CLASS,
+            ProcessPriority::Normal => NORMAL_PRIORITY_CLASS,
+        };
+        let _ = SetPriorityClass(GetCurrentProcess(), cls);
+    }
+}
+
+/// Apply lightweight config changes (language, hotkeys, overlay, sound, output dir, FastStart, priority)
+/// immediately WITHOUT restarting the capture engine or clearing the RAM replay buffer!
+unsafe fn handle_reload_config_ipc() {
+    let new_cfg = config::load_config();
+    let need_restart = STATE.with(|s| {
+        let Ok(mut guard) = s.try_borrow_mut() else {
+            return true;
+        };
+        let Some(st) = guard.as_mut() else {
+            return true;
+        };
+        if st.engine.is_none() || st.is_reloading || st.cfg.requires_engine_restart(&new_cfg) {
+            return true;
+        }
+        let hotkeys_changed = st.cfg.save_hotkey != new_cfg.save_hotkey
+            || st.cfg.enable_record_hotkey != new_cfg.enable_record_hotkey
+            || st.cfg.record_hotkey != new_cfg.record_hotkey;
+        let prio_changed = st.cfg.process_priority != new_cfg.process_priority;
+        let pill_changed = st.cfg.show_live_rec_pill != new_cfg.show_live_rec_pill
+            || st.cfg.overlay_corner != new_cfg.overlay_corner
+            || st.cfg.exclude_from_capture != new_cfg.exclude_from_capture
+            || st.cfg.monitor_index != new_cfg.monitor_index;
+        st.cfg = new_cfg.clone();
+        if hotkeys_changed {
+            register_hotkeys(st);
+        }
+        if prio_changed {
+            apply_process_priority(st.cfg.process_priority);
+        }
+        if pill_changed && st.live_rec.is_some() {
+            if let Some(old_pill) = st.rec_pill.take() {
+                old_pill.stop();
+            }
+            if st.cfg.show_live_rec_pill {
+                st.rec_pill = LiveRecPillHandle::start(
+                    st.cfg.monitor_index,
+                    st.cfg.overlay_corner,
+                    st.cfg.exclude_from_capture,
+                );
+            }
+        }
+        // Refresh status message in the newly active language
+        let lang = st.cfg.resolved_lang();
+        let tr = i18n::strings(lang);
+        if let Some(ref rec) = st.live_rec {
+            st.last_status_msg = format!("{} ({})", tr.status_live_rec, rec.app_name);
+        } else if let Some(ref eng) = st.engine {
+            if eng.is_paused() {
+                st.last_status_msg = tr.status_paused.to_string();
+            } else {
+                let pipe_codec = eng.pipeline_info().codec_label;
+                let codec_str = if pipe_codec.is_empty() {
+                    st.cfg.codec.short_name().to_string()
+                } else {
+                    pipe_codec
+                };
+                st.last_status_msg = format!(
+                    "{} ({} {}fps {}Mbps)",
+                    tr.status_running, codec_str, st.cfg.fps, st.cfg.video_bitrate_mbps
+                );
+            }
+        }
+        st.last_tray_tip.clear();
+        publish_telemetry(st);
+        sync_tray_icon(st);
+        diag::log_info("daemon", "Applied lightweight config live (replay buffer preserved)");
+        false
+    });
+
+    if need_restart {
+        begin_async_reload(Some(new_cfg), None);
+    }
+}
+
+/// Async engine reload off `wnd_proc` so the tray menu and message loop stay 100% responsive.
+unsafe fn begin_async_reload(explicit_cfg: Option<AppConfig>, notify_toast: Option<String>) {
+    let job = STATE.with(|s| {
+        let Ok(mut guard) = s.try_borrow_mut() else {
+            return None;
+        };
+        let st = guard.as_mut()?;
+        if st.is_reloading {
+            st.pending_reload = true;
+            return None;
+        }
+        if let Some(h) = st.reload_worker.take() {
+            let _ = h.join();
+        }
+        st.is_reloading = true;
+        st.pending_reload = false;
+        let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_SAVE);
+        let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_RECORD);
+
+        st.cfg = explicit_cfg.unwrap_or_else(config::load_config);
+        apply_process_priority(st.cfg.process_priority);
+        register_hotkeys(st);
+        st.last_status_msg = i18n::strings(st.cfg.resolved_lang()).status_applying.to_string();
+
+        let old_pill = st.rec_pill.take();
+        let old_rec = st.live_rec.take();
+        let old_eng = st.engine.take();
+        publish_telemetry(st);
+        sync_tray_icon(st);
+
+        Some((
+            st.hwnd.0 as usize,
+            st.cfg.clone(),
+            st.telemetry.clone(),
+            st.reload_mailbox.clone(),
+            old_pill,
+            old_rec,
+            old_eng,
+        ))
+    });
+
+    if let Some((hwnd_raw, cfg, telemetry, mailbox, old_pill, old_rec, old_eng)) = job {
+        let handle = thread::Builder::new()
+            .name("engine_reload".to_string())
+            .spawn(move || {
+                if let Some(pill) = old_pill {
+                    pill.stop();
+                }
+                let finalized_live_rec = if let Some(rec) = old_rec {
+                    match rec.stop() {
+                        Ok((p, dur)) => {
+                            diag::log_info(
+                                "save",
+                                &format!(
+                                    "Finalized active live recording before reload: {} ({:.1}s)",
+                                    p.display(),
+                                    dur
+                                ),
+                            );
+                            Some((p, dur))
+                        }
+                        Err(e) => {
+                            diag::log_warn(
+                                "save",
+                                &format!("Active live recording finalize on reload failed: {}", e),
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(eng) = old_eng {
+                    eng.stop();
+                }
+                let result = ReplayEngine::start(cfg, telemetry);
+                if let Ok(mut mb) = mailbox.lock() {
+                    *mb = Some(EngineReloadOutcome {
+                        result,
+                        notify_toast,
+                        finalized_live_rec,
+                    });
+                }
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_ENGINE_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            })
+            .ok();
+
+        STATE.with(|s| {
+            if let Ok(mut guard) = s.try_borrow_mut() {
+                if let Some(st) = guard.as_mut() {
+                    if handle.is_some() {
+                        st.reload_worker = handle;
+                    } else {
+                        st.is_reloading = false;
+                        st.last_status_msg =
+                            i18n::strings(st.cfg.resolved_lang()).err_reload_thread.to_string();
+                        publish_telemetry(st);
+                    }
+                }
+            }
+        });
+    }
+}
+
+unsafe fn handle_engine_ready() {
+    let mut trigger_pending = false;
+    let toast_info = STATE.with(|s| {
+        let Ok(mut guard) = s.try_borrow_mut() else {
+            return None;
+        };
+        let st = guard.as_mut()?;
+        st.is_reloading = false;
+        if let Some(h) = st.reload_worker.take() {
+            let _ = h.join();
+        }
+        trigger_pending = st.pending_reload;
+        st.pending_reload = false;
+
+        let outcome = st.reload_mailbox.lock().ok()?.take()?;
+        if let Some((saved_path, _dur)) = outcome.finalized_live_rec {
+            st.last_saved = saved_path.to_string_lossy().to_string();
+        }
+        let lang = st.cfg.resolved_lang();
+        let tr = i18n::strings(lang);
+        let res_toast = match outcome.result {
+            Ok(eng) => {
+                let pipe = eng.pipeline_info();
+                st.last_status_msg = if eng.is_paused() {
+                    tr.status_paused.to_string()
+                } else {
+                    format!(
+                        "{} ({} {}fps {}Mbps)",
+                        tr.status_running,
+                        pipe.codec_label,
+                        st.cfg.fps,
+                        st.cfg.video_bitrate_mbps
+                    )
+                };
+                st.engine = Some(eng);
+                outcome.notify_toast.map(|sub| {
+                    (
+                        OverlayTone::Info,
+                        tr.ov_title_target_changed.to_string(),
+                        sub,
+                        st.cfg.show_save_overlay,
+                        st.cfg.monitor_index,
+                        st.cfg.overlay_corner,
+                        st.cfg.overlay_duration_ms.min(2200),
+                        st.cfg.exclude_from_capture,
+                        lang,
+                    )
+                })
+            }
+            Err(e) => {
+                st.last_status_msg = format!("Init error: {}", e);
+                Some((
+                    OverlayTone::Error,
+                    tr.ov_title_engine_failed.to_string(),
+                    e,
+                    st.cfg.show_save_overlay,
+                    st.cfg.monitor_index,
+                    st.cfg.overlay_corner,
+                    st.cfg.overlay_duration_ms,
+                    st.cfg.exclude_from_capture,
+                    lang,
+                ))
+            }
+        };
+
+        publish_telemetry(st);
+        sync_tray_icon(st);
+        res_toast
+    });
+
+    if let Some((tone, title, sub, show_ov, mon, corner, dur_ms, exclude, lang)) = toast_info {
+        if show_ov {
+            overlay::show_overlay_notification(mon, corner, dur_ms, exclude, lang, tone, title, sub);
+        }
+    }
+
+    if trigger_pending {
+        begin_async_reload(None, None);
+    }
+}
+
+fn toggle_live_recording() {
+    enum RecAction {
+        Started {
+            app: String,
+            stop_hint: String,
+            mon: usize,
+            corner: config::OverlayCorner,
+            dur_ms: u32,
+            exclude: bool,
+            show_ov: bool,
+            play_sound: bool,
+            sound_vol: f32,
+            lang: ResolvedLang,
+        },
+        Stopping {
+            hwnd_raw: usize,
+            handle: LiveRecordingHandle,
+            codec_name: String,
+            mailbox: Arc<Mutex<Option<SaveOutcome>>>,
+        },
+        Error {
+            msg: String,
+            mon: usize,
+            corner: config::OverlayCorner,
+            dur_ms: u32,
+            exclude: bool,
+            show_ov: bool,
+            play_sound: bool,
+            sound_vol: f32,
+            lang: ResolvedLang,
+        },
+        None,
+    }
+
+    let detected_app = app_detect::detect_foreground_app_name();
+
+    let action = STATE.with(|s| {
+        let Ok(mut guard) = s.try_borrow_mut() else {
+            return RecAction::None;
+        };
+        let Some(st) = guard.as_mut() else {
+            return RecAction::None;
+        };
+        let lang = st.cfg.resolved_lang();
+        let tr = i18n::strings(lang);
+
+        if let Some(handle) = st.live_rec.take() {
+            if let Some(pill) = st.rec_pill.take() {
+                pill.stop();
+            }
+            st.is_saving = true;
+            st.last_status_msg = tr.tray_busy.to_string();
+            publish_telemetry(st);
+            unsafe {
+                sync_tray_icon(st);
+            }
+            let active_codec = st
+                .engine
+                .as_ref()
+                .map(|e| e.pipeline_info().codec_label)
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| st.cfg.codec.short_name().to_string());
+            return RecAction::Stopping {
+                hwnd_raw: st.hwnd.0 as usize,
+                handle,
+                codec_name: active_codec,
+                mailbox: st.save_mailbox.clone(),
+            };
+        }
+
+        if st.is_saving || st.is_reloading {
+            return RecAction::None;
+        }
+
+        let Some(ref eng) = st.engine else {
+            return RecAction::Error {
+                msg: tr.err_engine_not_running.to_string(),
+                mon: st.cfg.monitor_index,
+                corner: st.cfg.overlay_corner,
+                dur_ms: st.cfg.overlay_duration_ms,
+                exclude: st.cfg.exclude_from_capture,
+                show_ov: st.cfg.show_save_overlay,
+                play_sound: st.cfg.play_save_sound,
+                sound_vol: st.cfg.save_sound_volume,
+                lang,
+            };
+        };
+
+        let target_app = if st.cfg.capture_target == CaptureTargetMode::Window {
+            eng.target_app_name().unwrap_or_else(|| detected_app.clone())
+        } else {
+            detected_app.clone()
+        };
+
+        match eng.start_live_recording(
+            target_app.clone(),
+            st.cfg.output_dir.clone(),
+            st.cfg.organize_by_app,
+            st.cfg.mp4_faststart,
+            lang,
+        ) {
+            Ok(handle) => {
+                st.live_rec = Some(handle);
+                if st.cfg.show_live_rec_pill {
+                    st.rec_pill = LiveRecPillHandle::start(
+                        st.cfg.monitor_index,
+                        st.cfg.overlay_corner,
+                        st.cfg.exclude_from_capture,
+                    );
+                }
+                st.last_status_msg = format!("{} ({})", tr.status_live_rec, target_app);
+                publish_telemetry(st);
+                unsafe {
+                    sync_tray_icon(st);
+                }
+                let stop_hint = if st.cfg.enable_record_hotkey {
+                    i18n::fmt_stop_hint_hk(lang, &st.cfg.record_hotkey.display_string())
+                } else {
+                    tr.ov_stop_from_tray.to_string()
+                };
+                RecAction::Started {
+                    app: target_app,
+                    stop_hint,
+                    mon: st.cfg.monitor_index,
+                    corner: st.cfg.overlay_corner,
+                    dur_ms: st.cfg.overlay_duration_ms.min(2000),
+                    exclude: st.cfg.exclude_from_capture,
+                    show_ov: st.cfg.show_save_overlay,
+                    play_sound: st.cfg.play_save_sound,
+                    sound_vol: st.cfg.save_sound_volume,
+                    lang,
+                }
+            }
+            Err(e) => RecAction::Error {
+                msg: e,
+                mon: st.cfg.monitor_index,
+                corner: st.cfg.overlay_corner,
+                dur_ms: st.cfg.overlay_duration_ms,
+                exclude: st.cfg.exclude_from_capture,
+                show_ov: st.cfg.show_save_overlay,
+                play_sound: st.cfg.play_save_sound,
+                sound_vol: st.cfg.save_sound_volume,
+                lang,
+            },
+        }
+    });
+
+    match action {
+        RecAction::Started {
+            app,
+            stop_hint,
+            mon,
+            corner,
+            dur_ms,
+            exclude,
+            show_ov,
+            play_sound,
+            sound_vol,
+            lang,
+        } => {
+            if play_sound {
+                sound::play_rec_start_chime(sound_vol);
+            }
+            if show_ov {
+                overlay::show_overlay_notification(
+                    mon,
+                    corner,
+                    dur_ms,
+                    exclude,
+                    lang,
+                    OverlayTone::Recording,
+                    i18n::strings(lang).ov_title_rec_started.to_string(),
+                    format!("{}  •  {}", app, stop_hint),
+                );
+            }
+        }
+        RecAction::Stopping {
+            hwnd_raw,
+            handle,
+            codec_name,
+            mailbox,
+        } => {
+            let app_name = handle.app_name.clone();
+            let worker = thread::Builder::new()
+                .name("mp4_live_finalize".to_string())
+                .spawn(move || {
+                    let outcome = match handle.stop() {
+                        Ok((path, dur_sec)) => {
+                            let size_mb = fs::metadata(&path)
+                                .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+                                .unwrap_or(0.0);
+                            SaveOutcome::Ok {
+                                path,
+                                app_name,
+                                dur_sec,
+                                size_mb,
+                                codec_name,
+                                is_manual: true,
+                            }
+                        }
+                        Err(msg) => SaveOutcome::Err {
+                            msg,
+                            is_manual: true,
+                        },
+                    };
+                    if let Ok(mut mb) = mailbox.lock() {
+                        *mb = Some(outcome);
+                    }
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut _),
+                            WM_SAVE_FINISHED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                })
+                .ok();
+            STATE.with(|s| {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
+                        if worker.is_some() {
+                            if let Some(prev) = st.save_worker.replace_if_some(worker) {
+                                let _ = prev.join();
+                            }
+                        } else {
+                            st.is_saving = false;
+                        }
+                    }
+                }
+            });
+        }
+        RecAction::Error {
+            msg,
+            mon,
+            corner,
+            dur_ms,
+            exclude,
+            show_ov,
+            play_sound,
+            sound_vol,
+            lang,
+        } => {
+            if play_sound {
+                sound::play_error_chime(sound_vol);
+            }
+            if show_ov {
+                overlay::show_overlay_notification(
+                    mon,
+                    corner,
+                    dur_ms,
+                    exclude,
+                    lang,
+                    OverlayTone::Error,
+                    i18n::strings(lang).ov_title_rec_start_failed.to_string(),
+                    msg,
+                );
+            }
+        }
+        RecAction::None => {}
+    }
+}
+
+trait OptionReplaceExt<T> {
+    fn replace_if_some(&mut self, val: Option<T>) -> Option<T>;
+}
+impl<T> OptionReplaceExt<T> for Option<T> {
+    fn replace_if_some(&mut self, val: Option<T>) -> Option<T> {
+        match val {
+            Some(v) => self.replace(v),
+            None => None,
+        }
+    }
+}
+
+fn begin_async_save_replay() {
+    let detected_app = app_detect::detect_foreground_app_name();
+
+    let job = STATE.with(|s| {
+        let Ok(mut guard) = s.try_borrow_mut() else {
+            return Err(None);
+        };
+        let Some(st) = guard.as_mut() else {
+            return Err(None);
+        };
+        if st.is_saving || st.is_reloading {
+            return Err(None);
+        }
+        let lang = st.cfg.resolved_lang();
+        let tr = i18n::strings(lang);
+        let Some(ref eng) = st.engine else {
+            return Err(Some((
+                st.cfg.monitor_index,
+                st.cfg.overlay_corner,
+                st.cfg.overlay_duration_ms,
+                st.cfg.exclude_from_capture,
+                st.cfg.show_save_overlay,
+                st.cfg.play_save_sound,
+                st.cfg.save_sound_volume,
+                lang,
+                tr.err_engine_not_running.to_string(),
+            )));
+        };
+
+        let save_app = if st.cfg.capture_target == CaptureTargetMode::Window {
+            eng.target_app_name().unwrap_or_else(|| detected_app.clone())
+        } else {
+            detected_app.clone()
+        };
+
+        match eng.take_snapshot(lang) {
+            Ok((snapshot, dur_sec)) => {
+                st.is_saving = true;
+                st.last_status_msg = format!("{} ({})...", tr.tray_busy, save_app);
+                publish_telemetry(st);
+                let active_codec = eng.pipeline_info().codec_label;
+                let codec_name = if active_codec.is_empty() {
+                    st.cfg.codec.short_name().to_string()
+                } else {
+                    active_codec
+                };
+                Ok((
+                    st.hwnd.0 as usize,
+                    snapshot,
+                    dur_sec,
+                    st.cfg.output_dir.clone(),
+                    st.cfg.filename_prefix.clone(),
+                    st.cfg.organize_by_app,
+                    st.cfg.mp4_faststart,
+                    lang,
+                    save_app,
+                    codec_name,
+                    st.save_mailbox.clone(),
+                ))
+            }
+            Err(e) => {
+                st.last_status_msg = format!("Save error: {}", e);
+                publish_telemetry(st);
+                Err(Some((
+                    st.cfg.monitor_index,
+                    st.cfg.overlay_corner,
+                    st.cfg.overlay_duration_ms,
+                    st.cfg.exclude_from_capture,
+                    st.cfg.show_save_overlay,
+                    st.cfg.play_save_sound,
+                    st.cfg.save_sound_volume,
+                    lang,
+                    e,
+                )))
+            }
+        }
+    });
+
+    match job {
+        Ok((
+            hwnd_raw,
+            snapshot,
+            dur_sec,
+            out_dir,
+            prefix,
+            organize_by_app,
+            faststart,
+            lang,
+            app_name,
+            codec_name,
+            mailbox,
+        )) => {
+            let worker = thread::Builder::new()
+                .name("mp4_saver".to_string())
+                .spawn(move || {
+                    let sub = if organize_by_app {
+                        Some(app_name.as_str())
+                    } else {
+                        None
+                    };
+                    let outcome = match save_snapshot_to_mp4(
+                        &snapshot,
+                        &out_dir,
+                        &prefix,
+                        sub,
+                        faststart,
+                        lang,
+                    ) {
+                        Ok(path) => {
+                            let size_mb = fs::metadata(&path)
+                                .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+                                .unwrap_or(0.0);
+                            SaveOutcome::Ok {
+                                path,
+                                app_name,
+                                dur_sec,
+                                size_mb,
+                                codec_name,
+                                is_manual: false,
+                            }
+                        }
+                        Err(msg) => SaveOutcome::Err {
+                            msg,
+                            is_manual: false,
+                        },
+                    };
+                    if let Ok(mut mb) = mailbox.lock() {
+                        *mb = Some(outcome);
+                    }
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut _),
+                            WM_SAVE_FINISHED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                })
+                .ok();
+            STATE.with(|s| {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
+                        if worker.is_some() {
+                            if let Some(prev) = st.save_worker.replace_if_some(worker) {
+                                let _ = prev.join();
+                            }
+                        } else {
+                            st.is_saving = false;
+                        }
+                    }
+                }
+            });
+        }
+        Err(Some((mon, corner, dur_ms, exclude, show_ov, play_sound, sound_vol, lang, err_msg))) => {
+            if play_sound {
+                sound::play_error_chime(sound_vol);
+            }
+            if show_ov {
+                overlay::show_overlay_notification(
+                    mon,
+                    corner,
+                    dur_ms,
+                    exclude,
+                    lang,
+                    OverlayTone::Error,
+                    i18n::strings(lang).ov_title_replay_failed.to_string(),
+                    err_msg,
+                );
+            }
+        }
+        Err(None) => {}
+    }
+}
+
+unsafe fn handle_save_finished() {
+    let ui_action = STATE.with(|s| {
+        let Ok(mut guard) = s.try_borrow_mut() else {
+            return None;
+        };
+        let st = guard.as_mut()?;
+        st.is_saving = false;
+        if let Some(h) = st.save_worker.take() {
+            let _ = h.join();
+        }
+        let outcome = st.save_mailbox.lock().ok()?.take()?;
+
+        let lang = st.cfg.resolved_lang();
+        let tr = i18n::strings(lang);
+        match outcome {
+            SaveOutcome::Ok {
+                path,
+                app_name,
+                dur_sec,
+                size_mb,
+                codec_name,
+                is_manual,
+            } => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                st.last_saved = path.to_string_lossy().to_string();
+                let subtitle = if st.cfg.organize_by_app {
+                    format!("{}  •  {:.1}{}  •  {:.1} MB", app_name, dur_sec, tr.unit_sec, size_mb)
+                } else {
+                    format!("{:.1}{}  •  {:.1} MB  •  {}", dur_sec, tr.unit_sec, size_mb, codec_name)
+                };
+                let title = if is_manual {
+                    tr.ov_title_rec_saved.to_string()
+                } else {
+                    tr.ov_title_replay_saved.to_string()
+                };
+                st.last_status_msg = if st.cfg.organize_by_app {
+                    format!(
+                        "Saved: {}\\{} ({:.1}s / {:.1} MB)",
+                        app_name, name, dur_sec, size_mb
+                    )
+                } else {
+                    format!("Saved: {} ({:.1}s / {:.1} MB)", name, dur_sec, size_mb)
+                };
+                diag::log_info("save", &st.last_status_msg);
+                publish_telemetry(st);
+                sync_tray_icon(st);
+
+                Some((
+                    OverlayTone::Success,
+                    title,
+                    subtitle,
+                    st.cfg.show_save_overlay,
+                    st.cfg.play_save_sound,
+                    st.cfg.save_sound_volume,
+                    st.cfg.monitor_index,
+                    st.cfg.overlay_corner,
+                    st.cfg.overlay_duration_ms,
+                    st.cfg.exclude_from_capture,
+                    lang,
+                ))
+            }
+            SaveOutcome::Err { msg, is_manual } => {
+                st.last_status_msg = format!("Save failed: {}", msg);
+                diag::log_error("save", &st.last_status_msg);
+                publish_telemetry(st);
+                sync_tray_icon(st);
+                let title = if is_manual {
+                    tr.ov_title_rec_failed.to_string()
+                } else {
+                    tr.ov_title_replay_failed.to_string()
+                };
+                Some((
+                    OverlayTone::Error,
+                    title,
+                    msg,
+                    st.cfg.show_save_overlay,
+                    st.cfg.play_save_sound,
+                    st.cfg.save_sound_volume,
+                    st.cfg.monitor_index,
+                    st.cfg.overlay_corner,
+                    st.cfg.overlay_duration_ms,
+                    st.cfg.exclude_from_capture,
+                    lang,
+                ))
+            }
+        }
+    });
+
+    if let Some((tone, title, subtitle, show_ov, play_sound, sound_vol, mon, corner, dur_ms, exclude, lang)) =
+        ui_action
+    {
+        if play_sound {
+            if tone == OverlayTone::Error {
+                sound::play_error_chime(sound_vol);
+            } else {
+                sound::play_save_chime(sound_vol);
+            }
+        }
+        if show_ov {
+            overlay::show_overlay_notification(
+                mon,
+                corner,
+                dur_ms,
+                exclude,
+                lang,
+                tone,
+                title,
+                subtitle,
+            );
+        }
+    }
+}
+
+fn start_engine_sync(st: &mut DaemonState) {
+    if let Some(pill) = st.rec_pill.take() {
+        pill.stop();
+    }
+    if let Some(rec) = st.live_rec.take() {
+        let _ = rec.stop();
+    }
+    if let Some(eng) = st.engine.take() {
+        eng.stop();
+    }
+    let lang = st.cfg.resolved_lang();
+    let tr = i18n::strings(lang);
+    match ReplayEngine::start(st.cfg.clone(), st.telemetry.clone()) {
+        Ok(eng) => {
+            let pipe = eng.pipeline_info();
+            st.last_status_msg = if eng.is_paused() {
+                tr.status_paused.to_string()
+            } else {
+                format!(
+                    "{} ({} {}fps {}Mbps)",
+                    tr.status_running,
+                    pipe.codec_label,
+                    st.cfg.fps,
+                    st.cfg.video_bitrate_mbps
+                )
+            };
+            st.engine = Some(eng);
+        }
+        Err(e) => {
+            st.last_status_msg = format!("Init error: {}", e);
+            if st.cfg.show_save_overlay {
+                overlay::show_overlay_notification(
+                    st.cfg.monitor_index,
+                    st.cfg.overlay_corner,
+                    st.cfg.overlay_duration_ms,
+                    st.cfg.exclude_from_capture,
+                    lang,
+                    OverlayTone::Error,
+                    tr.ov_title_engine_failed.to_string(),
+                    e,
+                );
+            }
+        }
+    }
+}
+
+fn register_hotkeys(st: &mut DaemonState) {
+    unsafe {
+        let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_SAVE);
+        let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_RECORD);
+
+        let save_mods = HOT_KEY_MODIFIERS(st.cfg.save_hotkey.modifiers_win32());
+        st.save_hotkey_ok =
+            RegisterHotKey(st.hwnd, HOTKEY_ID_SAVE, save_mods, st.cfg.save_hotkey.vk_code).is_ok();
+        if !st.save_hotkey_ok {
+            diag::log_warn(
+                "hotkey",
+                &format!(
+                    "Save hotkey conflict: {} could not be registered",
+                    st.cfg.save_hotkey.display_string()
+                ),
+            );
+        }
+
+        if st.cfg.enable_record_hotkey {
+            let rec_mods = HOT_KEY_MODIFIERS(st.cfg.record_hotkey.modifiers_win32());
+            st.record_hotkey_ok = RegisterHotKey(
+                st.hwnd,
+                HOTKEY_ID_RECORD,
+                rec_mods,
+                st.cfg.record_hotkey.vk_code,
+            )
+            .is_ok();
+            if !st.record_hotkey_ok {
+                diag::log_warn(
+                    "hotkey",
+                    &format!(
+                        "Record hotkey conflict: {} could not be registered",
+                        st.cfg.record_hotkey.display_string()
+                    ),
+                );
+            }
+        } else {
+            st.record_hotkey_ok = true;
+        }
+    }
+}
+
+unsafe fn ensure_tray_icon_added(st: &mut DaemonState) {
+    let (mut nid, tip, icon_raw) = make_nid_and_meta(st);
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+        st.tray_icon_added = true;
+        st.last_tray_tip = tip;
+        st.last_tray_icon_raw = icon_raw;
+        diag::log_info("tray", "System tray icon added successfully");
+    } else {
+        nid.uFlags = NIF_ICON | NIF_TIP;
+        if Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+            st.tray_icon_added = true;
+            st.last_tray_tip = tip;
+            st.last_tray_icon_raw = icon_raw;
+            diag::log_info("tray", "System tray icon already present; refreshed via NIM_MODIFY");
+        } else {
+            st.tray_icon_added = false;
+            diag::log_warn("tray", "Shell_NotifyIconW(NIM_ADD & NIM_MODIFY) failed; will retry");
+        }
+    }
+}
+
+unsafe fn force_recreate_tray_icon(st: &mut DaemonState) {
+    remove_tray_icon(st.hwnd);
+    rebuild_tray_icons(st);
+    st.tray_icon_added = false;
+    st.last_tray_tip.clear();
+    st.last_tray_icon_raw = 0;
+    ensure_tray_icon_added(st);
+    if !st.tray_icon_added {
+        let _ = SetTimer(st.hwnd, TIMER_ID_TRAY_RETRY, 1500, None);
+    }
+}
+
+unsafe fn is_tray_icon_registered_in_shell(hwnd: HWND) -> bool {
+    let id = NOTIFYICONIDENTIFIER {
+        cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        guidItem: Default::default(),
+    };
+    Shell_NotifyIconGetRect(&id).is_ok()
+}
+
+unsafe fn sync_tray_icon(st: &mut DaemonState) {
+    sync_tray_icon_checked(st, false);
+}
+
+unsafe fn sync_tray_icon_checked(st: &mut DaemonState, verify_rect: bool) {
+    let (mut nid, tip, icon_raw) = make_nid_and_meta(st);
+    if !st.tray_icon_added {
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+            st.tray_icon_added = true;
+            st.last_tray_tip = tip;
+            st.last_tray_icon_raw = icon_raw;
+            diag::log_info("tray", "Tray icon self-healed via NIM_ADD");
+        }
+        return;
+    }
+
+    // Optimization: skip Explorer Shell_NotifyIconW(NIM_MODIFY) IPC when tooltip & icon are unchanged
+    let unchanged = st.last_tray_tip == tip && st.last_tray_icon_raw == icon_raw;
+    if unchanged && !verify_rect {
+        return;
+    }
+
+    let modify_ok = if !unchanged {
+        nid.uFlags = NIF_ICON | NIF_TIP;
+        let ok = Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool();
+        if ok {
+            st.last_tray_tip = tip;
+            st.last_tray_icon_raw = icon_raw;
+        }
+        ok
+    } else {
+        true
+    };
+
+    let rect_ok = if modify_ok && verify_rect {
+        is_tray_icon_registered_in_shell(st.hwnd)
+    } else {
+        true
+    };
+
+    if !modify_ok || !rect_ok {
+        if !rect_ok {
+            remove_tray_icon(st.hwnd);
+        }
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+            st.tray_icon_added = true;
+            let (_nid2, tip2, icon2) = make_nid_and_meta(st);
+            st.last_tray_tip = tip2;
+            st.last_tray_icon_raw = icon2;
+            diag::log_warn(
+                "tray",
+                if !rect_ok {
+                    "Shell_NotifyIconGetRect failed; self-healed tray icon via NIM_DELETE+NIM_ADD"
+                } else {
+                    "NIM_MODIFY failed; self-healed tray icon via NIM_ADD"
+                },
+            );
+        } else {
+            st.tray_icon_added = false;
+            let _ = SetTimer(st.hwnd, TIMER_ID_TRAY_RETRY, 1500, None);
+        }
+    }
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    let mut nid = NOTIFYICONDATAW::default();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+fn make_nid_and_meta(st: &DaemonState) -> (NOTIFYICONDATAW, String, isize) {
+    let lang = st.cfg.resolved_lang();
+    let tr = i18n::strings(lang);
+    let paused = st.engine.as_ref().map(|e| e.is_paused()).unwrap_or(true);
+    let stats = st.engine.as_ref().map(|e| e.stats()).unwrap_or_default();
+    let tip = if let Some(ref rec) = st.live_rec {
+        let secs = rec.started_at.elapsed().as_secs();
+        i18n::fmt_tray_tip_rec(lang, secs, &rec.app_name)
+    } else if st.is_reloading {
+        tr.tray_tip_applying.to_string()
+    } else if paused {
+        tr.tray_tip_paused.to_string()
+    } else {
+        i18n::fmt_tray_tip_standby(
+            lang,
+            stats.buffered_seconds,
+            stats.ram_bytes as f64 / (1024.0 * 1024.0),
+            &st.cfg.save_hotkey.display_string(),
+        )
+    };
+    let icon = if st.live_rec.is_some() {
+        st.icon_live_rec
+    } else if paused {
+        st.icon_pause
+    } else {
+        st.icon_active
+    };
+    let mut nid = NOTIFYICONDATAW::default();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = st.hwnd;
+    nid.uID = 1;
+    nid.uCallbackMessage = WM_TRAY_CALLBACK;
+    nid.hIcon = icon;
+    let mut tip_buf = [0u16; 128];
+    copy_wide_fixed(&mut tip_buf, &tip);
+    nid.szTip = tip_buf;
+    (nid, tip, icon.0 as isize)
+}
+
+pub fn target_short_summary(cfg: &AppConfig, lang: ResolvedLang) -> String {
+    let tr = i18n::strings(lang);
+    match cfg.capture_target {
+        CaptureTargetMode::Monitor => i18n::fmt_monitor_short(lang, cfg.monitor_index + 1),
+        CaptureTargetMode::Region => i18n::fmt_region_short(lang, cfg.region_width, cfg.region_height),
+        CaptureTargetMode::Window => {
+            let label = if !cfg.target_window_exe.is_empty() {
+                cfg.target_window_exe.as_str()
+            } else if !cfg.target_window_title.is_empty() {
+                cfg.target_window_title.as_str()
+            } else {
+                tr.tray_unselected
+            };
+            let short: String = label.chars().take(18).collect();
+            i18n::fmt_window_item(lang, &short)
+        }
+    }
+}
+
+fn begin_async_region_select() {
+    let job = STATE.with(|s| {
+        let Ok(mut guard) = s.try_borrow_mut() else {
+            return None;
+        };
+        let st = guard.as_mut()?;
+        if st.is_selecting_region || st.is_saving || st.is_reloading {
+            return None;
+        }
+        st.is_selecting_region = true;
+        Some((
+            st.hwnd.0 as usize,
+            st.cfg.exclude_from_capture,
+            st.cfg.resolved_lang(),
+            st.region_mailbox.clone(),
+        ))
+    });
+
+    if let Some((hwnd_raw, exclude, lang, mailbox)) = job {
+        let spawned = thread::Builder::new()
+            .name("tray_region_select".to_string())
+            .spawn(move || {
+                let res = region_select::select_region_interactive(exclude, lang);
+                if let Ok(mut mb) = mailbox.lock() {
+                    *mb = Some(res);
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(hwnd_raw as *mut _),
+                        WM_REGION_SELECTED,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+        if spawned.is_err() {
+            STATE.with(|s| {
+                if let Ok(mut g) = s.try_borrow_mut() {
+                    if let Some(st) = g.as_mut() {
+                        st.is_selecting_region = false;
+                    }
+                }
+            });
+        }
+    }
+}
+
+unsafe fn handle_region_selected() {
+    let selected = STATE.with(|s| {
+        let Ok(mut guard) = s.try_borrow_mut() else {
+            return None;
+        };
+        let st = guard.as_mut()?;
+        st.is_selecting_region = false;
+        let res = st.region_mailbox.lock().ok()?.take()?;
+        res
+    });
+
+    if let Some(reg) = selected {
+        let mut new_cfg = config::load_config();
+        let lang = new_cfg.resolved_lang();
+        let sub = format!(
+            "{} × {} px  •  {} (X:{}, Y:{})",
+            reg.width,
+            reg.height,
+            i18n::fmt_monitor_short(lang, reg.monitor_index + 1),
+            reg.x,
+            reg.y
+        );
+        new_cfg.capture_target = CaptureTargetMode::Region;
+        new_cfg.monitor_index = reg.monitor_index;
+        new_cfg.region_x = reg.x;
+        new_cfg.region_y = reg.y;
+        new_cfg.region_width = reg.width;
+        new_cfg.region_height = reg.height;
+        new_cfg.sanitize();
+        let _ = config::save_config(&new_cfg);
+        begin_async_reload(Some(new_cfg), Some(sub));
+    }
+}
+
+/// Publish telemetry purely in RAM (SharedMemory) — 0 bytes/sec SSD I/O!
+fn publish_telemetry(st: &DaemonState) {
+    let Some(ref shm) = st.telemetry else {
+        return;
+    };
+    let lang = st.cfg.resolved_lang();
+    let stats = st.engine.as_ref().map(|e| e.stats()).unwrap_or_default();
+    let paused = st.engine.as_ref().map(|e| e.is_paused()).unwrap_or(true);
+    let live_rec_sec = st
+        .live_rec
+        .as_ref()
+        .map(|r| r.started_at.elapsed().as_secs())
+        .unwrap_or(0);
+    let err = st
+        .engine
+        .as_ref()
+        .and_then(|e| e.last_error())
+        .unwrap_or_default();
+    let recovery_count = st.engine.as_ref().map(|e| e.recovery_count()).unwrap_or(0);
+    let last_recovery = st
+        .engine
+        .as_ref()
+        .map(|e| e.last_recovery())
+        .unwrap_or_default();
+    let audio_switch_count = st
+        .engine
+        .as_ref()
+        .map(|e| e.audio_switch_count())
+        .unwrap_or(0);
+    let (sys_audio_dev, mic_audio_dev) = st
+        .engine
+        .as_ref()
+        .map(|e| e.active_audio_devices())
+        .unwrap_or_default();
+    let pipe = st
+        .engine
+        .as_ref()
+        .map(|e| e.pipeline_info())
+        .unwrap_or_default();
+
+    shm.write_snapshot(&TelemetrySnapshot {
+        running: st.engine.is_some(),
+        paused,
+        live_rec: st.live_rec.is_some(),
+        live_rec_sec,
+        buffered_sec: stats.buffered_seconds,
+        ram_mb: stats.ram_bytes as f64 / (1024.0 * 1024.0),
+        frames: stats.encoded_frames_total,
+        dropped: stats.dropped_frames_total,
+        recovery_count,
+        audio_switch_count,
+        save_hotkey_ok: st.save_hotkey_ok,
+        record_hotkey_ok: st.record_hotkey_ok,
+        target: target_short_summary(&st.cfg, lang),
+        message: st.last_status_msg.clone(),
+        last_saved: st.last_saved.clone(),
+        error: err,
+        last_recovery,
+        sys_audio_dev,
+        mic_audio_dev,
+        active_encoder: pipe.encoder_name,
+        active_backend: pipe.backend_label,
+        active_codec: pipe.codec_label,
+    });
+}
+
+/// Find an already-open Settings UI window belonging to ReplayRS and bring it to foreground
+/// without un-maximizing it (only calls SW_RESTORE when minimized).
+pub fn focus_existing_settings_window() -> bool {
+    struct Ctx {
+        found: Option<HWND>,
+        self_stem: String,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let mut buf = [0u16; 64];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title == "ReplayRS" {
+                let exe = app_detect::query_hwnd_exe_stem(hwnd).to_lowercase();
+                if matches!(exe.as_str(), "replayrs" | "replay_rs")
+                    || (!ctx.self_stem.is_empty() && exe == ctx.self_stem)
+                {
+                    ctx.found = Some(hwnd);
+                    return BOOL(0);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let self_stem = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()))
+        .unwrap_or_default();
+    let mut ctx = Ctx {
+        found: None,
+        self_stem,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize));
+        if let Some(hwnd) = ctx.found {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(hwnd);
+            return true;
+        }
+    }
+    false
+}
+
+pub fn spawn_settings_ui() {
+    if focus_existing_settings_window() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new(exe).arg("--settings").spawn();
+    }
+}
+
+pub fn open_folder(dir: &str) {
+    let _ = fs::create_dir_all(dir);
+    open_path(dir);
+}
+
+pub fn open_path(target: &str) {
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            PCWSTR(to_wide("open").as_ptr()),
+            PCWSTR(to_wide(target).as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Open Windows Explorer with a specific saved video file highlighted.
+/// Uses `raw_arg` so Rust does NOT escape `"` into `\"` (which breaks explorer.exe /select).
+pub fn reveal_in_explorer(file_path: &str) {
+    let raw = format!("/select,\"{}\"", file_path);
+    let _ = Command::new("explorer.exe").raw_arg(raw).spawn();
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn copy_wide_fixed(dst: &mut [u16], src: &str) {
+    dst.fill(0);
+    for (i, ch) in src.encode_utf16().take(dst.len().saturating_sub(1)).enumerate() {
+        dst[i] = ch;
+    }
+}

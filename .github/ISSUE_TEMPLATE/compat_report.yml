@@ -1,0 +1,49 @@
+name: Hardware Compatibility Report
+description: Share test results on NVIDIA, Intel, HDR monitors, Windows 10, or Bluetooth/Surround audio
+title: "[Compat]: "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping verify ReplayRS across different GPUs, displays, and audio devices!
+        You can generate a quick system summary by running `ReplayRS.exe --compat-report`.
+
+  - type: checkboxes
+    id: tested_areas
+    attributes:
+      label: Tested Hardware / Features
+      options:
+        - label: NVIDIA GeForce (NVENC HW Encoder)
+        - label: Intel Arc / Integrated Graphics (QSV HW Encoder)
+        - label: AMD Radeon (AMF / DX12 HW Encoder)
+        - label: Physical HDR Monitor (HDR → SDR Tone Mapping)
+        - label: Windows 10 (1809 – 22H2)
+        - label: 32-bit Windows (x86)
+        - label: Bluetooth Headset (HFP / A2DP) or 5.1 / 7.1 Surround Audio
+        - label: Hybrid GPU Laptop (Optimus / Switchable Graphics)
+
+  - type: dropdown
+    id: result
+    attributes:
+      label: Overall Result
+      options:
+        - Worked smoothly (no issues)
+        - Worked with minor issues / fallback
+        - Failed to capture or encode
+    validations:
+      required: true
+
+  - type: textarea
+    id: compat_output
+    attributes:
+      label: Output of `ReplayRS.exe --compat-report`
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes / Observations
+      description: Frame rate, CPU usage, audio sync, HDR colors, or any error messages observed.
