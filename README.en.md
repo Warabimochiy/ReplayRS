@@ -1,181 +1,240 @@
 <div align="center">
 
-<img src="assets/app_preview_256.png" alt="ReplayRS Icon" width="112" height="112" />
+<img src="assets/app_preview_256.png" alt="ReplayRS Icon" width="108" height="108" />
 
 # ReplayRS
 
 **Ultra-Lightweight Zero-Copy GPU Hardware Instant Replay & Screen Recorder for Windows**
 
+[![CI](https://github.com/Warabimochiy/ReplayRS/actions/workflows/ci.yml/badge.svg)](https://github.com/Warabimochiy/ReplayRS/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0A84FF?style=flat-square&logo=windows)](https://www.microsoft.com/windows)
-[![Arch](https://img.shields.io/badge/Arch-x64%20%7C%20x86-26262C?style=flat-square)](#compatibility--verification-matrix)
-[![Language](https://img.shields.io/badge/Rust-2021-DEA584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![i18n](https://img.shields.io/badge/UI-JA%20%7C%20EN%20%7C%20ZH--CN%20%7C%20KO-30D158?style=flat-square)](#6-localization--portable-mode)
+[![Arch](https://img.shields.io/badge/Arch-x64%20%7C%20x86-26262C?style=flat-square)](docs/ARCHITECTURE.md)
+[![Rust](https://img.shields.io/badge/Rust-2021-DEA584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
+[![UI](https://img.shields.io/badge/UI-JA%20%7C%20EN%20%7C%20ZH--CN%20%7C%20KO-30D158?style=flat-square)](#features-at-a-glance)
 [![License](https://img.shields.io/badge/License-MIT-A1A1AA?style=flat-square)](LICENSE)
 
-[日本語 (README.md)](README.md) | **English (README.en.md)** | [Architecture (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)
+[日本語](README.md) · **English** · [Benchmarks](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
 ---
 
-## Overview
+## ReplayRS at a Glance
 
-**ReplayRS** is a native Windows instant replay and live screen recorder written in Rust, engineered for **near-zero background overhead** and **zero idle SSD writes**.
+**ReplayRS** is a native Windows instant replay and live screen recorder written in Rust, engineered for **near-zero background overhead**, **zero idle SSD writes**, and **anti-cheat-safe read-only capture**.
 
-Captured frames from DXGI Desktop Duplication or Windows Graphics Capture (WGC) stay **entirely in GPU memory (VRAM)** through D3D11 VideoProcessor color conversion, cropping, scaling, and HDR-to-SDR tone mapping, and are fed zero-copy into async hardware video encoders (AMD / NVIDIA / Intel / Microsoft DX12). Encoded bitstreams live in an `Arc<[u8]>` RAM ring buffer and are saved via zero-reencode passthrough MP4 remuxing with Web/SNS FastStart optimization.
+Frames travel from capture through NV12 conversion and hardware encoding entirely inside GPU memory (VRAM), storing only encoded bitstreams in an `Arc<[u8]>` RAM ring buffer. Because the settings UI runs in an isolated child process, the background daemon runs at **0.214% total CPU** when the UI is closed—**~16× lighter** than AMD Adrenalin's conventional `AMDRSServ` background replay service on the same PC.
 
-### Key Highlights
-
-- **Zero-Copy GPU Pipeline**: Capture → D3D11 VideoProcessor (NV12) → Async HW MFT encoder stays strictly in VRAM, synchronized by lock-free `IMFTrackedSample` / `SlotLease` tracking across an adaptive 8–12 surface pool.
-- **0 ops / 0 B Idle SSD Writes**: The instant replay buffer lives 100% in RAM; your SSD is never touched until you save a clip or start manual recording.
-- **Zero-Extra-GPU-Cost Live Manual Recording**: Reuses the already-running replay encoder stream through a ring-buffer `LivePacket` tap—no duplicate encode session.
-- **Process-Isolated Daemon Architecture**: Lightweight Win32 tray daemon runs continuously while the settings UI runs as an isolated child process (`--settings`) and frees 100% of its memory when closed.
-- **Multi-Vendor GPU & Resilient Fallbacks**: Supports AMD AMF, NVIDIA NVENC, Intel QSV, and Microsoft DX12 HW MFTs, with automatic codec fallback (`AV1 → HEVC → H.264`), CPU software H.264 fallback, and hybrid-GPU `DXGI → WGC Monitor` fallback.
-- **Refined Dark UI, Acrylic HUD & Procedural Audio**: Apple HIG Dark Neutral × Fluent Design 2 × Linear Minimal × Bento Grid settings UI, Direct2D/DirectWrite Acrylic HUD toast & optional `● REC` pill (`WDA_EXCLUDEFROMCAPTURE` ON by default), synthesized "Velvet Double Tap" chime, and 4-language runtime hot-reload.
+| Metric | Measured (`ReplayRS v2.0.0`) | Highlight |
+| --- | :---: | --- |
+| **CPU vs. Conventional Replay** | **~16× lighter** (`0.214%` total / `3.42%` of 1 core) | Compared against `AMDRSServ` (`~55.6%` of 1 core) on the same PC |
+| **Idle SSD / Disk Writes** | **`0 ops / 0 B`** | 100% in-RAM ring buffer; zero disk touches while idling |
+| **Snapshot Slice Time** | **`< 1 ms`** (`~0 MB` RAM spike) | `Arc<[u8]>` zero-copy slice + passthrough FastStart MP4 |
+| **UI RAM / Installer Size** | **`0 MB`** when UI closed / **`5.62 MB`** setup | Isolated UI child process · Universal x64 + x86 installer |
 
 ---
 
-## Measured Performance
+## Measured Performance vs. Conventional Instant Replay
 
-> **Test Rig**: Windows 11 Build 26300 / AMD Ryzen 7 5700X3D / Radeon RX 9070 XT / Dual Monitor 2560×1440@200Hz (125% DPI) + 1080×1920 (HEVC 60fps instant replay active, 10-second profiling)
+<div align="center">
+  <img src="assets/benchmark_en.svg" alt="ReplayRS v2.0.0 vs AMDRSServ Performance Benchmark Chart" width="100%" />
+</div>
 
-| Metric | Measured Result | Notes |
-| --- | --- | --- |
-| Daemon CPU Usage (UI closed) | **0.214%** total / **3.42%** of 1 core | `ReplayRS.exe` background daemon |
-| Idle SSD / Disk Writes | **0 ops / 0 B** | 100% in-RAM ring buffer |
-| Settings UI Process Working Set | **88 – 98 MB** | **0 MB** once settings window is closed |
-| Universal Installer Size | **5.62 MB** | Bundled x64 + x86 binaries (LZMA2/ultra64) |
+> **Testbed (same host, 10-second profiling)**: Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / Dual DisplayPort (`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` Portrait)  
+> **Capture Profile**: `2560×1440@60fps`, HEVC `30 Mbps`, `1 s` GOP, `360 s` RAM buffer, System Audio ON
 
----
+| Metric | Conventional (`AMDRSServ`) | `ReplayRS v2.0.0` (UI Closed) | `ReplayRS v2.0.0` (UI Visible-Silent) |
+| --- | :---: | :---: | :---: |
+| **Daemon CPU (1-Core Equiv.)** | `~55.6%` | **`3.42%`** (~16× lighter) | `5.43%` |
+| **Daemon CPU (Total 16T)** | `~3.5%` | **`0.214%`** | `0.339%` |
+| **Idle SSD Writes (10 s)** | — | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
+| **Settings UI CPU / Working Set** | — | **`0.000%` / `0 MB`** (not running) | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
+| **Daemon Handle Count** | — | — | **`1,333`** (`-63` vs. pre-v2.0) |
 
-## Complete Feature Catalog
+<details>
+<summary><strong>Expand version-by-version optimization history (Prototype → v1.0 → Pre-v2.0 → v2.0.0)</strong></summary>
 
-### 1. Capture Targets & Backends
-- **Monitor**: Multi-monitor selection via `DXGI Desktop Duplication`, with automatic fallback to `WGC Monitor` on hybrid-GPU (Optimus), access-denied, or DRM-restricted setups.
-- **Window**: Per-application capture via `Windows Graphics Capture (WGC)` with borderless capture support (Build 20348+), automatic native window-resize handling, and re-attach when a target app restarts.
-- **Region**: Interactive multi-monitor / mixed-DPI virtual-screen drag selector overlay backed by GPU-cropped D3D11 VideoProcessor output.
-- **Compatibility Controls**: Manual backend selection (`Auto` / `DXGI` / `WGC`), cursor capture toggle, and hardware **HDR → SDR tone mapping** (`IDXGIOutput5::DuplicateOutput1` scRGB fp16 / 10-bit PQ & WGC `R16G16B16A16Float` → BT.709 Studio NV12 via `ID3D11VideoContext1`).
-- **Resolution & Frame Rate**: `Native` / `1440p` / `1080p` / `720p` / `Custom` (`320×240` – `7680×4320`, even-aligned); `15 – 120 fps` paced by high-resolution waitable timers (`CreateWaitableTimerExW`).
+| Metric | Previous / Baseline | `ReplayRS v2.0.0` | Improvement |
+| --- | :---: | :---: | :---: |
+| Capture Daemon CPU (Spin-loop → `v1.0` → `v2.0.0`) | `~20%` (1C) → `7.20%` (`0.45%` total) | **`3.42%`** (`0.214%` total) | **`-52.4%` vs. `v1.0`** |
+| Idle Disk Writes (`v1.0` initial → `v2.0.0`) | `5 ops / 5 s` (status file writes) | **`0 ops / 0 B`** | **Zero idle SSD writes** |
+| Daemon CPU (Pre-v2.0 `AmdReplayRS`, UI visible-silent) | `0.405%` (`6.48%` 1C) | **`0.339%`** (`5.43%` 1C) | **`-16.3%`** |
+| Daemon Handle Count (Pre-v2.0 → `v2.0.0`) | `1,396` | **`1,333`** | **`-63` handles** |
+| Settings UI Idle CPU (Before adaptive repaint → `v2.0.0`) | `~9.3%` (1C) | **`0.000%`** (`0.0000s / 10s`) | **Zero idle repaints** |
+| Settings UI Working Set (Zero-copy mmap system fonts) | JA `144.3 MB` / ZH-CN `212.7 MB` | **JA `88.7–98.0 MB`** / **ZH-CN `91.1 MB`** | **JA `-32.1%` / ZH-CN `-57.2%`** |
+| 360 s Snapshot Slice (Worst case) | `~1.35 GB` deep-clone `memcpy` | **`Arc<[u8]>` zero-copy (`< 1 ms` lock)** | **No memcpy or RAM spike** |
+| Binary / Installer Size | x64 `5,468,160 B` | **x64 `5,437,952 B`** / x86 `5,359,616 B` / Setup **`5.62 MB`** | **`-30.2 KB`** |
 
-### 2. Video Encoding & Zero-Copy RAM Ring Buffer
-- **Codecs**: **AV1**, **HEVC (H.265)** (default), **H.264 (AVC)**.
-- **Vendor Preference & Fallback**: `Auto` (matches capture adapter vendor), `HardwareOnly`, `AMD`, `NVIDIA`, `Intel`, or `Software`, with automatic codec fallback (`AV1 → HEVC → H.264`) and optional CPU software H.264 fallback.
-- **Rate Control**: Peak-Constrained `VBR`, `CBR`, or `Quality`; `2 – 150 Mbps` (default `25 Mbps`), GOP `1 – 5 s` (default `2 s`), Replay Duration `5 – 600 s` (default `60 s`) with live RAM estimate.
-- **Ring Buffer (`src/ring_buffer.rs`)**: `Arc<[u8]>` zero-copy snapshots, O(1) amortized GOP-aligned trimming, O(log N) binary-search snapshot slicing, defensive non-keyframe hard cap, and a **768 MB virtual-memory ceiling + `/LARGEADDRESSAWARE`** on 32-bit x86 builds.
+See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete benchmark methodology and architectural breakdown.
 
-### 3. Audio Pipeline (WASAPI + Media Foundation AAC-LC)
-- **Event-Driven WASAPI System Loopback & Microphone**: 48 kHz stereo capture using 2048-frame (42.67 ms) chunks aligned to 2× AAC-LC 1024-frame blocks to halve timer/COM overhead.
-- **Automatic Default-Device Switching**: `IMMNotificationClient` detects Windows default output/input switches and hotplug events and seamlessly reopens streams.
-- **Universal Native Fallback**: Built-in stateful phase-continuous Rust resampler (`NativeResamplerState`) and 5.1/7.1 surround-to-stereo downmixer for non-standard endpoints (e.g., Bluetooth HFP 16 kHz mono, multichannel float).
-- **Tracks & Levels**: 1-track Mixed or 2-track Separate AAC-LC (`96 / 128 / 160 / 192 kbps`), independent gain sliders (`0% – 200%`), and live stereo peak VU meters via lock-free shared memory (`Local\ReplayRS_Telemetry_V3`).
-
-### 4. Recording, Saving & File Organization
-- **Instant Replay Save** (`Ctrl + Shift + F10` default) & **Live Manual Recording** (`Ctrl + Alt + F9` default, auto-unpauses if started while paused).
-- **Zero-Reencode Passthrough MP4 Muxer + Web/SNS FastStart**: Relocates the `moov` atom ahead of `mdat` and patches both 32-bit `stco` and 64-bit `co64` chunk offsets for instant playback on Discord, X, YouTube, and browsers.
-- **Per-App Subfolder Organization**: Auto-detects target or foreground application names, sanitizes reserved Windows names/Unicode, guards free disk space before writing, and saves collision-safe `{App}_{YYYY-MM-DD_HH-MM-SS}.mp4` files.
-
-### 5. Settings UI, Acrylic HUD, System Tray & Synthesized Sound
-- **7-Page Settings UI (`src/ui.rs`)**: Overview (Bento Grid with live VU meters, status & recent clips) + Basic (Capture / Audio / Overlay & Save) + Advanced (Encode / Privacy & Language / Diagnostics).
-- **Multilingual Instant Search**: `Ctrl+K` / `Ctrl+F` (`Esc` to clear) across JA/EN/ZH/KO keywords.
-- **Non-Disruptive Live Config Reload**: Changing UI language, hotkeys, overlay, sound, output directory, FastStart, priority, or autostart applies immediately without discarding the active RAM replay buffer.
-- **Acrylic Glassmorphism HUD (`src/overlay.rs`)**: Per-Monitor DPI Direct2D/DirectWrite notification toast (4 corners, 1–6 s, zero-idle-redraw during hold) + optional `● REC` live pill, with `WDA_EXCLUDEFROMCAPTURE` ON by default.
-- **Resilient 3-State System Tray (`src/tray.rs`)**: DPI-aware icons (Active / Paused / Live Recording), `TaskbarCreated` Explorer-restart recovery, periodic self-heal, single-click to open settings, right-click quick controls, and `WM_DISPLAYCHANGE` / `WM_POWERBROADCAST` auto-recovery.
-- **Synthesized Audio Chimes (`src/sound.rs`)**: Zero external WAV assets—procedural 48 kHz stereo PCM ("Velvet Double Tap" save chime, single-tap rec start, downward error tone) with `0% – 200%` volume control.
-- **Config & Diagnostics**: Atomic TOML saves, Export/Import config, Copy Compatibility Report, Device Re-detect, Tray Icon Restore, Reset preserving user paths & hotkeys, System Compatibility Preflight, UTF-8-safe 512 KB rotating `diagnostic.log` viewer, and panic hook.
-
-### 6. Localization & Portable Mode
-- **4-Language Runtime Hot-Reload**: `Auto` (OS language detection), `日本語 (JA)`, `English (EN)`, `简体中文 (ZH-CN)`, `한국어 (KO)` with per-locale DirectWrite/GDI fonts.
-- **Portable Mode**: Place `portable.txt` (or `portable.flag` / `portable` / `ReplayRS.portable` / `config.toml`) beside `ReplayRS.exe` to store config & logs locally without touching the Windows Registry.
+</details>
 
 ---
 
-## Design System & Visual Identity
+## Installation & Quick Start
 
-ReplayRS follows **Apple HIG Dark Neutral × Fluent Design 2 (Dark) × Linear Dark Minimal × Bento Grid**.
+### 1. Universal Installer (Recommended)
+1. Download and run **`ReplayRS-Setup.exe`** (`5.62 MB`) from GitHub Releases.
+2. Requires no administrator privileges and automatically installs the native x64 or x86 binary for your OS.
+3. ReplayRS stays unobtrusively in the system tray—**single-click** the tray icon to open Settings.
 
-### Color Tokens (`src/ui.rs`)
+### 2. Portable Mode (Zero Registry Writes)
+Place an empty **`portable.txt`** file beside `ReplayRS.exe`. Configuration (`config.toml`) and logs (`diagnostic.log`) stay self-contained in that folder with zero Windows Registry modifications.
 
-| Token | Hex | Role |
-| --- | --- | --- |
-| `BG_CANVAS` / `BG_SIDEBAR` | `#131316` / `#18181C` | Window canvas & left navigation rail |
-| `BG_CARD` / `BG_CONTROL` | `#1D1D22` / `#26262C` | Bento cards & interactive controls (Hover `#303038`) |
-| `BORDER_HAIRLINE` / `STRONG` | `#2A2A31` / `#3E3E48` | 1px subtle dividers & active strokes |
-| `TEXT_PRIMARY` / `SECONDARY` / `MUTED` | `#F5F5F7` / `#A1A1AA` / `#71717A` | Typography hierarchy |
-| `ACCENT_BLUE` / `RED` / `GREEN` / `AMBER` | `#0A84FF` / `#FF453A` / `#30D158` / `#FF9F0A` | Primary accent, Recording/Error only, Healthy, Warning/Paused |
+### Default Hotkeys
+- **`Ctrl + Shift + F10`**: Save instant replay immediately
+- **`Ctrl + Alt + F9`**: Start / stop live manual recording (zero extra GPU encoding cost)
 
-### Procedural Brand & 3-State Tray Icons (`src/brand_icon.rs`)
+---
 
-Rendered procedurally via a supersampled SDF squircle (superellipse `n = 4.6`, 4×4 SSAA for `<= 32px` tray icons / 3×3 SSAA for larger icons) with optical stroke compensation for small 16–24px taskbar icons:
+## Features at a Glance
+
+| Area | Highlights |
+| --- | --- |
+| **Capture** | Full Monitor (`DXGI` + automatic `WGC` fallback on hybrid GPUs) · Per-Window (`WGC` borderless & auto re-attach) · Multi-monitor mixed-DPI interactive Region crop · Hardware HDR→SDR tone mapping · `15–120 fps` |
+| **Encoding & Buffer** | **AV1 / HEVC / H.264** · Multi-vendor HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · Automatic codec & CPU software fallback · `5–600 s` RAM ring buffer (`768 MB` ceiling + `/LARGEADDRESSAWARE` on x86) |
+| **Audio** | Event-driven **WASAPI** (system loopback + mic) · 48 kHz / 2048-frame AAC-aligned chunking · Automatic default-device switching (`IMMNotificationClient`) · Built-in BT HFP & 5.1/7.1 resampler/downmixer · 1-track Mixed or 2-track Separate AAC-LC |
+| **Saving & Live Rec** | Zero-reencode passthrough MP4 remuxer · **Web/SNS FastStart** (`moov` before `mdat` + `stco`/`co64` patching) · Per-app subfolder organization · Pre-write free-space guard · Zero-extra-GPU-cost live manual recording |
+| **UI, HUD, Tray & Sound** | 7-page Apple HIG × Fluent 2 × Linear dark UI (`Ctrl+K` multilingual search & live non-disruptive config reload) · Direct2D Acrylic HUD toast & `● REC` pill (`WDA_EXCLUDEFROMCAPTURE` default ON) · Self-healing 3-state tray · Synthesized "Velvet Double Tap" chime |
+| **i18n & Migration** | **4-language runtime hot-reload** (`Auto` / `JA` / `EN` / `ZH-CN` / `KO`) · Portable mode · Transparent legacy `AmdReplayRS` config & autostart migration |
+
+<details>
+<summary><strong>Expand detailed feature specifications (resolutions, bitrates, ring design, diagnostics)</strong></summary>
+
+- **Resolutions & Pacing**: `Native` / `1440p` / `1080p` / `720p` / `Custom` (`320×240` – `7680×4320`, even-aligned for NV12). `15–120 fps` paced by high-resolution `CreateWaitableTimerExW`, dynamically expanding the NV12 GPU surface pool from 8 to 12 slots above 60 fps.
+- **HDR → SDR Tone Mapping**: `IDXGIOutput5::DuplicateOutput1` (scRGB fp16 / 10-bit PQ) on DXGI and `R16G16B16A16Float` on WGC, hardware-converted to BT.709 Studio NV12 via `ID3D11VideoContext1`.
+- **Rate Control & Ring Buffer (`src/ring_buffer.rs`)**: Peak-Constrained `VBR` / `CBR` / `Quality`, `2–150 Mbps` (default `25 Mbps`), GOP `1–5 s` (default `2 s`), Replay Duration `5–600 s` (default `60 s`) with live RAM estimation. O(1) amortized GOP-aligned trimming and O(log N) binary-search snapshots.
+- **Audio Details (`src/audio.rs`)**: AAC-LC `96 / 128 / 160 / 192 kbps`, independent `0–200%` system/mic gain sliders, live stereo peak VU meters over lock-free shared memory (`Local\ReplayRS_Telemetry_V3`), and stateful phase-continuous Rust resampler (`NativeResamplerState`) + surround downmixer.
+- **Output & FastStart (`src/muxer.rs` / `src/app_detect.rs`)**: Saves to `{OutputDir}/{AppName}/{AppName}_YYYY-MM-DD_HH-MM-SS.mp4` with safe reserved-name/Unicode sanitization and collision numbering. FastStart enables instant streaming playback on Discord, X, YouTube, and browsers.
+- **Settings UI & Diagnostics (`src/ui.rs` / `src/overlay.rs` / `src/sound.rs`)**: Overview Bento Grid (status, live VU meters, recent clips) + Basic (3 pages) + Advanced (3 pages), Compatibility Preflight, Export/Import config, path/hotkey-preserving reset, 512 KB UTF-8-safe rotating `diagnostic.log` viewer, zero-idle-redraw Direct2D Acrylic HUD, and procedural 48 kHz stereo PCM audio cues with zero external WAV assets.
+
+</details>
+
+---
+
+## Anti-Cheat Safety & Privacy
+
+Designed from day one to coexist safely with kernel-level competitive anti-cheat systems (**Vanguard, Ricochet, Easy Anti-Cheat, BattlEye**):
+
+- **Zero DLL Injection & Zero API Hooking**: Never injects overlay DLLs or hooks DirectX `Present()` inside game processes. Capture relies exclusively on standard Windows compositor APIs (`DXGI Desktop Duplication`, `WGC`) and user-mode `WASAPI`.
+- **Zero Game Memory Reads & Zero Kernel Drivers**: Per-app folder naming uses only `GetForegroundWindow` and minimal-privilege `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW` (gracefully falling back to the window title if a protected process denies access). Never requests `PROCESS_VM_READ` or debugging privileges.
+- **100% Offline & Zero Telemetry**: `Cargo.toml` has zero HTTP, socket, or analytics dependencies—everything stays local.
+- **Capture Exclusion (Default ON)**: `WDA_EXCLUDEFROMCAPTURE` keeps the settings window, notification HUD, and `● REC` pill invisible to recordings and screen shares.
+
+---
+
+## Architecture & Visual Identity
+
+```mermaid
+flowchart LR
+  subgraph Daemon["ReplayRS.exe (Background Daemon · 0.214% CPU)"]
+    direction TB
+    CAP["DXGI / WGC Capture<br/>(BGRA / HDR fp16 / 10-bit PQ)"]
+    VP["D3D11 VideoProcessor<br/>(GPU Crop / Scale / HDR→SDR → NV12 Pool 8–12)"]
+    ENC["Async HW MFT Encoder<br/>(AMD / NVIDIA / Intel / DX12 · SW Fallback)"]
+    RING["RAM Ring Buffer (Arc&lt;[u8]&gt;)<br/>0 ops / 0 B Idle SSD Writes"]
+    AUDIO["WASAPI Loopback & Mic<br/>(2048-frame AAC-LC 1/2-Track)"]
+    MUX["Passthrough MP4 Muxer<br/>+ Web/SNS FastStart (moov/stco/co64)"]
+    CAP -->|"VRAM Zero-Copy"| VP -->|"SlotLease / IMFTrackedSample"| ENC
+    ENC --> RING
+    AUDIO --> RING
+    ENC -.->|"LivePacket Tap (Zero Extra GPU Cost)"| MUX
+    RING -->|"Save Hotkey (&lt; 1 ms)"| MUX
+  end
+
+  subgraph UI["ReplayRS.exe --settings (Isolated UI Child · 0 MB Closed)"]
+    GUI["eframe / egui 7-Page Dark UI<br/>Bento Grid · VU Meters · Logs"]
+  end
+
+  Daemon <-->|"Win32 IPC (WM_APP+*) +<br/>Lock-Free Shared Memory"| UI
+```
+
+All icons are generated procedurally in Rust via a supersampled SDF squircle renderer (`superellipse n = 4.6`, `src/brand_icon.rs`) with zero external raster assets:
 
 | Active / Standby | Live Recording | Paused |
 | :---: | :---: | :---: |
-| <img src="assets/app_preview_256.png" alt="Active" width="72" /> | <img src="assets/icon_rec_preview_128.png" alt="Live Recording" width="72" /> | <img src="assets/icon_pause_preview_128.png" alt="Paused" width="72" /> |
+| <img src="assets/app_preview_256.png" alt="Active Icon" width="68" /> | <img src="assets/icon_rec_preview_128.png" alt="Live Recording Icon" width="68" /> | <img src="assets/icon_pause_preview_128.png" alt="Paused Icon" width="68" /> |
+| Obsidian + Ruby Core | Glowing Ruby Rim + Core | Muted Graphite + Pause Bars |
+
+For full color tokens, synchronization invariants, and all 21 module specs, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
 ## Compatibility & Verification Matrix
 
-### Requirements
-- **OS**: Windows 10 (1809 / Build 17763+) or Windows 11 (WGC requires 1903 / Build 18362+; `WDA_EXCLUDEFROMCAPTURE` requires 2004 / Build 19041+; WGC borderless requires Build 20348+)
+We explicitly distinguish **live-verified hardware** from **implemented but not yet verified on physical hardware**.
+
+- **OS**: Windows 10 (1809 / Build 17763+) or Windows 11 (WGC: 1903+ / `WDA_EXCLUDEFROMCAPTURE`: 2004+ / WGC borderless: Build 20348+)
 - **Architecture**: x64 (`x86_64`) and x86 (`i686`, `/LARGEADDRESSAWARE`)
 
 | Area | Item | Status | Notes |
 | --- | --- | :---: | --- |
-| **OS** | Windows 11 (x64) | ✅ Verified Live | Tested on Windows 11 Build 26300 |
-| **OS** | Windows 10 (1809–22H2) | 🧪 Implemented / Unverified on HW | Build checks & API fallbacks implemented; not yet tested on physical Win10 host |
-| **Arch** | x64 (`x86_64`) & x86 (`i686`) | ✅ Verified Live | 20/20 unit tests on both x64 & x86; x64 5/5 HW E2E; x86 live HEVC capture |
+| **OS** | Windows 11 (x64) | ✅ Verified Live | Tested on Windows 11 Pro 26H2 (Build 26300) |
+| **OS** | Windows 10 (1809–22H2) | 🧪 Implemented / Unverified on HW | Build checks & API fallbacks implemented; physical Win10 host untested |
+| **Arch** | x64 (`x86_64`) & x86 (`i686`) | ✅ Verified Live | CI + 20/20 unit tests on both targets; x64 5/5 HW E2E; x86 live HEVC capture |
+| **Arch** | ARM64 (`aarch64`) | ⚠️ Unverified | Runs under Win11 x64 emulation; native ARM64 build untested |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ Verified Live | Verified H.264 / HEVC / AV1 HW capture on Radeon RX 9070 XT |
-| **GPU** | NVIDIA GeForce (NVENC) & Intel (QSV) | 🧪 Implemented / Unverified on HW | PCI ID & MFT vendor matching implemented & unit-tested; physical HW untested |
+| **GPU** | NVIDIA (NVENC) & Intel (QSV) | 🧪 Implemented / Unverified on HW | PCI ID & MFT vendor selection implemented & unit-tested; physical HW untested |
 | **GPU** | CPU Software H.264 Fallback | ✅ Verified Live | Verified via `hw_e2e_software_cpu_fallback_h264` |
-| **Capture** | DXGI / Region / WGC Window & Monitor | ✅ Verified Live | Verified on 2560×1440@200Hz (125% DPI) + 1080×1920 |
-| **Capture** | HDR → SDR Tone Mapping | 🧪 Implemented / Unverified on HW | `DuplicateOutput1` & WGC fp16 implemented; physical HDR display untested |
+| **Capture** | DXGI / Region / WGC Window & Monitor | ✅ Verified Live | Verified on `2560×1440@200Hz` (125% DPI) + `1080×1920` |
+| **Capture** | HDR10 / scRGB → SDR Tone Mapping | 🧪 Implemented / Unverified on HW | `DuplicateOutput1` & WGC fp16 implemented; physical HDR display untested |
 | **Audio** | WASAPI Loopback, Mic, 1/2-Track AAC | ✅ Verified Live | Verified via HW E2E tests |
-| **Audio** | Bluetooth HFP / 5.1–7.1 Surround Fallback | 🧪 Unit-Tested / Unverified on HW | Resampler & surround downmix unit-tested; live BT/surround HW untested |
+| **Audio** | Bluetooth HFP / 5.1–7.1 Surround Fallback | 🧪 Unit-Tested / Unverified on HW | Resampler & surround downmix unit-tested; physical BT/surround HW untested |
 | **Output** | MP4 FastStart & Universal Installer | ✅ Verified Live | Verified `moov`/`stco`/`co64` & Inno Setup 6.7.3 install/uninstall |
 | **Out of Scope** | Windows 7/8/8.1, Linux/macOS, RTMP | ❌ Not Supported | Windows 10/11 native recorder only |
 
-Hardware reports from NVIDIA, Intel, HDR, Windows 10, and Bluetooth/surround users are warmly welcomed via the [Hardware Compatibility Report](.github/ISSUE_TEMPLATE/compat_report.yml) template (`ReplayRS.exe --compat-report`).
+> **Hardware reports welcome**: If you test on NVIDIA, Intel, HDR monitors, Windows 10, or Bluetooth/surround devices, please share a quick report via [Hardware Compatibility Report](.github/ISSUE_TEMPLATE/compat_report.yml) (`ReplayRS.exe --compat-report`).
 
 ---
 
-## CLI Options
+## Building from Source, Testing & CLI
 
-| Command | Description |
-| --- | --- |
-| `ReplayRS.exe` | Launch the background tray daemon |
-| `ReplayRS.exe --settings [--tab <page>] [--search <query>] [--lang <auto\|ja\|en\|zh\|ko>] [--allow-capture]` | Launch the isolated Settings UI directly |
-| `ReplayRS.exe --compat-report [--out <path>] [--lang <...>]` | Print or save the OS, GPU, MFT encoder & disk compatibility report |
-| `ReplayRS.exe --test-overlay [--with-pill] [--allow-capture] [--lang <...>]` | Preview the Acrylic HUD toast (and optional `● REC` pill) |
-| `ReplayRS.exe --test-record [h264\|hevc\|av1] [secs] [out_dir] [report]` | Run automated replay capture & MP4 save E2E test |
-| `ReplayRS.exe --test-targets [out_dir] [report]` | Run automated Region & WGC Window capture test |
-| `ReplayRS.exe --gen-icons [out_dir]` | Regenerate procedural `.ico` and preview PNG assets |
-| `ReplayRS.exe --refresh-shell-icons` | Notify Windows Explorer to refresh the shell icon cache |
-
----
-
-## Building & Testing from Source
+Prerequisites: **Rust (stable, edition 2021)** + **Visual Studio Build Tools (Windows MSVC)** (for `llvm-mingw`, see [`.cargo/config.toml.example`](.cargo/config.toml.example)). **Inno Setup 6** (6.6+ recommended) is only required to build the installer.
 
 ```powershell
-# Build x64 & x86 with standard Windows MSVC toolchain
+# Build x64 & x86 release binaries (Windows MSVC)
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# Run 20 hardware-independent unit tests
+# Run 20 hardware-independent unit tests / 5 live hardware E2E tests
 cargo test
-
-# Run 5 live hardware E2E tests (GPU + WASAPI + MP4 output)
 cargo test -- --ignored --test-threads=1
 
-# Build Universal Installer (Inno Setup 6; 6.6+ recommended for Win11 dynamic theme)
+# Build Universal Installer (dist\ReplayRS-Setup.exe)
 ISCC.exe /DX64ExePath="..\target\x86_64-pc-windows-msvc\release\ReplayRS.exe" `
          /DX86ExePath="..\target\i686-pc-windows-msvc\release\ReplayRS.exe" `
          installer\ReplayRS.iss
 ```
 
-For `llvm-mingw` (`gnullvm`) builds, see [`.cargo/config.toml.example`](.cargo/config.toml.example).
+<details>
+<summary><strong>Expand CLI options reference</strong></summary>
+
+| Command | Description |
+| --- | --- |
+| `ReplayRS.exe` | Launch the background tray daemon |
+| `ReplayRS.exe --settings [--tab <page>] [--search <query>] [--lang <auto\|ja\|en\|zh\|ko>] [--allow-capture]` | Launch the isolated Settings UI directly |
+| `ReplayRS.exe --lang <auto\|ja\|en\|zh\|ko>` | Temporarily override UI/CLI display language |
+| `ReplayRS.exe --compat-report [--out <path>]` | Print or save OS, GPU, MFT encoder & free-disk compatibility report |
+| `ReplayRS.exe --test-overlay [--with-pill] [--allow-capture]` | Preview Acrylic HUD toast (and optional `● REC` pill) |
+| `ReplayRS.exe --test-record [h264\|hevc\|av1] [secs] [out_dir] [report]` | Run automated replay capture & MP4 save E2E test |
+| `ReplayRS.exe --test-targets [out_dir] [report]` | Run automated Region & WGC Window capture test |
+| `ReplayRS.exe --gen-icons [out_dir]` | Regenerate procedural `.ico` and preview PNG assets |
+| `ReplayRS.exe --refresh-shell-icons` | Notify Windows Explorer to refresh the shell icon cache |
+
+</details>
+
+---
+
+## AI-Assisted Development
+
+**ReplayRS** is actively developed with the assistance of **AI coding and documentation tools**.
+
+- **Human Direction**: Requirements, product and UX direction, architectural trade-offs, live Windows 11 hardware testing and profiling, and final review are directed by the author (`warabiy`).
+- **AI Assistance**: Used for Rust implementation across low-level Windows APIs (DXGI, WGC, Media Foundation, WASAPI, Win32/Direct2D), profiling-driven optimization, 4-language localization, and documentation.
+- **Verification**: All published metrics and working claims are backed by automated unit tests (x64/x86 CI), live hardware E2E tests, and measured profiling; anything not yet tested on physical hardware is explicitly marked in the verification matrix above.
 
 ---
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE) (`Copyright (c) 2026 warabiy`).

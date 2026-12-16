@@ -82,7 +82,41 @@ ReplayRingBuffer (`Arc<[u8]>`)
 
 ---
 
-## 6. Source Module Map (`src/*.rs`)
+## 6. Anti-Cheat-Safe Read-Only API Boundary
+
+ReplayRS is deliberately designed to avoid every behavior flagged by kernel-level competitive anti-cheat systems (Vanguard, Ricochet, Easy Anti-Cheat, BattlEye):
+
+- **Display Capture**: Uses standard Windows compositor APIs (`DXGI Desktop Duplication` / `Windows Graphics Capture`). Never injects overlay DLLs or hooks `Present()` / `SwapChain` inside game processes.
+- **Audio Capture**: Uses standard user-mode `WASAPI` loopback and microphone capture.
+- **Per-App Folder Naming (`src/app_detect.rs`)**: Queries foreground/target window metadata via `GetForegroundWindow`, `GetWindowTextW`, `GetWindowThreadProcessId`, and `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, ...)` → `QueryFullProcessImageNameW`. If a protected process denies even limited query access, ReplayRS degrades gracefully to the window title or fallback label. Never requests `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, or debugging privileges.
+- **Zero Network & Zero Telemetry**: `Cargo.toml` contains no HTTP, socket, or telemetry dependencies; all configuration, logs, and recordings stay strictly local.
+
+---
+
+## 7. Design System & Visual Identity
+
+ReplayRS follows **Apple HIG Dark Neutral × Fluent Design 2 (Dark) × Linear Dark Minimal × Bento Grid**.
+
+### Color Tokens (`src/ui.rs`)
+
+| Token | Hex | Role |
+| --- | --- | --- |
+| `BG_CANVAS` / `BG_SIDEBAR` | `#131316` / `#18181C` | Window canvas & left navigation rail |
+| `BG_CARD` / `BG_CONTROL` | `#1D1D22` / `#26262C` | Bento cards & interactive controls (Hover: `#303038`) |
+| `BORDER_HAIRLINE` / `BORDER_STRONG` | `#2A2A31` / `#3E3E48` | 1px subtle dividers & active strokes |
+| `TEXT_PRIMARY` / `SECONDARY` / `MUTED` | `#F5F5F7` / `#A1A1AA` / `#71717A` | Typography hierarchy |
+| `ACCENT_BLUE` | `#0A84FF` | Primary accent (macOS System Blue) |
+| `ACCENT_RED` | `#FF453A` | Recording indicator & errors only (macOS System Red) |
+| `ACCENT_GREEN` | `#30D158` | Active / healthy / success states |
+| `ACCENT_AMBER` | `#FF9F0A` | Paused / warning / fallback notices |
+
+### Procedural Brand & 3-State Tray Icons (`src/brand_icon.rs`)
+
+All icons (`.ico`, titlebar, sidebar, and DPI-aware 3-state tray icons) are generated procedurally in Rust via a supersampled SDF squircle renderer (`superellipse n = 4.6`, 4×4 SSAA for `<= 32 px` tray sizes / 3×3 SSAA for larger icons) with optical stroke compensation for small 16–24 px taskbar icons and zero external raster assets.
+
+---
+
+## 8. Source Module Map (`src/*.rs`)
 
 | Module | Responsibility |
 | --- | --- |

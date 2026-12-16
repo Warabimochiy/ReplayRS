@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Benchmarks & Performance Data
+    url: https://github.com/Warabimochiy/ReplayRS/blob/main/docs/BENCHMARKS.md
+    about: Review measured CPU, RAM, and SSD write benchmarks before opening a performance issue.
+  - name: Architecture & Module Reference
+    url: https://github.com/Warabimochiy/ReplayRS/blob/main/docs/ARCHITECTURE.md
+    about: Inspect the zero-copy GPU pipeline, IPC design, and anti-cheat-safe API boundaries.
