@@ -33,7 +33,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Run unit tests (20 hardware-independent tests)
+      - name: Run unit tests (40 hardware-independent tests)
         run: cargo test --target ${{ matrix.target }}
 
       - name: Build release binary

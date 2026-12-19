@@ -96,7 +96,11 @@ pub struct WgcCapture {
     target_title: String,
     resolved_app_name: String,
     last_reattach_try: Instant,
+    attach_fail_streak: u32,
     started_without_window: bool,
+    was_iconic: bool,
+    needs_restore_check: bool,
+    last_wgc_frame_at: Instant,
 
     // Active WinRT capture objects
     _item: Option<GraphicsCaptureItem>,
@@ -151,7 +155,33 @@ impl WgcCapture {
             target_title,
         )?;
         if let Some(hwnd) = initial_hwnd {
-            cap.attach_hwnd(hwnd)?;
+            // Exclusive fullscreen games (e.g. PUBG) are minimized (`IsIconic == true`) when
+            // selected from ReplayRS Settings. Defer WGC attach until the user switches back into
+            // the game so engine startup never fails on a minimized fullscreen HWND.
+            let is_min = unsafe { IsIconic(hwnd).as_bool() };
+            if is_min {
+                cap.target_hwnd = Some(hwnd);
+                cap.was_iconic = true;
+                cap.started_without_window = true;
+                diag::log_info(
+                    "wgc_capture",
+                    "Target window is minimized; deferring WGC attach until restored",
+                );
+            } else if let Err(e) = cap.attach_hwnd(hwnd) {
+                cap.target_hwnd = Some(hwnd);
+                cap.started_without_window = true;
+                cap.last_reattach_try = Instant::now();
+                if unsafe { IsIconic(hwnd).as_bool() } {
+                    cap.was_iconic = true;
+                    diag::log_warn(
+                        "wgc_capture",
+                        &format!("Target window minimized during attach ({}); deferring", e),
+                    );
+                } else {
+                    cap.attach_fail_streak = 1;
+                    log_deferred_attach_failure("Initial WGC attach", &e, cap.attach_fail_streak);
+                }
+            }
         }
         Ok(cap)
     }
@@ -262,6 +292,7 @@ impl WgcCapture {
                 .cast()
                 .map_err(|e| format!("Cast ID3D11Multithread: {}", e))?;
             let _ = mt.SetMultithreadProtected(true);
+            let _ = crate::rt_prio::try_boost_gpu_thread_priority(&device);
 
             let dxgi_device: IDXGIDevice = device
                 .cast()
@@ -378,7 +409,11 @@ impl WgcCapture {
                 target_title,
                 resolved_app_name,
                 last_reattach_try: Instant::now() - Duration::from_secs(2),
+                attach_fail_streak: 0,
                 started_without_window: kind == WgcTargetKind::Window && initial_hwnd.is_none(),
+                was_iconic: false,
+                needs_restore_check: false,
+                last_wgc_frame_at: Instant::now(),
                 _item: None,
                 frame_pool: None,
                 session: None,
@@ -426,7 +461,7 @@ impl WgcCapture {
         }
     }
 
-    fn detach(&mut self) {
+    fn close_session(&mut self) {
         if let Some(s) = self.session.take() {
             let _ = s.Close();
         }
@@ -434,8 +469,13 @@ impl WgcCapture {
             let _ = p.Close();
         }
         self._item = None;
-        self.target_hwnd = None;
         self.pool_size = SizeInt32 { Width: 0, Height: 0 };
+    }
+
+    fn detach(&mut self) {
+        self.close_session();
+        self.target_hwnd = None;
+        self.attach_fail_streak = 0;
     }
 
     fn start_item_session(&mut self, item: GraphicsCaptureItem) -> Result<(), String> {
@@ -455,7 +495,7 @@ impl WgcCapture {
             match Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &self.d3d_winrt_device,
                 DirectXPixelFormat::R16G16B16A16Float,
-                2,
+                3,
                 item_size,
             ) {
                 Ok(fp) => {
@@ -469,7 +509,7 @@ impl WgcCapture {
                     Direct3D11CaptureFramePool::CreateFreeThreaded(
                         &self.d3d_winrt_device,
                         DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        2,
+                        3,
                         item_size,
                     )
                     .map_err(|e| format!("CreateFreeThreaded: {}", e))?,
@@ -481,7 +521,7 @@ impl WgcCapture {
                 Direct3D11CaptureFramePool::CreateFreeThreaded(
                     &self.d3d_winrt_device,
                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    2,
+                    3,
                     item_size,
                 )
                 .map_err(|e| format!("CreateFreeThreaded: {}", e))?,
@@ -510,7 +550,9 @@ impl WgcCapture {
     }
 
     fn attach_hwnd(&mut self, hwnd: HWND) -> Result<(), String> {
-        self.detach();
+        // Close any active session/pool without wiping `self.target_hwnd` so a transient
+        // `CreateForWindow` error during fullscreen mode switch doesn't lose track of the window.
+        self.close_session();
         unsafe {
             let interop: IGraphicsCaptureItemInterop =
                 windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
@@ -615,7 +657,36 @@ impl WgcCapture {
                 if self.last_reattach_try.elapsed() >= Duration::from_millis(500) {
                     self.last_reattach_try = Instant::now();
                     if let Some(win) = resolve_target_window(0, &self.target_exe, &self.target_title) {
-                        let _ = self.attach_hwnd(HWND(win.hwnd as *mut _));
+                        let found_hwnd = HWND(win.hwnd as *mut _);
+                        if win.is_minimized {
+                            // Remember minimized fullscreen window and defer WGC attach until restored.
+                            self.target_hwnd = Some(found_hwnd);
+                            self.was_iconic = true;
+                            self.attach_fail_streak = 0;
+                            self.started_without_window = true;
+                            if !win.app_name.is_empty() && win.app_name != "Desktop" {
+                                self.resolved_app_name = win.app_name;
+                            }
+                        } else {
+                            match self.attach_hwnd(found_hwnd) {
+                                Ok(()) => {
+                                    self.attach_fail_streak = 0;
+                                }
+                                Err(e) => {
+                                    self.target_hwnd = Some(found_hwnd);
+                                    self.started_without_window = true;
+                                    self.attach_fail_streak = 1;
+                                    if !win.app_name.is_empty() && win.app_name != "Desktop" {
+                                        self.resolved_app_name = win.app_name;
+                                    }
+                                    log_deferred_attach_failure(
+                                        "Discovered window WGC attach",
+                                        &e,
+                                        self.attach_fail_streak,
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 return Ok(self.last_nv12_texture());
@@ -623,7 +694,45 @@ impl WgcCapture {
 
             if let Some(hwnd) = self.target_hwnd {
                 if unsafe { IsIconic(hwnd).as_bool() } {
+                    self.was_iconic = true;
+                    // Reset backoff while minimized so restore retries quickly (250ms)
+                    self.attach_fail_streak = 0;
                     return Ok(self.last_nv12_texture());
+                }
+                // Window is live and not minimized: attach now if deferred while minimized,
+                // or recover cleanly if WGC stalled after an exclusive-fullscreen Alt-Tab restore.
+                if self.session.is_none() {
+                    let retry_wait = reattach_backoff_for_streak(self.attach_fail_streak);
+                    if self.last_reattach_try.elapsed() >= retry_wait {
+                        self.last_reattach_try = Instant::now();
+                        match self.attach_hwnd(hwnd) {
+                            Ok(()) => {
+                                self.attach_fail_streak = 0;
+                                self.was_iconic = false;
+                                self.needs_restore_check = true;
+                                self.last_wgc_frame_at = Instant::now();
+                                diag::log_info(
+                                    "wgc_capture",
+                                    "Attached WGC session after target window restored",
+                                );
+                            }
+                            Err(e) => {
+                                self.attach_fail_streak = self.attach_fail_streak.saturating_add(1);
+                                log_deferred_attach_failure(
+                                    "Deferred WGC attach retry",
+                                    &e,
+                                    self.attach_fail_streak,
+                                );
+                            }
+                        }
+                    }
+                    return Ok(self.last_nv12_texture());
+                } else if self.was_iconic {
+                    self.was_iconic = false;
+                    self.needs_restore_check = true;
+                    // Give WGC 700ms to resume producing frames after fullscreen restore;
+                    // if stalled, re-create the session once automatically below.
+                    self.last_wgc_frame_at = Instant::now();
                 }
             }
         }
@@ -638,8 +747,29 @@ impl WgcCapture {
         }
 
         let Some(frame_guard) = latest_frame else {
+            // If a fullscreen game restored from minimize and WGC stopped delivering frames,
+            // auto-reattach once after 700ms so capture resumes cleanly (never churns static windows).
+            if self.kind == WgcTargetKind::Window
+                && self.needs_restore_check
+                && self.last_wgc_frame_at.elapsed() >= Duration::from_millis(700)
+            {
+                self.needs_restore_check = false;
+                if let Some(hwnd) = self.target_hwnd {
+                    if unsafe { IsWindow(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } {
+                        self.last_reattach_try = Instant::now();
+                        diag::log_info(
+                            "wgc_capture",
+                            "WGC stalled after fullscreen restore; recreating capture session",
+                        );
+                        let _ = self.attach_hwnd(hwnd);
+                        self.last_wgc_frame_at = Instant::now();
+                    }
+                }
+            }
             return Ok(self.last_nv12_texture());
         };
+        self.needs_restore_check = false;
+        self.last_wgc_frame_at = Instant::now();
 
         let content_size = frame_guard.get().ContentSize().unwrap_or(self.pool_size);
         let surface = match frame_guard.get().Surface() {
@@ -768,7 +898,7 @@ impl WgcCapture {
                     if p.Recreate(
                         &self.d3d_winrt_device,
                         self.pool_pixel_format,
-                        2,
+                        3,
                         content_size,
                     )
                     .is_ok()
@@ -844,5 +974,135 @@ impl WgcCapture {
 impl Drop for WgcCapture {
     fn drop(&mut self) {
         self.detach();
+    }
+}
+
+fn is_access_denied_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("0x80070005")
+        || lower.contains("e_accessdenied")
+        || lower.contains("access is denied")
+        || lower.contains("アクセスが拒否されました")
+}
+
+fn reattach_backoff_for_streak(fail_streak: u32) -> Duration {
+    match fail_streak {
+        0 => Duration::from_millis(250),
+        1 => Duration::from_millis(500),
+        2 => Duration::from_millis(1000),
+        _ => Duration::from_millis(2000),
+    }
+}
+
+fn log_deferred_attach_failure(context: &str, err: &str, fail_streak: u32) {
+    // Always log the first failure immediately, then rate-limit periodic reminders (~every 30s at 2s backoff).
+    if fail_streak != 1 && fail_streak % 15 != 0 {
+        return;
+    }
+    if is_access_denied_error(err) {
+        diag::log_warn(
+            "wgc_capture",
+            &format!(
+                "{} failed with access denied ({}, attempt #{}). Target may be elevated as Administrator — run ReplayRS as Administrator if capture does not resume; retrying automatically in capture loop",
+                context, err, fail_streak
+            ),
+        );
+    } else {
+        diag::log_warn(
+            "wgc_capture",
+            &format!(
+                "{} failed ({}, attempt #{}); deferring and retrying automatically in capture loop",
+                context, err, fail_streak
+            ),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::w;
+    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    };
+
+    #[test]
+    fn access_denied_classifier_and_reattach_backoff_schedule() {
+        assert!(is_access_denied_error("CreateForWindow: Access is denied. (0x80070005)"));
+        assert!(is_access_denied_error("E_ACCESSDENIED"));
+        assert!(is_access_denied_error("CreateForWindow: アクセスが拒否されました。"));
+        assert!(!is_access_denied_error("CreateForWindow: The parameter is incorrect. (0x80070057)"));
+
+        assert_eq!(reattach_backoff_for_streak(0), Duration::from_millis(250));
+        assert_eq!(reattach_backoff_for_streak(1), Duration::from_millis(500));
+        assert_eq!(reattach_backoff_for_streak(2), Duration::from_millis(1000));
+        assert_eq!(reattach_backoff_for_streak(3), Duration::from_millis(2000));
+        assert_eq!(reattach_backoff_for_streak(99), Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn new_window_defers_non_minimized_attach_failure_and_retries_cleanly() {
+        if !compat::is_wgc_supported() {
+            return;
+        }
+        unsafe {
+            let ro_ok = RoInitialize(RO_INIT_MULTITHREADED).is_ok();
+            // A message-only window (`HWND_MESSAGE`) is a valid non-minimized HWND (`IsWindow && !IsIconic`),
+            // yet WinRT `IGraphicsCaptureItemInterop::CreateForWindow` rejects it (E_INVALIDARG),
+            // exercising the exact non-minimized initial-attach deferral & retry backoff path live!
+            let msg_hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("ReplayRS_WgcDeferTest"),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            )
+            .expect("CreateWindowExW HWND_MESSAGE");
+            assert!(IsWindow(msg_hwnd).as_bool());
+            assert!(!IsIconic(msg_hwnd).as_bool());
+
+            let mut cap = WgcCapture::new_window(
+                0,
+                Some(msg_hwnd),
+                "TestGame".to_string(),
+                "TestGame".to_string(),
+                1280,
+                720,
+                60,
+                false,
+                true,
+            )
+            .expect("new_window must defer non-minimized CreateForWindow error instead of failing");
+
+            assert_eq!(cap.target_hwnd, Some(msg_hwnd));
+            assert!(cap.started_without_window);
+            assert!(cap.session.is_none());
+            assert_eq!(cap.attach_fail_streak, 1);
+
+            // Immediate capture_nv12 returns Ok(None) cleanly without aborting or busy-retrying
+            let frame0 = cap.capture_nv12().expect("capture_nv12 must not error during deferral");
+            assert!(frame0.is_none());
+            assert_eq!(cap.attach_fail_streak, 1, "must honor 500ms backoff before retry #2");
+
+            // Force backoff expiry and confirm capture_nv12 attempts retry & increments backoff streak
+            cap.last_reattach_try = Instant::now() - Duration::from_secs(1);
+            let frame1 = cap.capture_nv12().expect("capture_nv12 retry must not error");
+            assert!(frame1.is_none());
+            assert_eq!(cap.attach_fail_streak, 2);
+
+            drop(cap);
+            let _ = DestroyWindow(msg_hwnd);
+            if ro_ok {
+                RoUninitialize();
+            }
+        }
     }
 }

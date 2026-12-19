@@ -1,6 +1,6 @@
 ﻿#define MyAppName "ReplayRS"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.1.1"
+  #define MyAppVersion "2.2.0"
 #endif
 #define MyAppPublisher "ReplayRS"
 #define MyAppExeName "ReplayRS.exe"

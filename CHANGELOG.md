@@ -2,6 +2,29 @@
 
 All notable changes to **ReplayRS** are documented in this file.
 
+## [2.2.0] - 2026-12-19
+
+Major latency, audio-continuity, exclusive-fullscreen window capture, and real-time encoding reliability release (~**10× faster** clip saving, zero USB DAC audio skips, PUBG / anti-cheat fullscreen window discovery, and MMCSS real-time scheduling).
+
+### Performance & Instant Save (`src/mp4_fast.rs`, `src/muxer.rs`, `src/tray.rs`)
+- **1-Pass Native FastStart MP4 Muxer (`src/mp4_fast.rs`)**: Replaced the two-pass `IMFSinkWriter` + FastStart rewrite for replay snapshots with a pure-Rust single-pass ISO BMFF muxer writing `ftyp` + `moov` (FastStart) + 1-second interleaved `mdat` directly through a 4 MiB `BufWriter`, NTFS `file.set_len` pre-allocation, and SSE2/SWAR Annex-B start-code scanning.
+  - Supports H.264 High Profile (`avcC`), HEVC (`hvcC`), AV1 (`av1C`), 64-bit `co64`, `edts`/`elst` audio start offsets, and mid-stream `stts` audio gap preservation, with automatic seamless fallback to `IMFSinkWriter`.
+  - Measured on a **1.35 GiB / 360 s @ 30 Mbps** (21,600-frame) clip: save time dropped from **4.2–4.7 s → `414.3 ms` (`3,329.8 MiB/s`)** (**~10× faster**), eliminating multi-second save hotkey lag.
+- **Zero-I/O Hotkey Path (`src/tray.rs`)**: Global save hotkey now captures only `capture_foreground_hwnd()` on the UI thread and performs process/app resolution and snapshot muxing asynchronously on the save worker.
+
+### Audio Continuity (`src/audio.rs`)
+- **Adaptive Clock-Drift PLL Controller**: Upgraded the fixed 20 ms pre-buffer to a 40 ms target cushion with a `[24 ms .. 65 ms]` zero-float deadband, ±1–6 frame linear micro-resampling outside the deadband (tracking ±1,000–2,930 ppm USB DAC / headset clock drift without dropping `primed`), ≤12-frame seamless micro-stretch, 32-frame de-click fade, and clean re-prime on genuine silence—eliminating periodic `42.67 ms` audio dropouts on USB audio devices.
+
+### Exclusive Fullscreen & Anti-Cheat Window Capture (`src/devices.rs`, `src/app_detect.rs`, `src/wgc_capture.rs`, `src/ui.rs`, `src/tray.rs`)
+- **Minimized Fullscreen & Virtual Desktop Discovery**: Window enumeration now includes Alt-Tabbed / minimized (`IsIconic`) fullscreen games (labeled `[Min]` with restored monitor bounds) and non-UWP Virtual Desktop windows (`DWM_CLOAKED_SHELL`), and raises the tray window menu limit from `12` → `32`.
+- **Handle-less Anti-Cheat Process Resolution**: Added a read-only, handle-less `NtQuerySystemInformation(SystemProcessIdInformation = 88)` fallback when anti-cheat drivers (BattlEye / EAC / Vanguard) deny `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`—resolving titles such as `TslGame.exe` → `PUBG BATTLEGROUNDS` cleanly without ever opening a process handle, plus title-based fallback matching.
+- **Resilient WGC Attach Lifecycle**: Added unified `matches_target_window` with recycled-HWND executable verification, deferred WGC attach while minimized, exponential backoff (`250 ms → 2000 ms`), 700 ms post-restore auto-reattach, and an Administrator elevation log hint on `0x80070005`.
+
+### Real-Time Priority & Encoding Reliability (`src/rt_prio.rs`, `src/capture.rs`, `src/video_enc.rs`, `src/engine.rs`)
+- **MMCSS & GPU Thread Priority (`src/rt_prio.rs`)**: Added RAII MMCSS (`AvSetMmThreadCharacteristicsW`) guards for `Pro Audio` and `Capture` worker threads plus `IDXGIDevice::SetGPUThreadPriority`, preventing Windows scheduler preemption under heavy CPU/GPU game load.
+- **Zero-Drop Pipeline & Bitstream Hardening**: Expanded the NV12 GPU pool (`8/12 → 12/16` slots), encoder input queue (`4 → 8`), and WGC frame pool (`2 → 3`); disabled implicit D3D11 VideoProcessor auto-processing (`VideoProcessorSetStreamAutoProcessingMode(false)`); added immediate DXGI cursor-only `AcquireNextFrame(0)` retry; cached & re-injected SPS/PPS/VPS/AV1 Sequence Headers on wraparound keyframes; added monotonic PTS guard, bounded `MF_E_NOTACCEPTING` retries with automatic encoder fault recovery, explicit BT.709 transfer metadata, VBR 1.5× peak headroom, and `QualityVsSpeed = 33`.
+- **Expanded Test Coverage**: Grew hardware-independent unit test suite from `20` → **`40` tests** (x64 & x86, 0 warnings) and hardware E2E suite from `6` → **`9` tests** (0 dropped frames, `max_gap = 16.7 ms`, `gaps > 25 ms = 0`, 0 `IMFSinkWriter` fallbacks).
+
 ## [2.1.1] - 2026-12-17
 
 Comprehensive security, audio-quality, 32-bit compatibility, and UI stability hardening release.

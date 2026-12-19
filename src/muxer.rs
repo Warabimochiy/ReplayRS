@@ -2,7 +2,9 @@ use crate::audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use crate::config::VideoCodec;
 use crate::diag;
 use crate::i18n::{self, ResolvedLang};
+use crate::mp4_fast;
 use crate::ring_buffer::{LivePacket, ReplayRingBuffer, ReplaySnapshot, StreamMeta};
+use crate::video_enc::packet_has_parameter_sets;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -19,9 +21,10 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
-    MF_MT_YUV_MATRIX, MF_READWRITE_DISABLE_CONVERTERS, MF_SINK_WRITER_DISABLE_THROTTLING,
-    MF_TRANSCODE_CONTAINERTYPE, MF_VERSION, MFSampleExtension_CleanPoint,
+    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_USER_DATA, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_DISABLE_CONVERTERS,
+    MF_SINK_WRITER_DISABLE_THROTTLING, MF_TRANSCODE_CONTAINERTYPE, MF_VERSION,
+    MFSampleExtension_CleanPoint, MFVideoTransFunc_709,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -180,6 +183,22 @@ pub fn save_snapshot_to_mp4(
         }
     }
 
+    // Fast path: Single-pass native FastStart MP4 writer (ftyp + moov + 4MB-buffered mdat).
+    // Eliminates 10k-40k COM IMFSample allocations AND eliminates the multi-second 2nd-pass
+    // FastStart file copy on NVMe/SSD drives. Falls back seamlessly to IMFSinkWriter if needed.
+    match mp4_fast::write_snapshot_mp4_single_pass(snapshot, &out_path) {
+        Ok(()) => {
+            return Ok(out_path);
+        }
+        Err(reason) => {
+            let _ = fs::remove_file(&out_path);
+            diag::log_info(
+                "muxer",
+                &format!("Single-pass FastStart muxer fallback to IMFSinkWriter: {}", reason),
+            );
+        }
+    }
+
     unsafe {
         let _guard = MfThreadGuard::enter()?;
         let res = write_mp4_passthrough(snapshot, &out_path);
@@ -305,6 +324,7 @@ unsafe fn write_mp4_passthrough(snapshot: &ReplaySnapshot, out_path: &Path) -> R
         match next {
             None => break,
             Some((_, 0)) => {
+                let is_first_video = vi == 0;
                 let pkt = &snapshot.video[vi];
                 vi += 1;
                 let pts = pkt.pts_100ns.max(last_v_pts + 1);
@@ -322,14 +342,27 @@ unsafe fn write_mp4_passthrough(snapshot: &ReplaySnapshot, out_path: &Path) -> R
                 } else {
                     base_dur
                 };
-                write_sample(
-                    &writer,
-                    video_stream_idx,
-                    &pkt.data,
-                    pts,
-                    dur,
-                    pkt.is_keyframe,
-                )?;
+                // Guard against ring-buffer wraparound where HW MFT omitted inline SPS/PPS/VPS
+                // on periodic IDR frames: prepend cached sequence header to the leading keyframe.
+                if is_first_video
+                    && !meta.video_seq_header.is_empty()
+                    && !packet_has_parameter_sets(meta.codec, &pkt.data)
+                {
+                    let mut combined =
+                        Vec::with_capacity(meta.video_seq_header.len() + pkt.data.len());
+                    combined.extend_from_slice(&meta.video_seq_header);
+                    combined.extend_from_slice(&pkt.data);
+                    write_sample(&writer, video_stream_idx, &combined, pts, dur, pkt.is_keyframe)?;
+                } else {
+                    write_sample(
+                        &writer,
+                        video_stream_idx,
+                        &pkt.data,
+                        pts,
+                        dur,
+                        pkt.is_keyframe,
+                    )?;
+                }
             }
             Some((_, 1)) => {
                 let pkt = &snapshot.audio_track1[a1i];
@@ -403,6 +436,7 @@ unsafe fn build_video_media_type(meta: &StreamMeta) -> Result<IMFMediaType, Stri
         .map_err(|e| format!("{e}"))?;
     let _ = vtype.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
     let _ = vtype.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+    let _ = vtype.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
     let _ = vtype.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
 
     if !meta.video_seq_header.is_empty() {
@@ -582,6 +616,7 @@ unsafe fn stream_live_packets_to_mp4(
     let mut last_a1_end: i64 = 0;
     let mut last_a2_end: i64 = 0;
     let mut pending_v = Some((first_video, 0i64));
+    let mut is_first_live_video = true;
 
     while let Ok(pkt) = rx.recv() {
         match pkt {
@@ -595,14 +630,26 @@ unsafe fn stream_live_packets_to_mp4(
                     } else {
                         delta.clamp(1, 30_000_000)
                     };
-                    write_sample(
-                        &writer,
-                        video_idx,
-                        &prev_v.data,
-                        prev_rel,
-                        dur,
-                        prev_v.is_keyframe,
-                    )?;
+                    if is_first_live_video
+                        && !meta.video_seq_header.is_empty()
+                        && !packet_has_parameter_sets(meta.codec, &prev_v.data)
+                    {
+                        let mut combined =
+                            Vec::with_capacity(meta.video_seq_header.len() + prev_v.data.len());
+                        combined.extend_from_slice(&meta.video_seq_header);
+                        combined.extend_from_slice(&prev_v.data);
+                        write_sample(&writer, video_idx, &combined, prev_rel, dur, prev_v.is_keyframe)?;
+                    } else {
+                        write_sample(
+                            &writer,
+                            video_idx,
+                            &prev_v.data,
+                            prev_rel,
+                            dur,
+                            prev_v.is_keyframe,
+                        )?;
+                    }
+                    is_first_live_video = false;
                 }
                 last_v_pts = rel;
                 pending_v = Some((v, rel));
@@ -732,9 +779,10 @@ pub fn apply_mp4_faststart_safe(mp4_path: &Path) -> Result<bool, String> {
     let tmp_path = mp4_path.with_extension(format!("mp4.fs.{}", std::process::id()));
     let write_result = (|| -> Result<(), String> {
         let out_file = File::create(&tmp_path).map_err(|e| format!("create tmp: {}", e))?;
-        let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
-        let mut reader = BufReader::with_capacity(256 * 1024, f);
-        let mut copy_buf = vec![0u8; 256 * 1024];
+        const FASTSTART_IO_BUF: usize = 4 * 1024 * 1024;
+        let mut writer = BufWriter::with_capacity(FASTSTART_IO_BUF, out_file);
+        let mut reader = BufReader::with_capacity(FASTSTART_IO_BUF, f);
+        let mut copy_buf = vec![0u8; FASTSTART_IO_BUF];
 
         // 1. Copy [0 .. insert_pos] (ftyp)
         reader

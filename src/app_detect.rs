@@ -1,16 +1,30 @@
-use std::ffi::OsStr;
+use std::collections::HashMap;
+use std::ffi::{c_void, OsStr};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
 };
+
+/// Capture the current foreground window handle without performing any disk or PE I/O.
+/// Ideal for calling synchronously on `WM_HOTKEY` before handing resolution off to a worker thread.
+pub fn capture_foreground_hwnd() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+/// Detect the friendly application/game name for a raw HWND value (captured earlier).
+pub fn detect_app_name_for_raw_hwnd(raw_hwnd: isize) -> String {
+    detect_app_name_for_hwnd(HWND(raw_hwnd as *mut c_void))
+}
 
 /// Detect the active foreground application/game name for per-app folder sorting.
 /// Pure read-only Win32 metadata lookup — never attaches to or injects into any process.
@@ -20,9 +34,14 @@ pub fn detect_foreground_app_name() -> String {
 
 /// Detect the friendly application/game name for a specific window handle.
 pub fn detect_app_name_for_hwnd(hwnd: HWND) -> String {
+    detect_window_exe_and_app_name(hwnd).1
+}
+
+/// Resolve both `(exe_stem, friendly_app_name)` for a window handle in a single process query.
+pub fn detect_window_exe_and_app_name(hwnd: HWND) -> (String, String) {
     unsafe {
         if hwnd.0.is_null() {
-            return "Desktop".to_string();
+            return (String::new(), "Desktop".to_string());
         }
 
         // Check shell/desktop window classes first
@@ -34,17 +53,17 @@ pub fn detect_app_name_for_hwnd(hwnd: HWND) -> String {
                 cls.as_str(),
                 "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow"
             ) {
-                return "Desktop".to_string();
+                return (String::new(), "Desktop".to_string());
             }
         }
 
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 {
-            return "Desktop".to_string();
+            return (String::new(), "Desktop".to_string());
         }
 
-        let exe_path = query_process_exe_path(pid);
+        let (exe_path, is_win32_path) = query_process_image_path_any(pid);
         let exe_stem = exe_path
             .as_deref()
             .and_then(|p| Path::new(p).file_stem())
@@ -53,41 +72,53 @@ pub fn detect_app_name_for_hwnd(hwnd: HWND) -> String {
             .to_string();
 
         let stem_lower = exe_stem.to_lowercase();
-        if stem_lower.is_empty()
-            || matches!(
-                stem_lower.as_str(),
-                "explorer"
-                    | "searchhost"
-                    | "startmenuexperiencehost"
-                    | "shellexperiencehost"
-                    | "replayrs"
-                    | "replay_rs"
-                    | "amdreplayrs"
-                    | "amd_replay"
-                    | "applicationframehost"
-            )
-        {
+        if matches!(
+            stem_lower.as_str(),
+            "explorer"
+                | "searchhost"
+                | "startmenuexperiencehost"
+                | "shellexperiencehost"
+                | "replayrs"
+                | "replay_rs"
+                | "amdreplayrs"
+                | "amd_replay"
+                | "applicationframehost"
+        ) {
             // For UWP apps hosted inside ApplicationFrameHost, prefer window title
             if stem_lower == "applicationframehost" {
                 if let Some(title) = get_clean_window_title(hwnd) {
-                    return sanitize_folder_name(&title);
+                    return (exe_stem, sanitize_folder_name(&title));
                 }
             }
-            return "Desktop".to_string();
+            return (exe_stem, "Desktop".to_string());
+        }
+
+        // Anti-cheat protected games (BattlEye / Vanguard / EAC) may deny process path queries;
+        // fall back cleanly to window title instead of silently mislabeling as "Desktop".
+        if stem_lower.is_empty() {
+            if let Some(title) = get_clean_window_title(hwnd) {
+                let clean = sanitize_folder_name(&title);
+                if !clean.is_empty() {
+                    return (exe_stem, clean);
+                }
+            }
+            return (exe_stem, "Desktop".to_string());
         }
 
         // 1. Friendly override map for common games & engines whose exe/PE names are generic
         if let Some(mapped) = known_friendly_name(&stem_lower) {
-            return mapped.to_string();
+            return (exe_stem, mapped.to_string());
         }
 
-        // 2. PE FileVersionInfo ProductName / FileDescription (skip generic engine placeholders)
-        if let Some(ref full_path) = exe_path {
-            if let Some(pe_name) = query_pe_display_name(full_path) {
-                if !is_generic_engine_name(&pe_name) {
-                    let clean = sanitize_folder_name(&pe_name);
-                    if !clean.is_empty() {
-                        return clean;
+        // 2. Cached PE FileVersionInfo ProductName / FileDescription (skip generic engine placeholders)
+        if is_win32_path {
+            if let Some(ref full_path) = exe_path {
+                if let Some(pe_name) = query_pe_display_name_cached(full_path) {
+                    if !is_generic_engine_name(&pe_name) {
+                        let clean = sanitize_folder_name(&pe_name);
+                        if !clean.is_empty() {
+                            return (exe_stem, clean);
+                        }
                     }
                 }
             }
@@ -97,7 +128,7 @@ pub fn detect_app_name_for_hwnd(hwnd: HWND) -> String {
         if let Some(title) = get_clean_window_title(hwnd) {
             let clean = sanitize_folder_name(&title);
             if !clean.is_empty() {
-                return clean;
+                return (exe_stem, clean);
             }
         }
 
@@ -109,9 +140,9 @@ pub fn detect_app_name_for_hwnd(hwnd: HWND) -> String {
                 .trim_end_matches("_x64"),
         );
         if clean_stem.is_empty() {
-            "Desktop".to_string()
+            (exe_stem, "Desktop".to_string())
         } else {
-            clean_stem
+            (exe_stem, clean_stem)
         }
     }
 }
@@ -127,13 +158,28 @@ pub fn query_hwnd_exe_stem(hwnd: HWND) -> String {
         if pid == 0 {
             return String::new();
         }
-        query_process_exe_path(pid)
+        query_process_image_path_any(pid)
+            .0
             .as_deref()
             .and_then(|p| Path::new(p).file_stem())
             .and_then(OsStr::to_str)
             .unwrap_or("")
             .to_string()
     }
+}
+
+/// Returns `(Some(path), is_win32_path)`.
+/// Tries standard Win32 `OpenProcess` + `QueryFullProcessImageNameW` first, then falls back to
+/// `NtQuerySystemInformation(SystemProcessIdInformation = 88)` which requires NO process handle
+/// and succeeds on BattlEye / EAC / Vanguard protected fullscreen games like PUBG (`TslGame.exe`).
+unsafe fn query_process_image_path_any(pid: u32) -> (Option<String>, bool) {
+    if let Some(win32) = query_process_exe_path(pid) {
+        return (Some(win32), true);
+    }
+    if let Some(nt) = query_process_image_path_nt(pid) {
+        return (Some(nt), false);
+    }
+    (None, false)
 }
 
 unsafe fn query_process_exe_path(pid: u32) -> Option<String> {
@@ -147,6 +193,95 @@ unsafe fn query_process_exe_path(pid: u32) -> Option<String> {
     } else {
         None
     }
+}
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[repr(C)]
+struct SystemProcessIdInformation {
+    process_id: usize,
+    image_name: UnicodeString,
+}
+
+type FnNtQuerySystemInformation =
+    unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
+
+static NT_QUERY_SYS_INFO: OnceLock<Option<FnNtQuerySystemInformation>> = OnceLock::new();
+
+fn load_nt_query_system_information() -> Option<FnNtQuerySystemInformation> {
+    *NT_QUERY_SYS_INFO.get_or_init(|| unsafe {
+        let dll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+        let hmod = GetModuleHandleW(PCWSTR(dll.as_ptr())).ok()?;
+        let proc = GetProcAddress(hmod, windows::core::s!("NtQuerySystemInformation"))?;
+        Some(std::mem::transmute(proc))
+    })
+}
+
+/// Handle-less kernel process image path lookup (`SystemProcessIdInformation = 88`).
+/// Pure read-only query; never opens a handle to the target process.
+unsafe fn query_process_image_path_nt(pid: u32) -> Option<String> {
+    const SYSTEM_PROCESS_ID_INFORMATION: u32 = 88;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+
+    let nt_query = load_nt_query_system_information()?;
+    let mut buf = vec![0u16; 512];
+    for _ in 0..2 {
+        let mut info = SystemProcessIdInformation {
+            process_id: pid as usize,
+            image_name: UnicodeString {
+                length: 0,
+                maximum_length: (buf.len() * 2).min(u16::MAX as usize) as u16,
+                buffer: buf.as_mut_ptr(),
+            },
+        };
+        let mut ret_len = 0u32;
+        let status = nt_query(
+            SYSTEM_PROCESS_ID_INFORMATION,
+            &mut info as *mut SystemProcessIdInformation as *mut c_void,
+            std::mem::size_of::<SystemProcessIdInformation>() as u32,
+            &mut ret_len,
+        );
+        if status >= 0 && info.image_name.length >= 2 {
+            let chars = (info.image_name.length as usize / 2).min(buf.len());
+            let s = String::from_utf16_lossy(&buf[..chars]);
+            let trimmed = s.trim_matches('\0');
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+            return None;
+        }
+        if status == STATUS_INFO_LENGTH_MISMATCH && info.image_name.maximum_length > 0 {
+            let needed = (info.image_name.maximum_length as usize / 2) + 8;
+            buf.resize(needed.min(4096), 0);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+static PE_NAME_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+
+unsafe fn query_pe_display_name_cached(exe_path: &str) -> Option<String> {
+    let cache = PE_NAME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(exe_path) {
+            return cached.clone();
+        }
+    }
+    let resolved = query_pe_display_name(exe_path);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(exe_path.to_string(), resolved.clone());
+    }
+    resolved
 }
 
 unsafe fn get_clean_window_title(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
@@ -248,6 +383,7 @@ unsafe fn query_pe_display_name(exe_path: &str) -> Option<String> {
 
 fn known_friendly_name(stem_lower: &str) -> Option<&'static str> {
     Some(match stem_lower {
+        "tslgame" | "tslgame_be" | "pubg" => "PUBG BATTLEGROUNDS",
         "valorant-win64-shipping" | "valorant" => "VALORANT",
         "overwatch" => "Overwatch 2",
         "r5apex" | "r5apex_dx12" => "Apex Legends",
@@ -259,12 +395,23 @@ fn known_friendly_name(stem_lower: &str) -> Option<&'static str> {
         "monsterhunterrise" => "Monster Hunter Rise",
         "rocketleague" => "Rocket League",
         "fpsaimtrainer-win64-shipping" | "fpsaimtrainer" => "KovaaK's",
+        "openvaim" => "openVaim",
         "7daystodie" => "7 Days to Die",
         "gta5" | "gta5_enhanced" | "playgtav" => "Grand Theft Auto V",
         "cs2" => "Counter-Strike 2",
         "fortniteclient-win64-shipping" => "Fortnite",
         "league of legends" => "League of Legends",
         "eldenring" => "ELDEN RING",
+        "marvel-win64-shipping" => "Marvel Rivals",
+        "deltaforceclient-win64-shipping" => "Delta Force",
+        "helldivers2" => "HELLDIVERS 2",
+        "cyberpunk2077" => "Cyberpunk 2077",
+        "destiny2" => "Destiny 2",
+        "bf2042" => "Battlefield 2042",
+        "genshinimpact" => "Genshin Impact",
+        "starrail" => "Honkai Star Rail",
+        "zenlesszonezero" => "Zenless Zone Zero",
+        "client-win64-shipping" => return None, // generic UE shipping name -> defer to PE/title
         "nightreign" | "start_protected_game" => return None, // defer to window title
         "vrchat" => "VRChat",
         "musedash" => "Muse Dash",
@@ -285,6 +432,7 @@ fn is_generic_engine_name(name: &str) -> bool {
         || lower.contains("unrealengine")
         || lower.contains("bootstrappackagedgame")
         || lower.contains("unityplayer")
+        || lower.contains("microsoft") && lower.contains("windows") && lower.contains("operating system")
         || lower == "shootergame"
         || lower == "game"
         || lower == "application"
@@ -354,5 +502,21 @@ mod tests {
         assert_eq!(sanitize_folder_name("nul.txt"), "nul.txt_App");
         assert_eq!(sanitize_folder_name("モンスターハンターライズ"), "モンスターハンターライズ");
         assert_eq!(sanitize_folder_name("Game: Name / Test... "), "Game Name Test");
+    }
+
+    #[test]
+    fn nt_process_id_info_resolves_current_process_without_open_process() {
+        let pid = std::process::id();
+        let nt_path = unsafe { query_process_image_path_nt(pid) };
+        let nt_str = nt_path.expect("NtQuerySystemInformation(88) should resolve current PID");
+        assert!(
+            nt_str.to_lowercase().ends_with(".exe"),
+            "Expected .exe NT image path, got '{}'",
+            nt_str
+        );
+        let (any_path, _) = unsafe { query_process_image_path_any(pid) };
+        assert!(any_path.unwrap_or_default().to_lowercase().ends_with(".exe"));
+        assert_eq!(known_friendly_name("tslgame"), Some("PUBG BATTLEGROUNDS"));
+        assert!(is_generic_engine_name("Microsoft® Windows® Operating System"));
     }
 }

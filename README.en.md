@@ -29,34 +29,35 @@
 Frames travel from capture through NV12 conversion and hardware encoding entirely inside GPU memory (VRAM), storing only encoded bitstreams in an `Arc<[u8]>` RAM ring buffer. Because the settings UI runs in an isolated child process, the background daemon runs at **0.214% total CPU** when the UI is closed—**~16× lighter** than AMD Adrenalin's conventional `AMDRSServ` background replay service on the same PC.
 
 <div align="center">
-  <img src="assets/benchmark_en.svg" alt="ReplayRS v2.1.1 vs AMDRSServ Performance Benchmark Chart" width="100%" />
+  <img src="assets/benchmark_en.svg" alt="ReplayRS v2.2.0 vs AMDRSServ Performance Benchmark Chart" width="100%" />
 </div>
 
 > **Testbed (same host, 10-second profiling)**: Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / Dual DisplayPort (`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` Portrait)  
 > **Capture Profile**: `2560×1440@60fps`, HEVC `30 Mbps`, `1 s` GOP, `360 s` RAM buffer, System Audio ON
 
-| Metric | Conventional (`AMDRSServ`) | `ReplayRS v2.1.1` (UI Closed) | `ReplayRS v2.1.1` (UI Visible-Silent) |
+| Metric | Conventional (`AMDRSServ`) | `ReplayRS v2.2.0` (UI Closed) | `ReplayRS v2.2.0` (UI Visible-Silent) |
 | --- | :---: | :---: | :---: |
 | **Daemon CPU (1-Core Equiv.)** | `~55.6%` | **`3.42%`** (~16× lighter) | `5.43%` |
 | **Daemon CPU (Total 16T)** | `~3.5%` | **`0.214%`** | `0.339%` |
 | **GPU `Video Codec Engine` (1440p60 HEVC)** | — | **`12.9–13.2%`** (Active) / **`0.72–1.34%`** (5 s Static) | **`-66%` to `-97%`** vs. `v2.0.0` (`38.9%`) |
 | **GPU `3D` Engine Overhead** | — | **`0.01%`** (Active capture) | **`-98%`** vs. `v2.0.0` (`0.52%`) |
+| **360 s / 1.35 GiB FastStart Save Time** | — | **`414.3 ms` (`3,329.8 MiB/s`)** | **~10× faster** vs. `v2.1.1` (`4.2–4.7 s`) |
 | **6-Min Live Gameplay MP4 Pacing (`stts`)** | — | **`16.667 ms` exact (`stts=1` · `60.0000 fps`)** | **0 gaps >17 ms** across 21,640 frames |
 | **Idle SSD Writes (10 s)** | — | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
 | **Settings UI CPU / Working Set** | — | **`0.000%` / `0 MB`** (not running) | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
 
 <details>
-<summary><strong>Expand version-by-version optimization history (Prototype → v1.0 → v2.0.0 → v2.1.1)</strong></summary>
+<summary><strong>Expand version-by-version optimization history (Prototype → v1.0 → v2.0.0 → v2.2.0)</strong></summary>
 
-| Metric | Previous / Baseline | `ReplayRS v2.1.1` | Improvement |
+| Metric | Previous / Baseline | `ReplayRS v2.2.0` | Improvement |
 | --- | :---: | :---: | :---: |
-| Capture Daemon CPU (Spin-loop → `v1.0` → `v2.1.1`) | `~20%` (1C) → `7.20%` (`0.45%` total) | **`3.42%`** (`0.214%` total) | **`-52.4%` vs. `v1.0`** |
-| Idle Disk Writes (`v1.0` initial → `v2.1.1`) | `5 ops / 5 s` (status file writes) | **`0 ops / 0 B`** | **Zero idle SSD writes** |
-| 1440p60 HEVC Active / Static VCN (`v2.0.0` → `v2.1.1`) | `38.0–38.9%` (constant) | **Active `12.9–13.2%` / 5 s Static `0.72–1.34%`** | **`-66%` to `-97%`** |
-| 6-Min Gameplay MP4 `stts` Entries (`v2.0.0` → `v2.1.1`) | `20,951` entries (`10.5–23.0 ms` wobble) | **`1` entry (`21,640 × 16.667 ms`)** | **Exact rational frame-grid PTS** |
+| Capture Daemon CPU (Spin-loop → `v1.0` → `v2.2.0`) | `~20%` (1C) → `7.20%` (`0.45%` total) | **`3.42%`** (`0.214%` total) | **`-52.4%` vs. `v1.0`** |
+| Idle Disk Writes (`v1.0` initial → `v2.2.0`) | `5 ops / 5 s` (status file writes) | **`0 ops / 0 B`** | **Zero idle SSD writes** |
+| 1440p60 HEVC Active / Static VCN (`v2.0.0` → `v2.2.0`) | `38.0–38.9%` (constant) | **Active `12.9–13.2%` / 5 s Static `0.72–1.34%`** | **`-66%` to `-97%`** |
+| 360 s / 1.35 GiB FastStart Save (`v2.1.1` → `v2.2.0`) | `4.2–4.7 s` (`IMFSinkWriter` + 2-pass rewrite) | **`414.3 ms` (`3,329.8 MiB/s`)** (1-pass `mp4_fast`) | **~10× faster (instant save)** |
+| 6-Min Gameplay MP4 `stts` Entries (`v2.0.0` → `v2.2.0`) | `20,951` entries (`10.5–23.0 ms` wobble) | **`1` entry (`21,640 × 16.667 ms`)** | **Exact rational PTS + MMCSS** |
 | Settings UI Idle CPU / Working Set | `~9.3%` (1C) / JA `144.3 MB` · ZH `212.7 MB` | **`0.000%`** / **JA `88.7–98.0 MB`** · **ZH `91.1 MB`** | **Zero idle repaints / `-32%` to `-57%`** |
-| 360 s Snapshot Slice (Worst case) | `~1.35 GB` deep-clone `memcpy` | **`Arc<[u8]>` zero-copy (`< 1 ms` lock)** | **No memcpy or RAM spike** |
-| Audio 2048f Chunk Cushion (`v2.0.0` → `v2.1.1`) | `0 ms` cushion (`2048 mod 480` underruns) | **`20 ms` pre-buffer + sync AAC init** | **Eliminates periodic underrun clicks** |
+| USB DAC Clock-Drift Protection (`v2.0.0` → `v2.2.0`) | `0 ms` cushion / periodic `42.67 ms` drops | **Adaptive `40 ms` PLL (±1000–2930 ppm)** | **Zero audio skips & clicks** |
 
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete benchmark methodology and architectural breakdown.
 
@@ -86,21 +87,21 @@ Extract a Portable ZIP from [GitHub Releases](https://github.com/Warabimochiy/Re
 
 | Area | Highlights |
 | --- | --- |
-| **Capture** | Full Monitor (`DXGI` + automatic `WGC` fallback on hybrid GPUs) · Per-Window (`WGC` borderless & auto re-attach) · Multi-monitor mixed-DPI interactive Region crop · Hardware HDR→SDR tone mapping · `15–120 fps` |
-| **Encoding & Buffer** | **AV1 / HEVC / H.264** · Multi-vendor HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · Low-overhead Speed/B=0/VBV presets · **Smart Idle VFR (2 fps after 5 s static)** · Exact rational `60.000 fps` grid pacing · Auto codec & CPU fallback · `5–600 s` RAM buffer (`768 MB` cap + LAA on x86) |
-| **Audio** | Event-driven **WASAPI** (system loopback + mic) · 48 kHz / 2048f AAC-aligned + **20 ms jitter cushion** · Automatic default-device switching (`IMMNotificationClient`) · Built-in BT HFP & 5.1/7.1 resampler/downmixer · 1-track Mixed or 2-track Separate AAC-LC |
-| **Saving & Live Rec** | Zero-reencode passthrough MP4 remuxer · **Web/SNS FastStart** (`moov` before `mdat` + `stco`/`co64` patching) · Per-app subfolder organization · Pre-write free-space guard · Zero-extra-GPU-cost live manual recording |
+| **Capture** | Full Monitor (`DXGI` instant cursor retry + automatic `WGC` fallback on hybrid GPUs) · Per-Window (**Minimized exclusive-fullscreen `[Min]` & Virtual Desktop discovery for PUBG etc.** / deferred WGC attach & auto re-attach) · Multi-monitor mixed-DPI interactive Region crop · Hardware HDR→SDR tone mapping · `15–120 fps` |
+| **Encoding & Buffer** | **AV1 / HEVC / H.264** · Multi-vendor HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · **MMCSS real-time priority (`Capture`/`Pro Audio`) & GPU thread priority** · 12–16 slot NV12 pool · Cached SPS/PPS/VPS/AV1 parameter-set re-injection & encoder fault recovery · **Smart Idle VFR (2 fps after 5 s static)** · Exact rational `60.000 fps` grid pacing · `5–600 s` RAM buffer (`768 MB` cap + LAA on x86) |
+| **Audio** | Event-driven **WASAPI** (system loopback + mic) · 48 kHz / 2048f AAC-aligned + **Adaptive clock-drift PLL (40 ms cushion · ±1000–2930 ppm USB DAC zero dropouts)** · Automatic default-device switching (`IMMNotificationClient`) · Built-in BT HFP & 5.1/7.1 resampler/downmixer · 1-track Mixed or 2-track Separate AAC-LC |
+| **Saving & Live Rec** | **Pure-Rust 1-Pass Native FastStart MP4 Muxer** (SSE2/SWAR scanner · 4 MiB buffer · `1.35 GiB` saved in **`414 ms`** · seamless `IMFSinkWriter` fallback) · Zero-I/O hotkey path · Per-app subfolder organization · Pre-write free-space guard · Zero-extra-GPU-cost live manual recording |
 | **UI, HUD, Tray & Updates** | 7-page Apple HIG × Fluent 2 × Linear dark UI (`Ctrl+K` multilingual search & live non-disruptive config reload) · **Built-in version display & WinHTTP + SHA-256 auto-updater** · Direct2D Acrylic HUD toast & `● REC` pill (`WDA_EXCLUDEFROMCAPTURE` default ON) · Self-healing 3-state tray · Synthesized "Velvet Double Tap" chime |
 | **i18n & Migration** | **4-language runtime hot-reload** (`Auto` / `JA` / `EN` / `ZH-CN` / `KO`) · Portable mode · Transparent legacy `AmdReplayRS` config & autostart migration |
 
 <details>
 <summary><strong>Expand detailed feature specifications (resolutions, bitrates, ring design, diagnostics)</strong></summary>
 
-- **Resolutions & Pacing**: `Native` / `1440p` / `1080p` / `720p` / `Custom` (`320×240` – `7680×4320`, even-aligned for NV12). `15–120 fps` paced by high-resolution `CreateWaitableTimerExW`, dynamically expanding the NV12 GPU surface pool from 8 to 12 slots above 60 fps.
+- **Resolutions & Pacing**: `Native` / `1440p` / `1080p` / `720p` / `Custom` (`320×240` – `7680×4320`, even-aligned for NV12). `15–120 fps` paced by high-resolution `CreateWaitableTimerExW` + MMCSS real-time thread priority, dynamically expanding the NV12 GPU surface pool from 12 to 16 slots above 60 fps.
 - **HDR → SDR Tone Mapping**: `IDXGIOutput5::DuplicateOutput1` (scRGB fp16 / 10-bit PQ) on DXGI and `R16G16B16A16Float` on WGC, hardware-converted to BT.709 Studio NV12 via `ID3D11VideoContext1`.
 - **Rate Control & Ring Buffer (`src/ring_buffer.rs`)**: Peak-Constrained `VBR` / `CBR` / `Quality`, `2–150 Mbps` (default `25 Mbps`), GOP `1–5 s` (default `2 s`), Replay Duration `5–600 s` (default `60 s`) with live RAM estimation. O(1) amortized GOP-aligned trimming and O(log N) binary-search snapshots.
 - **Audio Details (`src/audio.rs`)**: AAC-LC `96 / 128 / 160 / 192 kbps`, independent `0–200%` system/mic gain sliders, live stereo peak VU meters over lock-free shared memory (`Local\ReplayRS_Telemetry_V3`), and stateful phase-continuous Rust resampler (`NativeResamplerState`) + surround downmixer.
-- **Output & FastStart (`src/muxer.rs` / `src/app_detect.rs`)**: Saves to `{OutputDir}/{AppName}/{AppName}_YYYY-MM-DD_HH-MM-SS.mp4` with safe reserved-name/Unicode sanitization and collision numbering. FastStart enables instant streaming playback on Discord, X, YouTube, and browsers.
+- **Output & 1-Pass FastStart (`src/mp4_fast.rs` / `src/muxer.rs` / `src/app_detect.rs`)**: Saves to `{OutputDir}/{AppName}/{AppName}_YYYY-MM-DD_HH-MM-SS.mp4` with safe reserved-name/Unicode sanitization and collision numbering. Streams `ftyp` + `moov` + 1 s interleaved `mdat` in a single pass for instant playback on Discord, X, YouTube, and browsers.
 - **Settings UI & Diagnostics (`src/ui.rs` / `src/overlay.rs` / `src/sound.rs`)**: Overview Bento Grid (status, live VU meters, recent clips) + Basic (3 pages) + Advanced (3 pages), Compatibility Preflight, Export/Import config, path/hotkey/language-preserving reset, 512 KB UTF-8-safe rotating `diagnostic.log` viewer, zero-idle-redraw Direct2D Acrylic HUD, and procedural 48 kHz stereo PCM audio cues with zero external WAV assets.
 
 </details>
@@ -112,7 +113,7 @@ Extract a Portable ZIP from [GitHub Releases](https://github.com/Warabimochiy/Re
 Designed from day one to coexist safely with kernel-level competitive anti-cheat systems (**Vanguard, Ricochet, Easy Anti-Cheat, BattlEye**):
 
 - **Zero DLL Injection & Zero API Hooking**: Never injects overlay DLLs or hooks DirectX `Present()` inside game processes. Capture relies exclusively on standard Windows compositor APIs (`DXGI Desktop Duplication`, `WGC`) and user-mode `WASAPI`.
-- **Zero Game Memory Reads & Zero Kernel Drivers**: Per-app folder naming uses only `GetForegroundWindow` and minimal-privilege `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW` (gracefully falling back to `"Desktop"` if a protected process denies access). Never requests `PROCESS_VM_READ` or debugging privileges.
+- **Zero Game Memory Reads & Zero Kernel Drivers**: Per-app folder naming and window listing use `GetForegroundWindow` and minimal-privilege `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW`. When kernel anti-cheat denies `OpenProcess`, ReplayRS falls back to **read-only, handle-less `NtQuerySystemInformation(SystemProcessIdInformation)`** to resolve the executable name without ever opening a process handle (and falls back cleanly to the window title or `"Desktop"`). Never requests `PROCESS_VM_READ` or debugging privileges.
 - **Zero Telemetry & Zero Third-Party HTTP Crates**: Zero analytics or tracking of any kind. The only optional network request is checking/downloading official GitHub Releases via native Windows **WinHTTP (TLS 1.3, HTTPS-only redirects)** with fail-closed streaming **SHA-256** verification—disable *"Automatically check for updates"* in Settings for 100% offline operation.
 - **Capture Exclusion (Default ON)**: `WDA_EXCLUDEFROMCAPTURE` keeps the settings window, notification HUD, and `● REC` pill invisible to recordings and screen shares.
 
@@ -124,11 +125,11 @@ Designed from day one to coexist safely with kernel-level competitive anti-cheat
 flowchart TB
   subgraph Daemon["ReplayRS.exe (Background Daemon · 0.214% CPU)"]
     CAP["DXGI / WGC Capture<br/>(BGRA / HDR fp16 / 10-bit PQ)"]
-    VP["D3D11 VideoProcessor<br/>(GPU Crop / Scale / HDR→SDR → NV12 Pool 8–12)"]
-    ENC["Async HW MFT Encoder<br/>(AMD / NVIDIA / Intel / DX12 · SW Fallback)"]
-    AUDIO["WASAPI Loopback & Mic<br/>(2048-frame AAC-LC 1/2-Track)"]
+    VP["D3D11 VideoProcessor<br/>(GPU Crop / Scale / HDR→SDR → NV12 Pool 12–16)"]
+    ENC["Async HW MFT Encoder · MMCSS Capture<br/>(AMD / NVIDIA / Intel / DX12 · SW Fallback)"]
+    AUDIO["WASAPI Loopback & Mic · MMCSS Pro Audio<br/>(2048f AAC-LC · Adaptive Clock-Drift PLL)"]
     RING["RAM Ring Buffer (Arc&lt;[u8]&gt;)<br/>0 ops / 0 B Idle SSD Writes"]
-    MUX["Passthrough MP4 Muxer<br/>+ Web/SNS FastStart (moov/stco/co64)"]
+    MUX["1-Pass Native FastStart MP4 Muxer<br/>(414 ms / 1.35 GiB · IMFSinkWriter Fallback)"]
     CAP -->|"VRAM Zero-Copy"| VP -->|"SlotLease / IMFTrackedSample"| ENC
     ENC --> RING
     AUDIO --> RING
@@ -150,7 +151,7 @@ All icons are generated procedurally in Rust via a supersampled SDF squircle ren
 | <img src="assets/app_preview_256.png" alt="Active Icon" width="68" /> | <img src="assets/icon_rec_preview_128.png" alt="Live Recording Icon" width="68" /> | <img src="assets/icon_pause_preview_128.png" alt="Paused Icon" width="68" /> |
 | Obsidian + Ruby Core | Glowing Ruby Rim + Core | Muted Graphite + Pause Bars |
 
-For full color tokens, synchronization invariants, and all 22 module specs, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+For full color tokens, synchronization invariants, and all 24 module specs, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -165,7 +166,7 @@ We explicitly distinguish **live-verified hardware** from **implemented but not 
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ Verified Live | Tested on Windows 11 Pro 26H2 (Build 26300) |
 | **OS** | Windows 10 (1809–22H2) | 🧪 Implemented / Unverified on HW | Build checks & API fallbacks implemented; physical Win10 host untested |
-| **Arch** | x64 (`x86_64`) & x86 (`i686`) | ✅ Verified Live | CI + 24/24 unit tests on both targets; x64 7/7 live E2E (6 HW + 1 WinHTTP); x86 live HEVC capture |
+| **Arch** | x64 (`x86_64`) & x86 (`i686`) | ✅ Verified Live | CI + 40/40 unit tests on both targets; x64 10/10 live E2E (9 HW + 1 WinHTTP); x86 live HEVC capture |
 | **Arch** | ARM64 (`aarch64`) | ⚠️ Unverified | Runs under Win11 x64 emulation; native ARM64 build untested |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ Verified Live | Verified H.264 / HEVC / AV1 HW capture on Radeon RX 9070 XT |
 | **GPU** | NVIDIA (NVENC) & Intel (QSV) | 🧪 Implemented / Unverified on HW | PCI ID & MFT vendor selection implemented & unit-tested; physical HW untested |
@@ -190,7 +191,7 @@ Prerequisites: **Rust (stable, edition 2021)** + **Visual Studio Build Tools (Wi
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# Run 24 hardware-independent unit tests / 7 live HW + WinHTTP E2E tests
+# Run 40 hardware-independent unit tests / 10 live E2E tests (9 HW + 1 WinHTTP)
 cargo test
 cargo test -- --ignored --test-threads=1
 

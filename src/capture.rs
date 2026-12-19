@@ -40,9 +40,9 @@ use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGID
 
 pub fn nv12_pool_size_for_fps(fps: u32) -> usize {
     if fps > 60 {
-        12
+        16
     } else {
-        8
+        12
     }
 }
 
@@ -358,6 +358,7 @@ impl GpuCapture {
                 .cast()
                 .map_err(|e| format!("Cast ID3D11Multithread: {}", e))?;
             let _ = mt.SetMultithreadProtected(true);
+            let _ = crate::rt_prio::try_boost_gpu_thread_priority(&device);
 
             let mut reset_token = 0u32;
             let mut dxgi_manager = None;
@@ -570,12 +571,26 @@ impl GpuCapture {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut desktop_res: Option<IDXGIResource> = None;
 
-            // Borrow `duplication` directly without COM clone (AddRef/Release) on every 60Hz tick
-            let acquire_res = self
-                .duplication
-                .as_ref()
-                .unwrap()
-                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res);
+            // Borrow `duplication` directly without COM clone (AddRef/Release) on every 60Hz tick.
+            // If the first acquire is a cursor-only metadata update, release it immediately and
+            // perform one non-blocking AcquireNextFrame(0) so an already-queued real game present
+            // is never delayed by a frame during fast mouse movement!
+            let acquire_res = {
+                let dup = self.duplication.as_ref().unwrap();
+                let r = dup.AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res);
+                if r.is_ok()
+                    && frame_info.LastPresentTime == 0
+                    && frame_info.AccumulatedFrames == 0
+                    && self.has_valid_frame
+                {
+                    desktop_res = None;
+                    let _ = dup.ReleaseFrame();
+                    frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+                    dup.AcquireNextFrame(0, &mut frame_info, &mut desktop_res)
+                } else {
+                    r
+                }
+            };
 
             match acquire_res {
                 Ok(()) => {
@@ -807,6 +822,10 @@ pub unsafe fn create_video_processor(
     let vp = video_device
         .CreateVideoProcessor(&vp_enum, 0)
         .map_err(|e| format!("CreateVideoProcessor: {}", e))?;
+
+    // Disable driver auto-processing (edge enhancement / denoise / deinterlace heuristics)
+    // so VideoProcessorBlt executes as a pure hardware CSC/scale blit with minimum GPU load.
+    video_context.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
 
     let mut in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE::default();
     in_cs._bitfield = 0; // RGB full range (0..255)

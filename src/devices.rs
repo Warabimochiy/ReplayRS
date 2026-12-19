@@ -1,9 +1,13 @@
 use crate::app_detect;
+use crate::config::AppConfig;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
-use windows::Win32::Graphics::Gdi::{MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::Media::Audio::{
     eCapture, eRender, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
@@ -14,9 +18,10 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumWindows, GetClassNameW, GetWindowLongW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, GWL_EXSTYLE, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone)]
@@ -43,6 +48,7 @@ pub struct WindowInfo {
     pub app_name: String,
     pub width: u32,
     pub height: u32,
+    pub is_minimized: bool,
 }
 
 impl WindowInfo {
@@ -52,6 +58,7 @@ impl WindowInfo {
         } else {
             self.title.clone()
         };
+        let min_tag = if self.is_minimized { " [Min]" } else { "" };
         if !self.app_name.is_empty()
             && self.app_name != "Desktop"
             && !short_title
@@ -59,11 +66,11 @@ impl WindowInfo {
                 .contains(&self.app_name.to_lowercase())
         {
             format!(
-                "[{}] {} ({}×{})",
-                self.app_name, short_title, self.width, self.height
+                "[{}] {} ({}×{}){}",
+                self.app_name, short_title, self.width, self.height, min_tag
             )
         } else {
-            format!("{} ({}×{})", short_title, self.width, self.height)
+            format!("{} ({}×{}){}", short_title, self.width, self.height, min_tag)
         }
     }
 
@@ -73,15 +80,16 @@ impl WindowInfo {
         } else {
             self.title.clone()
         };
+        let min_tag = if self.is_minimized { " [Min]" } else { "" };
         if !self.app_name.is_empty()
             && self.app_name != "Desktop"
             && !short_title
                 .to_lowercase()
                 .contains(&self.app_name.to_lowercase())
         {
-            format!("[{}] {}", self.app_name, short_title)
+            format!("[{}] {}{}", self.app_name, short_title, min_tag)
         } else {
-            short_title
+            format!("{}{}", short_title, min_tag)
         }
     }
 }
@@ -214,29 +222,68 @@ fn utf16_slice_to_string(slice: &[u16]) -> String {
     String::from_utf16_lossy(&slice[..end])
 }
 
+fn rect_is_valid_capture_size(r: &RECT) -> bool {
+    (r.right - r.left).unsigned_abs() >= 64 && (r.bottom - r.top).unsigned_abs() >= 64
+}
+
+unsafe fn get_monitor_rect_for_window(hwnd: HWND) -> Option<RECT> {
+    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(hmon, &mut mi).as_bool() && rect_is_valid_capture_size(&mi.rcMonitor) {
+        Some(mi.rcMonitor)
+    } else {
+        None
+    }
+}
+
 pub fn get_window_bounds(hwnd: HWND) -> Option<RECT> {
     unsafe {
         if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
             return None;
         }
-        let mut rect = RECT::default();
-        if DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut rect as *mut RECT as *mut _,
-            std::mem::size_of::<RECT>() as u32,
-        )
-        .is_ok()
-            && rect.right > rect.left
-            && rect.bottom > rect.top
-        {
-            return Some(rect);
+        // Exclusive fullscreen games (e.g. PUBG) automatically minimize (`IsIconic == true`)
+        // when the user Alt-Tabs to ReplayRS Settings/Tray. Their live rect becomes
+        // (-32000, -32000, 160x28), so read the restored placement rect or monitor bounds instead.
+        let is_iconic = IsIconic(hwnd).as_bool();
+        if !is_iconic {
+            let mut rect = RECT::default();
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rect as *mut RECT as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok()
+                && rect_is_valid_capture_size(&rect)
+            {
+                return Some(rect);
+            }
+            if GetWindowRect(hwnd, &mut rect).is_ok() && rect_is_valid_capture_size(&rect) {
+                return Some(rect);
+            }
         }
-        if GetWindowRect(hwnd, &mut rect).is_ok() && rect.right > rect.left && rect.bottom > rect.top
-        {
-            return Some(rect);
+
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+            // If the minimized window will restore maximized/fullscreen, report the monitor's
+            // full resolution rather than a stale smaller normal rect.
+            if (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0 {
+                if let Some(mon_r) = get_monitor_rect_for_window(hwnd) {
+                    return Some(mon_r);
+                }
+            }
+            let r = wp.rcNormalPosition;
+            if rect_is_valid_capture_size(&r) {
+                return Some(r);
+            }
         }
-        None
+        get_monitor_rect_for_window(hwnd)
     }
 }
 
@@ -249,21 +296,11 @@ pub fn enumerate_capturable_windows() -> Vec<WindowInfo> {
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut EnumCtx);
 
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
 
-        // Skip cloaked UWP / virtual desktop background windows
-        let mut cloaked: u32 = 0;
-        let _ = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut u32 as *mut _,
-            std::mem::size_of::<u32>() as u32,
-        );
-        if cloaked != 0 {
-            return BOOL(1);
-        }
+        let is_minimized = IsIconic(hwnd).as_bool();
 
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0 {
@@ -299,17 +336,38 @@ pub fn enumerate_capturable_windows() -> Vec<WindowInfo> {
 
         let mut cls_buf = [0u16; 128];
         let cls_len = GetClassNameW(hwnd, &mut cls_buf);
-        if cls_len > 0 {
-            let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
-            if matches!(
-                cls.as_str(),
-                "Progman"
-                    | "WorkerW"
-                    | "Shell_TrayWnd"
-                    | "Shell_SecondaryTrayWnd"
-                    | "Windows.UI.Core.CoreWindow"
-                    | "NotifyIconOverflowWindow"
-            ) {
+        let cls = if cls_len > 0 {
+            String::from_utf16_lossy(&cls_buf[..cls_len as usize])
+        } else {
+            String::new()
+        };
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "NotifyIconOverflowWindow"
+        ) {
+            return BOOL(1);
+        }
+
+        // Skip cloaked UWP background/suspended apps (`ApplicationFrameWindow`) and app-cloaked
+        // hidden helper windows (`DWM_CLOAKED_APP = 1` / `DWM_CLOAKED_INHERITED = 4`), while
+        // keeping minimized Win32/DirectX fullscreen games (e.g. PUBG Alt-Tabbed to taskbar)
+        // and Win32 windows hosted on another Virtual Desktop (`DWM_CLOAKED_SHELL = 2`).
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            let is_uwp_frame = cls == "ApplicationFrameWindow";
+            let is_shell_only_cloak = cloaked == 2; // DWM_CLOAKED_SHELL
+            if is_uwp_frame || (!is_minimized && !is_shell_only_cloak) {
                 return BOOL(1);
             }
         }
@@ -323,7 +381,7 @@ pub fn enumerate_capturable_windows() -> Vec<WindowInfo> {
             return BOOL(1);
         }
 
-        let exe_stem = app_detect::query_hwnd_exe_stem(hwnd);
+        let (exe_stem, app_name) = app_detect::detect_window_exe_and_app_name(hwnd);
         let exe_lower = exe_stem.to_lowercase();
         if matches!(
             exe_lower.as_str(),
@@ -338,7 +396,6 @@ pub fn enumerate_capturable_windows() -> Vec<WindowInfo> {
             return BOOL(1);
         }
 
-        let app_name = app_detect::detect_app_name_for_hwnd(hwnd);
         ctx.list.push(WindowInfo {
             hwnd: hwnd.0 as usize,
             pid,
@@ -347,6 +404,7 @@ pub fn enumerate_capturable_windows() -> Vec<WindowInfo> {
             app_name,
             width: w,
             height: h,
+            is_minimized,
         });
         BOOL(1)
     }
@@ -401,4 +459,70 @@ pub fn resolve_target_window(
         }
     }
     None
+}
+
+/// Consistent target-window matcher shared by Settings UI (current label, dropdown selection,
+/// Native resolution lookup) and the System Tray menu checkmark.
+/// Guards HWND reuse against an unrelated executable while supporting empty-`exe_stem`
+/// anti-cheat/elevated windows cleanly via HWND or title match.
+pub fn matches_target_window(cfg: &AppConfig, w: &WindowInfo) -> bool {
+    let hwnd_matches = cfg.target_window_hwnd != 0
+        && w.hwnd == cfg.target_window_hwnd
+        && (cfg.target_window_exe.is_empty()
+            || w.exe_stem.is_empty()
+            || w.exe_stem.eq_ignore_ascii_case(&cfg.target_window_exe));
+    hwnd_matches
+        || (!cfg.target_window_exe.is_empty()
+            && w.exe_stem.eq_ignore_ascii_case(&cfg.target_window_exe)
+            && w.title == cfg.target_window_title)
+        || (cfg.target_window_exe.is_empty()
+            && !cfg.target_window_title.is_empty()
+            && w.title == cfg.target_window_title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, ShowWindow, SW_SHOWMINIMIZED, WINDOW_EX_STYLE,
+        WS_OVERLAPPEDWINDOW,
+    };
+
+    #[test]
+    fn get_window_bounds_recovers_restored_rect_for_minimized_window() {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("ReplayRS_MinimizedTest"),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                1280,
+                720,
+                HWND::default(),
+                None,
+                None,
+                None,
+            )
+            .expect("CreateWindowExW test window");
+
+            let _ = ShowWindow(hwnd, SW_SHOWMINIMIZED);
+            assert!(IsIconic(hwnd).as_bool(), "Test window should be minimized");
+
+            let bounds = get_window_bounds(hwnd).expect("Minimized window must return restored bounds");
+            let w = (bounds.right - bounds.left).unsigned_abs();
+            let h = (bounds.bottom - bounds.top).unsigned_abs();
+            let _ = DestroyWindow(hwnd);
+
+            assert!(
+                w >= 1200 && h >= 680,
+                "Expected restored ~1280x720 bounds for minimized window, got {}x{} ({:?})",
+                w,
+                h,
+                bounds
+            );
+        }
+    }
 }

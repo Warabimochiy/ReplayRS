@@ -6,8 +6,8 @@ use crate::config::{
     ResolutionPreset, VideoCodec,
 };
 use crate::devices::{
-    enumerate_audio_devices, enumerate_capturable_windows, enumerate_monitors, AudioDeviceInfo,
-    MonitorInfo, WindowInfo,
+    enumerate_audio_devices, enumerate_capturable_windows, enumerate_monitors,
+    matches_target_window, AudioDeviceInfo, MonitorInfo, WindowInfo,
 };
 use crate::diag;
 use crate::i18n::{self, Language, ResolvedLang};
@@ -2228,14 +2228,10 @@ impl SettingsApp {
                     setting_row(ui, tr.cap_target_win, tr.cap_target_win_hint, |ui| {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                let matched = self.windows.iter().find(|w| {
-                                    (self.cfg.target_window_hwnd != 0
-                                        && w.hwnd == self.cfg.target_window_hwnd)
-                                        || (!self.cfg.target_window_exe.is_empty()
-                                            && w.exe_stem
-                                                .eq_ignore_ascii_case(&self.cfg.target_window_exe)
-                                            && w.title == self.cfg.target_window_title)
-                                });
+                                let matched = self
+                                    .windows
+                                    .iter()
+                                    .find(|w| matches_target_window(&self.cfg, w));
                                 let cur_win_label = if let Some(w) = matched {
                                     w.display_label()
                                 } else if !self.cfg.target_window_title.is_empty() {
@@ -2255,13 +2251,7 @@ impl SettingsApp {
                                             );
                                         }
                                         for w in &self.windows {
-                                            let selected = self.cfg.target_window_hwnd == w.hwnd
-                                                || (!self.cfg.target_window_exe.is_empty()
-                                                    && self
-                                                        .cfg
-                                                        .target_window_exe
-                                                        .eq_ignore_ascii_case(&w.exe_stem)
-                                                    && self.cfg.target_window_title == w.title);
+                                            let selected = matches_target_window(&self.cfg, w);
                                             if ui
                                                 .selectable_label(selected, w.display_label())
                                                 .clicked()
@@ -2287,6 +2277,12 @@ impl SettingsApp {
                                     ))
                                     .size(11.0)
                                     .color(TEXT_MUTED),
+                                );
+                            } else if !self.cfg.target_window_title.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(&self.cfg.target_window_title)
+                                        .size(11.0)
+                                        .color(TEXT_MUTED),
                                 );
                             } else {
                                 ui.label(
@@ -2429,12 +2425,7 @@ impl SettingsApp {
             CaptureTargetMode::Window => self
                 .windows
                 .iter()
-                .find(|w| {
-                    (self.cfg.target_window_hwnd != 0 && w.hwnd == self.cfg.target_window_hwnd)
-                        || (!self.cfg.target_window_exe.is_empty()
-                            && w.exe_stem.eq_ignore_ascii_case(&self.cfg.target_window_exe)
-                            && w.title == self.cfg.target_window_title)
-                })
+                .find(|w| matches_target_window(&self.cfg, w))
                 .or_else(|| {
                     self.windows.iter().find(|w| {
                         !self.cfg.target_window_exe.is_empty()
@@ -5101,5 +5092,57 @@ mod tests {
             assert!(idx.iter().any(|e| e.card_key == "adv_compat" && e.keywords.contains("faststart")));
             assert!(idx.iter().any(|e| e.card_key == "capture_compat" && e.keywords.contains("wgc")));
         }
+    }
+
+    #[test]
+    fn matches_target_window_handles_hwnd_exe_and_empty_exe_anticheat_windows() {
+        let pubg_protected = WindowInfo {
+            hwnd: 0x1234,
+            pid: 4242,
+            title: "PUBG: BATTLEGROUNDS".to_string(),
+            exe_stem: String::new(),
+            app_name: "PUBG BATTLEGROUNDS".to_string(),
+            width: 2560,
+            height: 1440,
+            is_minimized: true,
+        };
+        let other = WindowInfo {
+            hwnd: 0x5678,
+            pid: 9999,
+            title: "Notepad".to_string(),
+            exe_stem: "notepad".to_string(),
+            app_name: "Notepad".to_string(),
+            width: 800,
+            height: 600,
+            is_minimized: false,
+        };
+
+        // Empty exe_stem + title match (e.g. anti-cheat / elevated game reopened with new HWND)
+        let mut cfg = AppConfig::default();
+        cfg.target_window_hwnd = 0x9999; // stale HWND from previous launch
+        cfg.target_window_exe = String::new();
+        cfg.target_window_title = "PUBG: BATTLEGROUNDS".to_string();
+        assert!(matches_target_window(&cfg, &pubg_protected));
+        assert!(!matches_target_window(&cfg, &other));
+
+        // Exact HWND match wins even if title changed dynamically
+        cfg.target_window_hwnd = 0x1234;
+        cfg.target_window_title = "Old Lobby Title".to_string();
+        assert!(matches_target_window(&cfg, &pubg_protected));
+
+        // Recycled HWND belonging to a different known executable must NOT match
+        let mut cfg_recycled = AppConfig::default();
+        cfg_recycled.target_window_hwnd = 0x5678;
+        cfg_recycled.target_window_exe = "TslGame".to_string();
+        cfg_recycled.target_window_title = "PUBG: BATTLEGROUNDS".to_string();
+        assert!(
+            !matches_target_window(&cfg_recycled, &other),
+            "Recycled HWND reused by unrelated exe must not false-match"
+        );
+
+        // Empty config must never match any window (including hwnd == 0 guard)
+        let empty = AppConfig::default();
+        assert!(!matches_target_window(&empty, &pubg_protected));
+        assert!(!matches_target_window(&empty, &other));
     }
 }

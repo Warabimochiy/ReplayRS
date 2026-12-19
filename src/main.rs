@@ -10,10 +10,12 @@ mod devices;
 mod diag;
 mod engine;
 mod i18n;
+mod mp4_fast;
 mod muxer;
 mod overlay;
 mod region_select;
 mod ring_buffer;
+mod rt_prio;
 mod sound;
 mod telemetry;
 mod tray;
@@ -406,6 +408,149 @@ mod hw_e2e_tests {
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
+    fn verify_mp4_with_ffmpeg(path: &std::path::Path) {
+        let ffmpeg = std::path::Path::new(r"C:\Program Files\LosslessCut\resources\ffmpeg.exe");
+        if !ffmpeg.exists() {
+            println!(
+                "ffmpeg not found at {} (skipping ffmpeg decode check)",
+                ffmpeg.display()
+            );
+            return;
+        }
+        let out = std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-f", "null", "-"])
+            .output()
+            .expect("failed to execute ffmpeg");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stderr.trim().is_empty(),
+            "ffmpeg decode check failed on {} (status={:?}):\n{}",
+            path.display(),
+            out.status.code(),
+            stderr
+        );
+        println!("ffmpeg -v error decode OK: {}", path.display());
+    }
+
+    /// Inspect decoded audio timestamps (`first_ts_ms`, `max_gap_ms`, `count`) via `IMFSourceReader`.
+    fn inspect_mp4_audio_timestamps(path: &std::path::Path) -> Result<(f64, f64, u32), String> {
+        unsafe {
+            let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            MFStartup(MF_VERSION, 0).map_err(|e| format!("MFStartup: {e}"))?;
+            let res = (|| -> Result<(f64, f64, u32), String> {
+                let wide: Vec<u16> = path
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let reader: IMFSourceReader =
+                    MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None)
+                        .map_err(|e| format!("MFCreateSourceReaderFromURL: {e}"))?;
+                let atype = MFCreateMediaType().map_err(|e| format!("{e}"))?;
+                let _ = atype.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+                let _ = atype.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM);
+                let _ = atype.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+                reader
+                    .SetCurrentMediaType(
+                        MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
+                        None,
+                        &atype,
+                    )
+                    .map_err(|e| format!("Audio SetCurrentMediaType: {e}"))?;
+
+                let mut first_ts_ms: Option<f64> = None;
+                let mut prev_ts_ms: Option<f64> = None;
+                let mut max_gap_ms: f64 = 0.0;
+                let mut count = 0u32;
+                for _ in 0..1000 {
+                    let mut flags = 0u32;
+                    let mut ts: i64 = 0;
+                    let mut sample = None;
+                    if reader
+                        .ReadSample(
+                            MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
+                            0,
+                            None,
+                            Some(&mut flags),
+                            Some(&mut ts),
+                            Some(&mut sample),
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if sample.is_some() {
+                        let ts_ms = ts as f64 / 10_000.0;
+                        if first_ts_ms.is_none() {
+                            first_ts_ms = Some(ts_ms);
+                        }
+                        if let Some(prev) = prev_ts_ms {
+                            let gap = ts_ms - prev;
+                            if gap > max_gap_ms {
+                                max_gap_ms = gap;
+                            }
+                        }
+                        prev_ts_ms = Some(ts_ms);
+                        count += 1;
+                    }
+                    if (flags & 0x2) != 0 {
+                        break;
+                    }
+                }
+                Ok((first_ts_ms.unwrap_or(-1.0), max_gap_ms, count))
+            })();
+            let _ = MFShutdown();
+            if com {
+                CoUninitialize();
+            }
+            res
+        }
+    }
+
+    /// Inspect audio packet PTS list (`first_pts_ms`, `max_gap_ms`) via LosslessCut `ffprobe.exe` if present.
+    fn inspect_mp4_audio_pts_with_ffprobe(path: &std::path::Path) -> Option<(f64, f64)> {
+        let ffprobe = std::path::Path::new(r"C:\Program Files\LosslessCut\resources\ffprobe.exe");
+        if !ffprobe.exists() {
+            return None;
+        }
+        let out = std::process::Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "packet=pts_time",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let pts_ms: Vec<f64> = stdout
+            .lines()
+            .filter_map(|l| l.trim().parse::<f64>().ok().map(|s| s * 1000.0))
+            .collect();
+        if pts_ms.len() < 2 {
+            return None;
+        }
+        let first = pts_ms[0];
+        let mut max_gap = 0.0f64;
+        for w in pts_ms.windows(2) {
+            let g = w[1] - w[0];
+            if g > max_gap {
+                max_gap = g;
+            }
+        }
+        Some((first, max_gap))
+    }
+
     fn inspect_mp4(path: &std::path::Path) -> Result<(u32, u32, u32, f32, f32, f64, u32), String> {
         unsafe {
             let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
@@ -690,6 +835,7 @@ mod hw_e2e_tests {
 
         let (path, dur) = save_res.expect("snapshot 2-track save failed");
         let (vf, acnt, apkt, peak, rms, max_gap, gaps25) = inspect_mp4(&path).expect("inspect snap 2-track mp4");
+        verify_mp4_with_ffmpeg(&path);
         println!(
             "Snapshot 2-Track MP4: dur={:.2}s vf={} max_gap={:.1}ms gaps>25ms={} acnt={} apkt={} tr1_peak={:.3} rms={:.4}",
             dur, vf, max_gap, gaps25, acnt, apkt, peak, rms
@@ -834,14 +980,29 @@ mod hw_e2e_tests {
 
             let (path, dur) = save_res.expect("native smooth save_replay failed");
             let is_fs = muxer::verify_mp4_is_faststart(&path).expect("verify faststart");
+            let file_head = {
+                use std::io::Read;
+                let mut f = fs::File::open(&path).unwrap();
+                let mut buf = vec![0u8; 512 * 1024];
+                let n = f.read(&mut buf).unwrap_or(0);
+                buf.truncate(n);
+                buf
+            };
+            let used_mp4_fast = file_head.windows(12).any(|w| w == b"VideoHandler");
             let (vf, acnt, apkt, peak, rms, max_gap, gaps25) =
                 inspect_mp4(&path).expect("inspect native smooth mp4");
+            verify_mp4_with_ffmpeg(&path);
             println!(
-                "Native Smooth ({:?} / {}): faststart={} dur={:.2}s vf={} dropped={} max_gap={:.1}ms gaps>25ms={} acnt={} apkt={} peak={:.3} rms={:.4}",
-                codec, pipe.encoder_name, is_fs, dur, vf, st.dropped_frames_total, max_gap, gaps25, acnt, apkt, peak, rms
+                "Native Smooth ({:?} / {}): faststart={} mp4_fast={} dur={:.2}s vf={} dropped={} max_gap={:.1}ms gaps>25ms={} acnt={} apkt={} peak={:.3} rms={:.4}",
+                codec, pipe.encoder_name, is_fs, used_mp4_fast, dur, vf, st.dropped_frames_total, max_gap, gaps25, acnt, apkt, peak, rms
             );
             let _ = fs::remove_dir_all(&out_dir);
             assert!(is_fs, "Expected FastStart MP4");
+            assert!(
+                used_mp4_fast,
+                "Expected single-pass mp4_fast without IMFSinkWriter fallback for {:?}",
+                codec
+            );
             assert!(dur >= 2.3, "Expected >=2.3s clip duration, got {:.2}s", dur);
             assert_eq!(st.dropped_frames_total, 0, "Expected 0 dropped frames for {:?}", codec);
             // If screen was active (e.g. desktop UI running), verify ZERO stutter gaps (>25ms)!
@@ -860,5 +1021,375 @@ mod hw_e2e_tests {
             assert_eq!(acnt, 1);
             assert!(peak > 0.01, "Expected non-silent audio, peak={}", peak);
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn hw_e2e_av1_benchmark_and_window_enum() {
+        // 1. Live Win32 window enumeration + minimized bounds check
+        let wins = devices::enumerate_capturable_windows();
+        let min_count = wins.iter().filter(|w| w.is_minimized).count();
+        println!(
+            "Enumerated {} capturable windows ({} minimized):",
+            wins.len(),
+            min_count
+        );
+        for w in &wins {
+            let hwnd = windows::Win32::Foundation::HWND(w.hwnd as *mut std::ffi::c_void);
+            let bounds = devices::get_window_bounds(hwnd);
+            if w.is_minimized {
+                println!("  [MIN] {} -> bounds={:?}", w.display_label(), bounds);
+            }
+            if let Some(rc) = bounds {
+                let width = rc.right - rc.left;
+                let height = rc.bottom - rc.top;
+                assert!(
+                    width >= 64 && height >= 64,
+                    "Invalid bounds {}x{} for window '{}'",
+                    width,
+                    height,
+                    w.display_label()
+                );
+            }
+        }
+        assert!(!wins.is_empty(), "Expected at least 1 capturable window on active desktop");
+
+        // 2. Hotkey-thread foreground HWND capture latency check (< 1ms!)
+        let t0 = Instant::now();
+        let fg = app_detect::capture_foreground_hwnd();
+        let fg_us = t0.elapsed().as_micros();
+        let app_name = app_detect::detect_app_name_for_raw_hwnd(fg);
+        let t1 = Instant::now();
+        let app_name_cached = app_detect::detect_app_name_for_raw_hwnd(fg);
+        let cached_us = t1.elapsed().as_micros();
+        println!(
+            "Foreground capture={}us, app='{}', cached_lookup={}us",
+            fg_us, app_name, cached_us
+        );
+        assert_eq!(app_name, app_name_cached);
+        assert!(fg_us < 5_000, "capture_foreground_hwnd must be instant, took {}us", fg_us);
+
+        // 3. Hardware AV1 E2E (if GPU exposes HW AV1 MFT)
+        let out_dir = std::env::temp_dir().join("replayrs_e2e_av1_bench");
+        let _ = fs::remove_dir_all(&out_dir);
+        let _ = fs::create_dir_all(&out_dir);
+        let mut cfg = config::load_config();
+        cfg.always_on_startup = true;
+        cfg.output_dir = out_dir.to_string_lossy().to_string();
+        cfg.capture_target = CaptureTargetMode::Monitor;
+        cfg.capture_backend = CaptureBackend::DxgiDuplication;
+        cfg.resolution_preset = ResolutionPreset::P720;
+        cfg.fps = 60;
+        cfg.idle_vfr_power_save = false;
+        cfg.codec = VideoCodec::Av1;
+        cfg.auto_codec_fallback = false;
+        cfg.mp4_faststart = true;
+        cfg.video_bitrate_mbps = 12;
+        cfg.keyframe_interval_sec = 1;
+        cfg.replay_duration_sec = 4;
+        cfg.capture_system_audio = true;
+        cfg.capture_mic_audio = false;
+
+        match ReplayEngine::start(cfg, None) {
+            Ok(eng) => {
+                let pipe = eng.pipeline_info();
+                thread::sleep(Duration::from_millis(800));
+                sound::play_save_chime(0.8);
+                thread::sleep(Duration::from_millis(1600));
+                let save_res = eng.save_replay();
+                eng.stop();
+                let (path, dur) = save_res.expect("AV1 save_replay failed");
+                let is_fs = muxer::verify_mp4_is_faststart(&path).expect("AV1 faststart");
+                let bytes = fs::read(&path).unwrap();
+                let has_av1c = bytes.windows(4).any(|w| w == b"av1C");
+                let used_mp4_fast = bytes.windows(12).any(|w| w == b"VideoHandler");
+                let inspect_res = inspect_mp4(&path);
+                println!(
+                    "AV1 ({}) MP4: faststart={} mp4_fast={} has_av1C={} dur={:.2}s inspect={:?}",
+                    pipe.encoder_name, is_fs, used_mp4_fast, has_av1c, dur, inspect_res
+                );
+                assert!(is_fs, "AV1 MP4 must be FastStart");
+                assert!(used_mp4_fast, "AV1 MP4 must be written by single-pass mp4_fast without IMFSinkWriter fallback");
+                assert!(has_av1c, "AV1 MP4 must contain av1C box");
+                if let Ok((vf, acnt, _apkt, peak, _rms, _mg, _g25)) = inspect_res {
+                    assert!(vf >= 100, "AV1 IMFSourceReader should decode >=100 frames, got {}", vf);
+                    assert_eq!(acnt, 1);
+                    assert!(peak > 0.01);
+                    println!("AV1 IMFSourceReader decoded {} frames cleanly!", vf);
+                } else {
+                    panic!("AV1 MP4 failed IMFSourceReader decoding: {:?}", inspect_res);
+                }
+                verify_mp4_with_ffmpeg(&path);
+            }
+            Err(e) => {
+                println!("AV1 HW MFT not available on this GPU (skipped): {}", e);
+            }
+        }
+
+        // 4. Realistic 150 MiB single-pass FastStart throughput benchmark (non-zero entropy bytes)
+        let sps_pps: Vec<u8> = vec![
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9, 0x40,
+            0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80,
+        ];
+        let mut frame_buf = vec![0u8; 42 * 1024]; // ~42 KB/frame -> ~20 Mbps @ 60fps -> ~151 MB for 60s
+        frame_buf[0..5].copy_from_slice(&[0, 0, 0, 1, 0x65]);
+        // Fill with realistic compressed entropy bytes (never 0x000001 emulation violation)
+        let mut lcg: u32 = 0x1234_5678;
+        for b in &mut frame_buf[5..] {
+            lcg = lcg.wrapping_mul(1664525).wrapping_add(1013904223);
+            let v = (lcg >> 24) as u8;
+            *b = if v < 4 { v | 0x40 } else { v };
+        }
+        let shared_frame: std::sync::Arc<[u8]> = std::sync::Arc::from(frame_buf.as_slice());
+        let mut video = Vec::with_capacity(3600);
+        for i in 0..3600i64 {
+            video.push(ring_buffer::EncodedVideoPacket {
+                data: shared_frame.clone(),
+                pts_100ns: i * 166_667,
+                duration_100ns: 166_667,
+                is_keyframe: i % 60 == 0,
+            });
+        }
+        let shared_audio: std::sync::Arc<[u8]> = std::sync::Arc::from([0x21u8; 512].as_slice());
+        let mut a1 = Vec::with_capacity(2812);
+        for i in 0..2812i64 {
+            a1.push(ring_buffer::EncodedAudioPacket {
+                data: shared_audio.clone(),
+                pts_100ns: i * 213_333,
+                duration_100ns: 213_333,
+            });
+        }
+        let snap = ring_buffer::ReplaySnapshot {
+            meta: ring_buffer::StreamMeta {
+                codec: VideoCodec::H264,
+                width: 2560,
+                height: 1440,
+                fps: 60,
+                video_bitrate_bps: 20_000_000,
+                audio_bitrate_bps: 192_000,
+                audio_tracks: 1,
+                video_seq_header: sps_pps,
+                audio_user_data: vec![0, 0, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x90],
+            },
+            video,
+            audio_track1: a1,
+            audio_track2: Vec::new(),
+        };
+        let bench_path = out_dir.join("bench_150mb.mp4");
+        let tb = Instant::now();
+        mp4_fast::write_snapshot_mp4_single_pass(&snap, &bench_path).expect("bench write");
+        let elapsed_ms = tb.elapsed().as_millis();
+        let file_mb = fs::metadata(&bench_path).unwrap().len() as f64 / (1024.0 * 1024.0);
+        let mbps = file_mb / (elapsed_ms.max(1) as f64 / 1000.0);
+        println!(
+            "Single-pass FastStart benchmark: {:.1} MiB written in {} ms ({:.1} MiB/s)",
+            file_mb, elapsed_ms, mbps
+        );
+        assert!(muxer::verify_mp4_is_faststart(&bench_path).unwrap());
+
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn hw_e2e_mp4_fast_edts_and_audio_gap() {
+        let out_dir = std::env::temp_dir().join("replayrs_e2e_edts_gap");
+        let _ = fs::remove_dir_all(&out_dir);
+        let _ = fs::create_dir_all(&out_dir);
+
+        let mut cfg = config::load_config();
+        cfg.always_on_startup = true;
+        cfg.output_dir = out_dir.to_string_lossy().to_string();
+        cfg.capture_target = CaptureTargetMode::Monitor;
+        cfg.capture_backend = CaptureBackend::DxgiDuplication;
+        cfg.resolution_preset = ResolutionPreset::P720;
+        cfg.fps = 60;
+        cfg.idle_vfr_power_save = false;
+        cfg.codec = VideoCodec::H264;
+        cfg.mp4_faststart = true;
+        cfg.video_bitrate_mbps = 12;
+        cfg.keyframe_interval_sec = 1;
+        cfg.replay_duration_sec = 4;
+        cfg.capture_system_audio = true;
+        cfg.capture_mic_audio = false;
+
+        let lang = cfg.resolved_lang();
+        let eng = ReplayEngine::start(cfg, None).expect("edts+gap engine start");
+        thread::sleep(Duration::from_millis(800));
+        sound::play_save_chime(0.8);
+        thread::sleep(Duration::from_millis(1900));
+        let (mut snap, _dur) = eng.take_snapshot(lang).expect("take_snapshot failed");
+        eng.stop();
+
+        assert!(
+            snap.video.len() >= 100,
+            "Expected >=100 video packets, got {}",
+            snap.video.len()
+        );
+        assert!(
+            snap.audio_track1.len() >= 60,
+            "Expected >=60 real AAC packets, got {}",
+            snap.audio_track1.len()
+        );
+
+        // Inject +250ms initial audio start offset (edts/elst) AND a 500ms mid-stream audio gap (stts)
+        let base_v = snap.video[0].pts_100ns.max(0);
+        let orig_a0 = snap.audio_track1[0].pts_100ns;
+        let shift_to_plus_250ms = (base_v + 2_500_000) - orig_a0;
+        let mid_idx = snap.audio_track1.len() / 2;
+        for (i, pkt) in snap.audio_track1.iter_mut().enumerate() {
+            let extra_gap = if i >= mid_idx { 5_000_000 } else { 0 };
+            pkt.pts_100ns = pkt.pts_100ns + shift_to_plus_250ms + extra_gap;
+        }
+
+        let out_path = out_dir.join("edts_250ms_gap_500ms.mp4");
+        mp4_fast::write_snapshot_mp4_single_pass(&snap, &out_path)
+            .expect("write_snapshot_mp4_single_pass with edts + mid-stream gap failed");
+
+        let is_fs = muxer::verify_mp4_is_faststart(&out_path).expect("verify faststart");
+        let bytes = fs::read(&out_path).unwrap();
+        let has_edts = bytes.windows(4).any(|w| w == b"edts");
+        let has_elst = bytes.windows(4).any(|w| w == b"elst");
+        let (vf, acnt, apkt, peak, rms, max_gap, gaps25) =
+            inspect_mp4(&out_path).expect("IMFSourceReader decode failed on edts+gap MP4");
+        let (mf_a0_ms, mf_a_max_gap_ms, mf_a_cnt) = inspect_mp4_audio_timestamps(&out_path)
+            .expect("IMFSourceReader audio timestamp probe failed");
+        let ffprobe_audio = inspect_mp4_audio_pts_with_ffprobe(&out_path);
+        verify_mp4_with_ffmpeg(&out_path);
+
+        println!(
+            "edts+gap MP4: faststart={} has_edts={} has_elst={} vf={} acnt={} apkt={} peak={:.3} rms={:.4} max_v_gap={:.1}ms gaps25={} | MF audio: first={:.1}ms max_gap={:.1}ms cnt={} | ffprobe audio: {:?}",
+            is_fs, has_edts, has_elst, vf, acnt, apkt, peak, rms, max_gap, gaps25,
+            mf_a0_ms, mf_a_max_gap_ms, mf_a_cnt, ffprobe_audio
+        );
+
+        let _ = fs::remove_dir_all(&out_dir);
+        assert!(is_fs, "edts+gap MP4 must be FastStart");
+        assert!(has_edts && has_elst, "edts+gap MP4 must contain edts/elst boxes");
+        assert!(vf >= 100, "Expected >=100 decoded video frames, got {}", vf);
+        assert_eq!(acnt, 1, "Expected 1 audio stream");
+        assert!(
+            apkt >= 50,
+            "Expected >=50 decoded audio packets from IMFSourceReader, got {}",
+            apkt
+        );
+        assert!(peak > 0.01, "Expected non-silent decoded audio, peak={}", peak);
+        // Media Foundation's IMFSourceReader honors mid-stream `stts` gaps (~521ms = 21.3ms + 500ms);
+        // note that mfmp4srcsnk.dll does not expose `elst` empty-edit start delays on standalone
+        // IMFSourceReader::ReadSample (verified identically on ffmpeg `-itsoffset 0.25` MP4s),
+        // while ffprobe/FFmpeg/VLC/NLEs verify the exact +250ms `edts`/`elst` start offset below.
+        assert!(
+            mf_a_max_gap_ms >= 480.0 && mf_a_max_gap_ms <= 600.0,
+            "IMFSourceReader should preserve ~521ms mid-stream audio gap (stts), got {:.1}ms",
+            mf_a_max_gap_ms
+        );
+        if let Some((fp_a0_ms, fp_max_gap_ms)) = ffprobe_audio {
+            assert!(
+                (fp_a0_ms - 250.0).abs() <= 40.0,
+                "ffprobe first audio packet should start near +250ms (edts/elst), got {:.1}ms",
+                fp_a0_ms
+            );
+            assert!(
+                fp_max_gap_ms >= 480.0 && fp_max_gap_ms <= 600.0,
+                "ffprobe should preserve ~521ms mid-stream audio gap (stts), got {:.1}ms",
+                fp_max_gap_ms
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn hw_e2e_bench_1350mb_save_profile() {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let out_dir = std::env::temp_dir().join("replayrs_e2e_bench_1350mb");
+        let _ = fs::remove_dir_all(&out_dir);
+        let _ = fs::create_dir_all(&out_dir);
+        let _cleanup = TempDirGuard(out_dir.clone());
+
+        // Realistic 6-minute (360s @ 60fps = 21,600 frames) @ ~30 Mbps (~1.35 GiB total)
+        let sps_pps: Vec<u8> = vec![
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x33, 0xAC, 0xD9, 0x40,
+            0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80,
+        ];
+        const FRAME_COUNT: usize = 21_600;
+        const FRAME_BYTES: usize = 66_560; // 65 KiB/frame -> 21,600 * 65 KiB = 1.339 GiB + ~9 MiB audio ~= 1.35 GiB
+        const POOL_FRAMES: usize = 512; // ~33 MiB distinct pages (> L3 cache)
+        let mut pool: Vec<std::sync::Arc<[u8]>> = Vec::with_capacity(POOL_FRAMES);
+        let mut lcg: u32 = 0x1234_5678;
+        for f_idx in 0..POOL_FRAMES {
+            let mut buf = vec![0u8; FRAME_BYTES];
+            let nal_hdr = if f_idx % 60 == 0 { 0x65 } else { 0x41 };
+            buf[0..5].copy_from_slice(&[0, 0, 0, 1, nal_hdr]);
+            for b in &mut buf[5..] {
+                lcg = lcg.wrapping_mul(1664525).wrapping_add(1013904223);
+                // Realistic entropy including occasional 0x01 bytes (but no accidental 00 00 01 start code)
+                let v = (lcg >> 24) as u8;
+                *b = if v == 0 { 0x03 } else { v };
+            }
+            pool.push(std::sync::Arc::from(buf.as_slice()));
+        }
+
+        let mut video = Vec::with_capacity(FRAME_COUNT);
+        for i in 0..FRAME_COUNT as i64 {
+            video.push(ring_buffer::EncodedVideoPacket {
+                data: pool[(i as usize) % POOL_FRAMES].clone(),
+                pts_100ns: i * 166_667,
+                duration_100ns: 166_667,
+                is_keyframe: i % 60 == 0,
+            });
+        }
+
+        let shared_audio: std::sync::Arc<[u8]> = std::sync::Arc::from([0x21u8; 512].as_slice());
+        const AUDIO_COUNT: usize = 16_875; // 360s * 48000 / 1024
+        let mut a1 = Vec::with_capacity(AUDIO_COUNT);
+        for i in 0..AUDIO_COUNT as i64 {
+            a1.push(ring_buffer::EncodedAudioPacket {
+                data: shared_audio.clone(),
+                pts_100ns: i * 213_333,
+                duration_100ns: 213_333,
+            });
+        }
+
+        let snap = ring_buffer::ReplaySnapshot {
+            meta: ring_buffer::StreamMeta {
+                codec: VideoCodec::H264,
+                width: 2560,
+                height: 1440,
+                fps: 60,
+                video_bitrate_bps: 30_000_000,
+                audio_bitrate_bps: 192_000,
+                audio_tracks: 1,
+                video_seq_header: sps_pps,
+                audio_user_data: vec![0, 0, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x90],
+            },
+            video,
+            audio_track1: a1,
+            audio_track2: Vec::new(),
+        };
+
+        let bench_path = out_dir.join("bench_1350mb.mp4");
+        let prof = mp4_fast::write_snapshot_mp4_single_pass_profiled(&snap, &bench_path)
+            .expect("1.35 GiB profiled write failed");
+        let gib = prof.file_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let mib = prof.file_bytes as f64 / (1024.0 * 1024.0);
+        let mib_s = mib / (prof.total_ms.max(0.1) / 1000.0);
+        println!(
+            "1.35 GiB (21,600 frames) Save Profile: size={:.3} GiB ({:.1} MiB) | index_video_payloads={:.1} ms | moov={:.1} ms | file.set_len={:.1} ms | write_all+flush={:.1} ms | TOTAL={:.1} ms ({:.1} MiB/s)",
+            gib,
+            mib,
+            prof.index_ms,
+            prof.moov_ms,
+            prof.set_len_ms,
+            prof.write_flush_ms,
+            prof.total_ms,
+            mib_s
+        );
+        assert!(muxer::verify_mp4_is_faststart(&bench_path).unwrap());
     }
 }

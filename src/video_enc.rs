@@ -3,6 +3,7 @@ use crate::compat::{self, GpuVendor};
 use crate::config::{EncoderPreference, RateControlMode, VideoCodec};
 use crate::diag;
 use crate::ring_buffer::{EncodedVideoPacket, ReplayRingBuffer};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -36,8 +37,9 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_REGISTER_TYPE_INFO, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
-    MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC_UNLOCK, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MFSampleExtension_CleanPoint,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC_UNLOCK,
+    MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MFSampleExtension_CleanPoint, MFVideoTransFunc_709,
 };
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
@@ -146,6 +148,7 @@ pub struct HardwareVideoEncoder {
     stop_flag: Arc<AtomicBool>,
     force_keyframe_flag: Arc<AtomicBool>,
     flush_flag: Arc<AtomicBool>,
+    faulted_flag: Arc<AtomicBool>,
     active_info: EncoderActiveInfo,
     worker: Option<JoinHandle<()>>,
 }
@@ -158,15 +161,18 @@ impl HardwareVideoEncoder {
         opts: EncoderStartOptions,
         ring: Arc<Mutex<ReplayRingBuffer>>,
     ) -> Result<Self, String> {
-        let (tx, rx) = mpsc::sync_channel::<GpuVideoFrame>(4);
+        // Depth 8 absorbs transient GPU/VCN spikes under 99% gaming load without dropping frames.
+        let (tx, rx) = mpsc::sync_channel::<GpuVideoFrame>(8);
         let (init_tx, init_rx) = mpsc::channel::<Result<EncoderActiveInfo, String>>();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let force_keyframe_flag = Arc::new(AtomicBool::new(false));
         let flush_flag = Arc::new(AtomicBool::new(false));
+        let faulted_flag = Arc::new(AtomicBool::new(false));
 
         let stop_clone = stop_flag.clone();
         let fk_clone = force_keyframe_flag.clone();
         let flush_clone = flush_flag.clone();
+        let fault_clone = faulted_flag.clone();
         let send_mgr = SendCom::new(dxgi_manager);
         let send_dev = SendCom::new(d3d_device);
         let send_ctx = SendCom::new(d3d_context);
@@ -174,6 +180,8 @@ impl HardwareVideoEncoder {
         let worker = thread::Builder::new()
             .name("video_enc".to_string())
             .spawn(move || {
+                let _rt_guard =
+                    crate::rt_prio::RtThreadGuard::enter(crate::rt_prio::RtProfile::Capture);
                 unsafe {
                     let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
                     let manager = send_mgr.into_interface();
@@ -182,9 +190,10 @@ impl HardwareVideoEncoder {
 
                     match init_best_mft(&manager, &opts) {
                         Ok(inited) => {
+                            let initial_seq_ok = !inited.seq_hdr.is_empty();
                             if let Ok(mut rb) = ring.lock() {
                                 rb.meta.codec = inited.info.codec;
-                                if !inited.seq_hdr.is_empty() {
+                                if initial_seq_ok {
                                     rb.update_video_seq_header(inited.seq_hdr.clone());
                                 }
                             }
@@ -198,10 +207,12 @@ impl HardwareVideoEncoder {
                                     opts.height,
                                     default_frame_dur_100ns,
                                     inited.info.codec,
+                                    initial_seq_ok,
                                     rx,
                                     &stop_clone,
                                     &fk_clone,
                                     &flush_clone,
+                                    &fault_clone,
                                     &ring,
                                 );
                             } else {
@@ -213,10 +224,12 @@ impl HardwareVideoEncoder {
                                     opts.height,
                                     default_frame_dur_100ns,
                                     inited.info.codec,
+                                    initial_seq_ok,
                                     rx,
                                     &stop_clone,
                                     &fk_clone,
                                     &flush_clone,
+                                    &fault_clone,
                                     &ring,
                                 );
                             }
@@ -249,6 +262,7 @@ impl HardwareVideoEncoder {
                 stop_flag,
                 force_keyframe_flag,
                 flush_flag,
+                faulted_flag,
                 active_info,
                 worker: Some(worker),
             }),
@@ -265,6 +279,10 @@ impl HardwareVideoEncoder {
 
     pub fn active_info(&self) -> &EncoderActiveInfo {
         &self.active_info
+    }
+
+    pub fn is_faulted(&self) -> bool {
+        self.faulted_flag.load(Ordering::Acquire)
     }
 
     pub fn submit_frame(&self, frame: GpuVideoFrame) -> bool {
@@ -617,6 +635,9 @@ unsafe fn configure_mft(
     if let Some(mgr) = dxgi_manager {
         if let Ok(attrs) = mft.GetAttributes() {
             let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
+            // Note: Do NOT set MF_LOW_LATENCY on AMD H.264 MFT — it triggers the same
+            // non-standard intra-refresh/low-delay mode as CODECAPI_AVEncCommonLowLatency
+            // that breaks Windows MF H.264 decoding (verified in hw_e2e_tests).
         }
         mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)
             .map_err(|e| format!("MFT_MESSAGE_SET_D3D_MANAGER: {}", e))?;
@@ -657,7 +678,12 @@ unsafe fn configure_mft(
         }
         let v_br = VARIANT::from(opts.bitrate_bps);
         let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_br);
-        let v_max_br = VARIANT::from((opts.bitrate_bps as u64 * 5 / 4).min(u32::MAX as u64) as u32);
+        // 1.5x peak headroom for VBR preserves detail in fast-motion gaming scenes (PUBG/SF6/FPS)
+        let max_br = match opts.rate_control {
+            RateControlMode::Cbr => opts.bitrate_bps,
+            _ => (opts.bitrate_bps as u64 * 3 / 2).min(u32::MAX as u64) as u32,
+        };
+        let v_max_br = VARIANT::from(max_br);
         let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max_br);
         // 1.0s VBV buffer size in bytes prevents extreme multi-MB single-IDR spikes during playback/seeking
         let vbv_bytes = (opts.bitrate_bps / 8).max(256 * 1024);
@@ -668,8 +694,9 @@ unsafe fn configure_mft(
         let v_gop = VARIANT::from(gop_frames);
         let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
 
-        // Minimize VCN / NVENC / QSV silicon load: Speed preset, 0 B-frames, Real-Time + Low-Latency
-        let v_speed = VARIANT::from(0u32);
+        // Minimize VCN / NVENC / QSV silicon load: Speed tier (33 = top of AMD Speed preset,
+        // avoids extreme macroblocking on Intel QSV / NVENC vs 0), 0 B-frames, Real-Time + Low-Latency
+        let v_speed = VARIANT::from(33u32);
         let qvs_ok = codec_api
             .SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_speed)
             .is_ok();
@@ -782,6 +809,7 @@ unsafe fn configure_mft(
         if with_color_tags {
             let _ = in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
             let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            let _ = in_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
             let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
         }
         match mft.SetInputType(0, &in_type, 0) {
@@ -827,6 +855,64 @@ unsafe fn extract_seq_header(mft: &IMFTransform) -> Vec<u8> {
     Vec::new()
 }
 
+struct OutputStreamState {
+    proven_clean_point: bool,
+    seq_hdr_cached: bool,
+    pending_pts: VecDeque<i64>,
+    last_out_pts: i64,
+    consecutive_errors: u32,
+}
+
+impl OutputStreamState {
+    fn new(seq_hdr_cached: bool) -> Self {
+        Self {
+            proven_clean_point: false,
+            seq_hdr_cached,
+            pending_pts: VecDeque::with_capacity(32),
+            last_out_pts: -1,
+            consecutive_errors: 0,
+        }
+    }
+
+    fn note_input_pts(&mut self, pts_100ns: i64) {
+        if self.pending_pts.len() >= 32 {
+            self.pending_pts.pop_front();
+        }
+        self.pending_pts.push_back(pts_100ns);
+    }
+
+    fn on_flush(&mut self) {
+        self.pending_pts.clear();
+    }
+
+    fn resolve_output_pts(&mut self, mft_pts: Option<i64>, default_dur_100ns: i64) -> i64 {
+        let queued = self.pending_pts.pop_front();
+        let chosen = match mft_pts {
+            Some(p) if p >= 0 && (self.last_out_pts < 0 || p > self.last_out_pts) => p,
+            _ => match queued {
+                Some(q) if self.last_out_pts < 0 || q > self.last_out_pts => q,
+                _ => {
+                    if self.last_out_pts < 0 {
+                        0
+                    } else {
+                        self.last_out_pts.saturating_add(default_dur_100ns.max(1))
+                    }
+                }
+            },
+        };
+        // Allow small sub-ms rounding tolerance (e.g. 90kHz <-> 100ns quantization = ±112 ticks,
+        // capped well below a quarter frame) so an internal MFT drop + 1-tick rounding never leaves
+        // the already-emitted frame's PTS stuck at the front of `pending_pts`.
+        let jitter_tol = (default_dur_100ns.max(0) / 4).min(2_000);
+        let drain_cutoff = chosen.saturating_add(jitter_tol);
+        while self.pending_pts.front().is_some_and(|&q| q <= drain_cutoff) {
+            self.pending_pts.pop_front();
+        }
+        self.last_out_pts = chosen;
+        chosen
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn run_async_hw_encoder_loop(
     mft: &IMFTransform,
@@ -834,22 +920,26 @@ unsafe fn run_async_hw_encoder_loop(
     height: u32,
     default_frame_dur_100ns: i64,
     codec: VideoCodec,
+    initial_seq_ok: bool,
     rx: Receiver<GpuVideoFrame>,
     stop: &AtomicBool,
     force_keyframe: &AtomicBool,
     flush_req: &AtomicBool,
+    faulted: &AtomicBool,
     ring: &Arc<Mutex<ReplayRingBuffer>>,
 ) {
     let Ok(event_gen) = mft.cast::<IMFMediaEventGenerator>() else {
+        faulted.store(true, Ordering::Release);
         return;
     };
     let codec_api_opt = mft.cast::<ICodecAPI>().ok();
 
     let mut draining = false;
     let mut frames_submitted: u64 = 0;
-    let mut pending_sample: Option<IMFSample> = None;
+    let mut pending_sample: Option<(IMFSample, i64, u8)> = None;
     let mut cached_nv12_len: Option<u32> = None;
-    let mut proven_clean_point = false;
+    let mut out_state = OutputStreamState::new(initial_seq_ok);
+    let mut input_err_streak: u32 = 0;
 
     let stream_info = mft.GetOutputStreamInfo(0).unwrap_or_default();
     let provides_samples = (stream_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
@@ -867,9 +957,16 @@ unsafe fn run_async_hw_encoder_loop(
 
     loop {
         let Ok(event) = event_gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) else {
+            if !stop.load(Ordering::Relaxed) && !draining {
+                diag::log_warn("video_enc", "HW MFT GetEvent failed unexpectedly; signaling recovery");
+                faulted.store(true, Ordering::Release);
+            }
             break;
         };
         let Ok(ev_type) = event.GetType() else {
+            if !stop.load(Ordering::Relaxed) && !draining {
+                faulted.store(true, Ordering::Release);
+            }
             break;
         };
 
@@ -892,26 +989,58 @@ unsafe fn run_async_hw_encoder_loop(
                 }
             }
 
-            if let Some(sample) = pending_sample.take() {
+            if let Some((sample, sample_pts, retries)) = pending_sample.take() {
                 if force_keyframe.swap(false, Ordering::AcqRel) {
                     if let Some(ref capi) = codec_api_opt {
                         let v_one = VARIANT::from(1u32);
                         let _ = capi.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_one);
                     }
                 }
-                if mft.ProcessInput(0, &sample, 0).is_ok() {
-                    frames_submitted += 1;
+                match mft.ProcessInput(0, &sample, 0) {
+                    Ok(()) => {
+                        frames_submitted += 1;
+                        input_err_streak = 0;
+                        out_state.note_input_pts(sample_pts);
+                    }
+                    Err(e) if e.code() == MF_E_NOTACCEPTING && retries < 3 => {
+                        pending_sample = Some((sample, sample_pts, retries + 1));
+                    }
+                    Err(e) => {
+                        input_err_streak += 1;
+                        if input_err_streak == 1 || input_err_streak % 15 == 0 {
+                            diag::log_warn(
+                                "video_enc",
+                                &format!(
+                                    "HW ProcessInput retry failed (streak={}): {}",
+                                    input_err_streak, e
+                                ),
+                            );
+                        }
+                        if let Ok(mut rb) = ring.lock() {
+                            rb.dropped_frames_total += 1;
+                        }
+                        if input_err_streak >= 15 {
+                            diag::log_error(
+                                "video_enc",
+                                "Consecutive HW ProcessInput failures reached limit; triggering recovery",
+                            );
+                            faulted.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
                 }
                 continue;
             }
 
             match rx.recv() {
                 Ok(frame) => {
+                    let frame_pts = frame.pts_100ns;
                     let flushed = flush_req.swap(false, Ordering::AcqRel);
                     if flushed {
                         let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
                         let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
                         frames_submitted = 0;
+                        out_state.on_flush();
                     }
                     if force_keyframe.swap(false, Ordering::AcqRel) {
                         if let Some(ref capi) = codec_api_opt {
@@ -925,12 +1054,37 @@ unsafe fn run_async_hw_encoder_loop(
                         match mft.ProcessInput(0, &sample, 0) {
                             Ok(()) => {
                                 frames_submitted += 1;
+                                input_err_streak = 0;
+                                out_state.note_input_pts(frame_pts);
                             }
-                            Err(e) if flushed && e.code() == MF_E_NOTACCEPTING => {
-                                pending_sample = Some(sample);
-                                force_keyframe.store(true, Ordering::Release);
+                            Err(e) if e.code() == MF_E_NOTACCEPTING && pending_sample.is_none() => {
+                                // MFT was momentarily not ready (e.g. right after COMMAND_FLUSH);
+                                // hold this sample for the next METransformNeedInput without dropping it.
+                                pending_sample = Some((sample, frame_pts, 0));
+                                if flushed {
+                                    force_keyframe.store(true, Ordering::Release);
+                                }
                             }
-                            Err(_) => {}
+                            Err(e) => {
+                                input_err_streak += 1;
+                                if input_err_streak == 1 || input_err_streak % 15 == 0 {
+                                    diag::log_warn(
+                                        "video_enc",
+                                        &format!("HW ProcessInput failed (streak={}): {}", input_err_streak, e),
+                                    );
+                                }
+                                if let Ok(mut rb) = ring.lock() {
+                                    rb.dropped_frames_total += 1;
+                                }
+                                if input_err_streak >= 15 {
+                                    diag::log_error(
+                                        "video_enc",
+                                        "Consecutive HW ProcessInput failures reached limit; triggering recovery",
+                                    );
+                                    faulted.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -955,8 +1109,16 @@ unsafe fn run_async_hw_encoder_loop(
                 provides_samples,
                 &cached_out_sample,
                 ring,
-                &mut proven_clean_point,
+                &mut out_state,
             );
+            if out_state.consecutive_errors >= 15 {
+                diag::log_error(
+                    "video_enc",
+                    "Consecutive HW ProcessOutput failures reached limit; triggering recovery",
+                );
+                faulted.store(true, Ordering::Release);
+                break;
+            }
         } else if ev_type == METransformDrainComplete.0 as u32 {
             break;
         }
@@ -974,10 +1136,12 @@ unsafe fn run_sync_sw_encoder_loop(
     height: u32,
     default_frame_dur_100ns: i64,
     codec: VideoCodec,
+    initial_seq_ok: bool,
     rx: Receiver<GpuVideoFrame>,
     stop: &AtomicBool,
     force_keyframe: &AtomicBool,
     flush_req: &AtomicBool,
+    faulted: &AtomicBool,
     ring: &Arc<Mutex<ReplayRingBuffer>>,
 ) {
     let staging_desc = D3D11_TEXTURE2D_DESC {
@@ -997,20 +1161,25 @@ unsafe fn run_sync_sw_encoder_loop(
         .CreateTexture2D(&staging_desc, None, Some(&mut staging_opt))
         .is_err()
     {
+        faulted.store(true, Ordering::Release);
         return;
     }
     let Some(staging) = staging_opt else {
+        faulted.store(true, Ordering::Release);
         return;
     };
 
     let nv12_bytes = width * height * 3 / 2;
     let Ok(in_buf) = MFCreateMemoryBuffer(nv12_bytes) else {
+        faulted.store(true, Ordering::Release);
         return;
     };
     let Ok(in_sample) = MFCreateSample() else {
+        faulted.store(true, Ordering::Release);
         return;
     };
     if in_sample.AddBuffer(&in_buf).is_err() {
+        faulted.store(true, Ordering::Release);
         return;
     }
 
@@ -1029,7 +1198,8 @@ unsafe fn run_sync_sw_encoder_loop(
         None
     };
 
-    let mut proven_clean_point = false;
+    let mut out_state = OutputStreamState::new(initial_seq_ok);
+    let mut input_err_streak: u32 = 0;
 
     while let Ok(frame) = rx.recv() {
         if stop.load(Ordering::Relaxed) {
@@ -1038,6 +1208,7 @@ unsafe fn run_sync_sw_encoder_loop(
         if flush_req.swap(false, Ordering::AcqRel) {
             let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            out_state.on_flush();
         }
         if force_keyframe.swap(false, Ordering::AcqRel) {
             if let Some(ref capi) = codec_api_opt {
@@ -1105,13 +1276,15 @@ unsafe fn run_sync_sw_encoder_loop(
                     provides_samples,
                     &cached_out_sample,
                     ring,
-                    &mut proven_clean_point,
+                    &mut out_state,
                 ) {}
                 mft.ProcessInput(0, &in_sample, 0).is_ok()
             }
             Err(_) => false,
         };
         if input_accepted {
+            input_err_streak = 0;
+            out_state.note_input_pts(frame.pts_100ns);
             // Drain all available output packets synchronously
             while drain_one_output(
                 mft,
@@ -1120,8 +1293,29 @@ unsafe fn run_sync_sw_encoder_loop(
                 provides_samples,
                 &cached_out_sample,
                 ring,
-                &mut proven_clean_point,
+                &mut out_state,
             ) {}
+            if out_state.consecutive_errors >= 15 {
+                diag::log_error(
+                    "video_enc",
+                    "Consecutive SW ProcessOutput failures reached limit; triggering recovery",
+                );
+                faulted.store(true, Ordering::Release);
+                break;
+            }
+        } else {
+            input_err_streak += 1;
+            if let Ok(mut rb) = ring.lock() {
+                rb.dropped_frames_total += 1;
+            }
+            if input_err_streak >= 15 {
+                diag::log_error(
+                    "video_enc",
+                    "Consecutive SW ProcessInput failures reached limit; triggering recovery",
+                );
+                faulted.store(true, Ordering::Release);
+                break;
+            }
         }
     }
 
@@ -1135,7 +1329,7 @@ unsafe fn run_sync_sw_encoder_loop(
             provides_samples,
             &cached_out_sample,
             ring,
-            &mut proven_clean_point,
+            &mut out_state,
         ) {
             break;
         }
@@ -1199,7 +1393,7 @@ unsafe fn drain_one_output(
     provides_samples: bool,
     cached_out_sample: &Option<IMFSample>,
     ring: &Arc<Mutex<ReplayRingBuffer>>,
-    proven_clean_point: &mut bool,
+    out_state: &mut OutputStreamState,
 ) -> bool {
     for _attempt in 0..3 {
         let alloc_sample = if !provides_samples {
@@ -1230,6 +1424,7 @@ unsafe fn drain_one_output(
 
         match res {
             Ok(()) => {
+                out_state.consecutive_errors = 0;
                 let mut produced = false;
                 if let Some(sample) = out_sample {
                     if let Ok(mbuf) = sample.ConvertToContiguousBuffer() {
@@ -1239,23 +1434,49 @@ unsafe fn drain_one_output(
                             if !ptr.is_null() && cur_len > 0 {
                                 let bytes: Arc<[u8]> =
                                     Arc::from(std::slice::from_raw_parts(ptr, cur_len as usize));
-                                let pts = sample.GetSampleTime().unwrap_or(0);
+                                let pts = out_state.resolve_output_pts(
+                                    sample.GetSampleTime().ok(),
+                                    default_frame_dur_100ns,
+                                );
                                 let dur = sample
                                     .GetSampleDuration()
+                                    .ok()
+                                    .filter(|&d| d > 0)
                                     .unwrap_or(default_frame_dur_100ns);
                                 let clean_pt = sample
                                     .GetUINT32(&MFSampleExtension_CleanPoint)
                                     .unwrap_or(0)
                                     != 0;
                                 if clean_pt {
-                                    *proven_clean_point = true;
+                                    out_state.proven_clean_point = true;
                                 }
                                 // Once an encoder has proven it sets MFSampleExtension_CleanPoint,
                                 // skip bitstream scanning on non-cleanpoint P-frames (zero CPU cost!).
                                 let is_keyframe = clean_pt
-                                    || (!*proven_clean_point && detect_idr_fallback(codec, &bytes));
+                                    || (!out_state.proven_clean_point
+                                        && detect_idr_fallback(codec, &bytes));
+
+                                // Critical encoding reliability guard:
+                                // Many HW MFTs leave MF_MT_MPEG_SEQUENCE_HEADER empty at startup and
+                                // only emit inline VPS/SPS/PPS on the very first IDR frame. Extract
+                                // and cache parameter sets into ring.meta.video_seq_header so clips
+                                // saved hours later (after ring wraparound!) ALWAYS have valid headers!
+                                let extracted_seq = if is_keyframe && !out_state.seq_hdr_cached {
+                                    let seq = extract_parameter_sets_from_packet(codec, &bytes);
+                                    if !seq.is_empty() {
+                                        out_state.seq_hdr_cached = true;
+                                        Some(seq)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
 
                                 if let Ok(mut rb) = ring.lock() {
+                                    if let Some(seq) = extracted_seq {
+                                        rb.update_video_seq_header(seq);
+                                    }
                                     rb.push_video(EncodedVideoPacket {
                                         data: bytes,
                                         pts_100ns: pts,
@@ -1276,29 +1497,302 @@ unsafe fn drain_one_output(
                     let _ = mft.SetOutputType(0, &new_type, 0);
                     let seq = extract_seq_header(mft);
                     if !seq.is_empty() {
+                        out_state.seq_hdr_cached = true;
                         if let Ok(mut rb) = ring.lock() {
                             rb.update_video_seq_header(seq);
                         }
+                    } else {
+                        out_state.seq_hdr_cached = false;
                     }
                     continue;
                 }
                 return false;
             }
             Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return false,
-            Err(_) => return false,
+            Err(e) => {
+                out_state.consecutive_errors = out_state.consecutive_errors.saturating_add(1);
+                if out_state.consecutive_errors == 1 || out_state.consecutive_errors % 15 == 0 {
+                    diag::log_warn(
+                        "video_enc",
+                        &format!(
+                            "ProcessOutput failed (streak={}): {}",
+                            out_state.consecutive_errors, e
+                        ),
+                    );
+                }
+                return false;
+            }
         }
     }
     false
 }
 
+/// Strip ISO/IEC 14496-10 / H.265 `trailing_zero_8bits` padding from parameter-set NALUs
+/// (valid RBSPs always end with a non-zero byte containing `rbsp_stop_one_bit`).
+#[inline]
+pub fn trim_param_set_trailing_zeros(nalu: &[u8], min_len: usize) -> &[u8] {
+    let mut end = nalu.len();
+    while end > min_len && nalu[end - 1] == 0 {
+        end -= 1;
+    }
+    &nalu[..end]
+}
+
+/// Extract Annex-B parameter sets (H.264 SPS/PPS, HEVC VPS/SPS/PPS) or AV1 Sequence Header OBU
+/// from a compressed keyframe packet, normalized with 4-byte Annex-B start codes for H.264/HEVC.
+pub fn extract_parameter_sets_from_packet(codec: VideoCodec, data: &[u8]) -> Vec<u8> {
+    match codec {
+        VideoCodec::H264 => {
+            let mut out = Vec::new();
+            let mut has_sps = false;
+            let mut has_pps = false;
+            for nalu in iter_annex_b_nalus(data) {
+                if nalu.is_empty() {
+                    continue;
+                }
+                let nal_type = nalu[0] & 0x1F;
+                if nal_type == 7 || nal_type == 8 {
+                    let trimmed = if nal_type == 7 {
+                        has_sps = true;
+                        trim_param_set_trailing_zeros(nalu, 4.min(nalu.len()))
+                    } else {
+                        has_pps = true;
+                        trim_param_set_trailing_zeros(nalu, 2.min(nalu.len()))
+                    };
+                    out.extend_from_slice(&[0, 0, 0, 1]);
+                    out.extend_from_slice(trimmed);
+                } else if matches!(nal_type, 1..=5) {
+                    // Stop scanning once VCL slice data begins
+                    break;
+                }
+            }
+            if has_sps && has_pps {
+                out
+            } else {
+                Vec::new()
+            }
+        }
+        VideoCodec::Hevc => {
+            let mut out = Vec::new();
+            let mut has_vps = false;
+            let mut has_sps = false;
+            let mut has_pps = false;
+            for nalu in iter_annex_b_nalus(data) {
+                if nalu.len() < 2 {
+                    continue;
+                }
+                let nal_type = (nalu[0] >> 1) & 0x3F;
+                if matches!(nal_type, 32..=34) {
+                    match nal_type {
+                        32 => has_vps = true,
+                        33 => has_sps = true,
+                        34 => has_pps = true,
+                        _ => {}
+                    }
+                    let trimmed = trim_param_set_trailing_zeros(nalu, 2);
+                    out.extend_from_slice(&[0, 0, 0, 1]);
+                    out.extend_from_slice(trimmed);
+                } else if nal_type <= 21 {
+                    // Stop scanning once VCL slice data begins
+                    break;
+                }
+            }
+            if has_vps && has_sps && has_pps {
+                out
+            } else {
+                Vec::new()
+            }
+        }
+        VideoCodec::Av1 => {
+            let mut pos = 0usize;
+            for _ in 0..8 {
+                if pos >= data.len() {
+                    break;
+                }
+                let start = pos;
+                let hdr = data[pos];
+                let obu_type = (hdr >> 3) & 0x0F;
+                let has_ext = (hdr & 0x04) != 0;
+                let has_size = (hdr & 0x02) != 0;
+                pos += 1;
+                if has_ext {
+                    pos += 1;
+                }
+                if !has_size || pos >= data.len() {
+                    break;
+                }
+                let mut obu_size: usize = 0;
+                let mut shift = 0u32;
+                let mut ok_leb = false;
+                while pos < data.len() && shift < 28 {
+                    let b = data[pos];
+                    pos += 1;
+                    obu_size |= ((b & 0x7F) as usize) << shift;
+                    if (b & 0x80) == 0 {
+                        ok_leb = true;
+                        break;
+                    }
+                    shift += 7;
+                }
+                if !ok_leb {
+                    break;
+                }
+                let end = pos.saturating_add(obu_size);
+                if end > data.len() {
+                    break;
+                }
+                if obu_type == 1 {
+                    return data[start..end].to_vec();
+                }
+                pos = end;
+            }
+            Vec::new()
+        }
+    }
+}
+
+/// Check whether a compressed packet already contains leading codec parameter sets.
+pub fn packet_has_parameter_sets(codec: VideoCodec, data: &[u8]) -> bool {
+    !extract_parameter_sets_from_packet(codec, data).is_empty()
+}
+
+/// Fast SWAR search for the next `0x01` byte in `data[p..]` (8 bytes per cycle).
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn find_byte_01(data: &[u8], mut p: usize) -> Option<usize> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    let len = data.len();
+    while p + 8 <= len {
+        let word = u64::from_ne_bytes(data[p..p + 8].try_into().unwrap());
+        let x = word ^ ONES;
+        let has = x.wrapping_sub(ONES) & !x & HIGHS;
+        if has != 0 {
+            #[cfg(target_endian = "little")]
+            let idx = (has.trailing_zeros() / 8) as usize;
+            #[cfg(target_endian = "big")]
+            let idx = (has.leading_zeros() / 8) as usize;
+            return Some(p + idx);
+        }
+        p += 8;
+    }
+    while p < len {
+        if data[p] == 1 {
+            return Some(p);
+        }
+        p += 1;
+    }
+    None
+}
+
+/// Find the next Annex-B start code (`00 00 01` or `00 00 00 01`) starting at or after `from`.
+/// Returns `(start_code_pos, payload_start_pos)`.
+#[inline]
+fn find_annex_b_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+    let len = data.len();
+    let mut p = from + 2;
+    if p >= len {
+        return None;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{
+            __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+            _mm_setzero_si128,
+        };
+        // SSE2 is baseline on all x86_64 CPUs. Testing `00 00 01` directly via bitmasks avoids
+        // breaking out on every isolated `0x01` byte (~1 in 256 bytes in entropy data).
+        unsafe {
+            let zero = _mm_setzero_si128();
+            let one = _mm_set1_epi8(1);
+            let mut prev_z_hi: u32 =
+                u32::from(data[p - 2] == 0) | (u32::from(data[p - 1] == 0) << 1);
+            let ptr = data.as_ptr();
+            while p + 16 <= len {
+                let v = _mm_loadu_si128(ptr.add(p) as *const __m128i);
+                let z = _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) as u32;
+                let o = _mm_movemask_epi8(_mm_cmpeq_epi8(v, one)) as u32;
+                let z_ext = (z << 2) | prev_z_hi;
+                let hits = o & (z_ext >> 1) & z_ext;
+                if hits != 0 {
+                    let one_pos = p + hits.trailing_zeros() as usize;
+                    let sc_pos = if one_pos >= from + 3 && data[one_pos - 3] == 0 {
+                        one_pos - 3
+                    } else {
+                        one_pos - 2
+                    };
+                    return Some((sc_pos, one_pos + 1));
+                }
+                prev_z_hi = z >> 14;
+                p += 16;
+            }
+        }
+        while p < len {
+            if data[p] == 1 && data[p - 1] == 0 && data[p - 2] == 0 {
+                let sc_pos = if p >= from + 3 && data[p - 3] == 0 {
+                    p - 3
+                } else {
+                    p - 2
+                };
+                return Some((sc_pos, p + 1));
+            }
+            p += 1;
+        }
+        None
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        while p < len {
+            let one_pos = find_byte_01(data, p)?;
+            if data[one_pos - 1] == 0 && data[one_pos - 2] == 0 {
+                let sc_pos = if one_pos >= from + 3 && data[one_pos - 3] == 0 {
+                    one_pos - 3
+                } else {
+                    one_pos - 2
+                };
+                return Some((sc_pos, one_pos + 1));
+            }
+            p = one_pos + 1;
+        }
+        None
+    }
+}
+
+/// Zero-allocation fast Annex-B NALU range visitor (`0x01`-anchored SWAR scan).
+#[inline]
+pub fn for_each_annex_b_nalu_range(data: &[u8], mut f: impl FnMut(usize, usize)) {
+    let len = data.len();
+    let Some((_, mut nalu_start)) = find_annex_b_start_code(data, 0) else {
+        return;
+    };
+    while let Some((sc_pos, next_start)) = find_annex_b_start_code(data, nalu_start) {
+        if sc_pos > nalu_start {
+            f(nalu_start, sc_pos);
+        }
+        nalu_start = next_start;
+    }
+    if nalu_start < len {
+        f(nalu_start, len);
+    }
+}
+
+/// Iterate over Annex-B NAL units (payload without start code) in `data`.
+pub fn iter_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
+    let mut nalus = Vec::with_capacity(4);
+    for_each_annex_b_nalu_range(data, |s, e| nalus.push(&data[s..e]));
+    nalus
+}
+
 /// Fast O(1) bounded bitstream keyframe detector in case an encoder omits CleanPoint attribute.
-/// Stops immediately at the first VCL slice NALU or after scanning the leading 512 bytes
-/// (SPS/PPS/VPS/IDR headers always precede slice entropy payload in Annex-B).
+/// Stops immediately at the first VCL slice NALU or after scanning the leading 2048 bytes
+/// (SPS/PPS/VPS/SEI/IDR headers always precede slice entropy payload in Annex-B).
 pub fn detect_idr_fallback(codec: VideoCodec, data: &[u8]) -> bool {
     if data.len() < 4 {
         return false;
     }
-    let scan_end = data.len().min(512);
+    let scan_end = data.len().min(2048);
     match codec {
         VideoCodec::H264 => {
             let mut i = 0usize;
@@ -1451,5 +1945,193 @@ mod tests {
             vec![VideoCodec::Hevc, VideoCodec::H264]
         );
         assert_eq!(build_codec_chain(VideoCodec::Hevc, false), vec![VideoCodec::Hevc]);
+    }
+
+    #[test]
+    fn parameter_set_extraction_and_monotonic_pts_guard() {
+        // H.264 AUD + SPS + PPS + IDR -> extracts normalized SPS+PPS only
+        let h264_pkt = [
+            0, 0, 0, 1, 0x09, 0x10,
+            0, 0, 1, 0x67, 0x64, 0x00, 0x2A,
+            0, 0, 1, 0x68, 0xEE, 0x3C, 0x80,
+            0, 0, 0, 1, 0x65, 0x88, 0x84,
+        ];
+        let h264_seq = extract_parameter_sets_from_packet(VideoCodec::H264, &h264_pkt);
+        assert_eq!(
+            h264_seq,
+            vec![0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, 0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80]
+        );
+        assert!(packet_has_parameter_sets(VideoCodec::H264, &h264_pkt));
+        assert!(!packet_has_parameter_sets(VideoCodec::H264, &[0, 0, 0, 1, 0x65, 0x88]));
+
+        // HEVC VPS + SPS + PPS + IDR
+        let hevc_pkt = [
+            0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01,
+            0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01,
+            0, 0, 0, 1, 0x44, 0x01, 0xC1, 0x72,
+            0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x01,
+        ];
+        let hevc_seq = extract_parameter_sets_from_packet(VideoCodec::Hevc, &hevc_pkt);
+        assert_eq!(hevc_seq.len(), 24);
+        assert!(packet_has_parameter_sets(VideoCodec::Hevc, &hevc_pkt));
+
+        // AV1 TD OBU + SeqHdr OBU + Frame OBU
+        let av1_pkt = [0x12, 0x00, 0x0A, 0x04, 0x01, 0x02, 0x03, 0x04, 0x32, 0x02, 0xAA, 0xBB];
+        let av1_seq = extract_parameter_sets_from_packet(VideoCodec::Av1, &av1_pkt);
+        assert_eq!(av1_seq, vec![0x0A, 0x04, 0x01, 0x02, 0x03, 0x04]);
+
+        // OutputStreamState never lets missing/zero MFT PTS regress backwards
+        let mut st = OutputStreamState::new(false);
+        st.note_input_pts(100_000);
+        st.note_input_pts(266_666);
+        st.note_input_pts(433_333);
+        assert_eq!(st.resolve_output_pts(Some(100_000), 166_666), 100_000);
+        assert_eq!(st.resolve_output_pts(None, 166_666), 266_666);
+        assert_eq!(st.resolve_output_pts(Some(0), 166_666), 433_333);
+
+        // Internal MFT drop guard: if MFT drops input frame(s) and emits a later PTS,
+        // pending_pts drains all entries <= chosen so a subsequent None does NOT drift behind!
+        let mut st_drop = OutputStreamState::new(false);
+        st_drop.note_input_pts(100_000);
+        st_drop.note_input_pts(266_666); // dropped internally by MFT
+        st_drop.note_input_pts(433_333);
+        st_drop.note_input_pts(600_000);
+        assert_eq!(st_drop.resolve_output_pts(Some(100_000), 166_666), 100_000);
+        assert_eq!(st_drop.resolve_output_pts(Some(433_333), 166_666), 433_333);
+        assert_eq!(
+            st_drop.resolve_output_pts(None, 166_666),
+            600_000,
+            "After MFT internal drop, next None PTS must resolve to 600_000 without drift"
+        );
+        assert!(st_drop.pending_pts.is_empty());
+
+        // Internal MFT drop + sub-ms 90kHz rounding jitter (MFT emits 433_222 vs queued 433_333)
+        // AND negative MFT PTS guard on frame 0
+        let mut st_jitter = OutputStreamState::new(false);
+        st_jitter.note_input_pts(100_000);
+        st_jitter.note_input_pts(266_667); // dropped internally by MFT
+        st_jitter.note_input_pts(433_333);
+        st_jitter.note_input_pts(600_000);
+        assert_eq!(st_jitter.resolve_output_pts(Some(-500), 166_667), 100_000);
+        assert_eq!(st_jitter.resolve_output_pts(Some(433_222), 166_667), 433_222);
+        assert_eq!(
+            st_jitter.resolve_output_pts(None, 166_667),
+            600_000,
+            "Sub-ms MFT rounding after drop must still drain 433_333 and advance to 600_000"
+        );
+        assert!(st_jitter.pending_pts.is_empty());
+
+        // SWAR Annex-B scanner & trailing_zero_8bits trimming edge cases
+        let padded_h264 = [
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, 0x00, 0x00, // SPS with trailing zero padding
+            0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80, 0x00, // PPS with trailing zero padding
+            0, 0, 1, 0x65, 0x01, 0x00, 0x01, 0x88, // 3-byte SC + embedded 0x01 inside slice
+        ];
+        let padded_seq = extract_parameter_sets_from_packet(VideoCodec::H264, &padded_h264);
+        assert_eq!(
+            padded_seq,
+            vec![0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, 0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80]
+        );
+        let nalus = iter_annex_b_nalus(&padded_h264);
+        assert_eq!(nalus.len(), 3);
+        assert_eq!(nalus[2], &[0x65, 0x01, 0x00, 0x01, 0x88]);
+        assert!(iter_annex_b_nalus(&vec![0u8; 4096]).is_empty());
+
+        // Boundary-straddling Annex-B start codes across every 16-byte SIMD alignment (0..36)
+        for offset in 0..36usize {
+            for sc in [&[0u8, 0, 1][..], &[0u8, 0, 0, 1][..]] {
+                let mut buf = vec![0x55u8; offset + sc.len() + 24];
+                // Inject false positives before the real start code
+                if offset >= 4 {
+                    buf[offset - 4..offset - 1].copy_from_slice(&[0x00, 0x00, 0x03]);
+                }
+                buf[offset..offset + sc.len()].copy_from_slice(sc);
+                buf[offset + sc.len()] = 0x65;
+                let got = iter_annex_b_nalus(&buf);
+                assert_eq!(got.len(), 1, "offset={} sc_len={}", offset, sc.len());
+                assert_eq!(got[0][0], 0x65);
+                assert_eq!(got[0].len(), 24);
+            }
+        }
+
+        // Differential test against naive scalar reference covering:
+        // - trailing zero padding right at a 16-byte SIMD boundary followed immediately by 0x01 in the tail loop
+        // - short buffers (0..40 bytes), multiple start codes per 16-byte chunk, 3/4/5+ zero runs
+        fn naive_annex_b_ranges(data: &[u8]) -> Vec<(usize, usize)> {
+            fn next_sc(data: &[u8], from: usize) -> Option<(usize, usize)> {
+                let mut p = from + 2;
+                while p < data.len() {
+                    if data[p] == 1 && data[p - 1] == 0 && data[p - 2] == 0 {
+                        let sc = if p >= from + 3 && data[p - 3] == 0 {
+                            p - 3
+                        } else {
+                            p - 2
+                        };
+                        return Some((sc, p + 1));
+                    }
+                    p += 1;
+                }
+                None
+            }
+            let mut out = Vec::new();
+            let Some((_, mut start)) = next_sc(data, 0) else {
+                return out;
+            };
+            while let Some((sc, next)) = next_sc(data, start) {
+                if sc > start {
+                    out.push((start, sc));
+                }
+                start = next;
+            }
+            if start < data.len() {
+                out.push((start, data.len()));
+            }
+            out
+        }
+
+        let check_equiv = |buf: &[u8], label: &str| {
+            let mut fast = Vec::new();
+            for_each_annex_b_nalu_range(buf, |s, e| fast.push((s, e)));
+            let expected = naive_annex_b_ranges(buf);
+            assert_eq!(fast, expected, "Annex-B mismatch on {}", label);
+        };
+
+        // Explicit 16-byte boundary trailing zeros + 0x01 in tail loop (len - p < 16)
+        for total_len in 18..40usize {
+            for one_pos in (total_len.saturating_sub(16))..total_len {
+                for zeros_before in 1..=5usize {
+                    if one_pos < zeros_before + 4 {
+                        continue;
+                    }
+                    let mut buf = vec![0x77u8; total_len];
+                    buf[0..4].copy_from_slice(&[0, 0, 0, 1]);
+                    buf[4] = 0x67;
+                    for z in 1..=zeros_before {
+                        buf[one_pos - z] = 0;
+                    }
+                    buf[one_pos] = 1;
+                    check_equiv(
+                        &buf,
+                        &format!("tail len={} one={} zeros={}", total_len, one_pos, zeros_before),
+                    );
+                }
+            }
+        }
+
+        // Dense packed start codes + isolated 0x00/0x01/0x03 bytes inside single & multi 16-byte chunks
+        let mut lcg: u32 = 0xDEAD_BEEF;
+        for case_len in 0..80usize {
+            let mut buf = vec![0u8; case_len];
+            for b in &mut buf {
+                lcg = lcg.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = match (lcg >> 24) % 6 {
+                    0 | 1 | 2 => 0x00,
+                    3 => 0x01,
+                    4 => 0x03,
+                    _ => 0x65,
+                };
+            }
+            check_equiv(&buf, &format!("fuzz len={}", case_len));
+        }
     }
 }

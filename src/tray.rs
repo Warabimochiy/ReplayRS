@@ -1,7 +1,10 @@
 use crate::app_detect;
 use crate::brand_icon::{self, IconState};
 use crate::config::{self, AppConfig, CaptureTargetMode, ProcessPriority};
-use crate::devices::{enumerate_capturable_windows, enumerate_monitors, MonitorInfo, WindowInfo};
+use crate::devices::{
+    enumerate_capturable_windows, enumerate_monitors, matches_target_window, MonitorInfo,
+    WindowInfo,
+};
 use crate::diag;
 use crate::engine::{LiveRecordingHandle, ReplayEngine};
 use crate::i18n::{self, ResolvedLang};
@@ -86,6 +89,7 @@ enum SaveOutcome {
         app_name: String,
         dur_sec: f64,
         size_mb: f64,
+        elapsed_ms: u64,
         codec_name: String,
         is_manual: bool,
     },
@@ -129,6 +133,7 @@ struct DaemonState {
     last_tray_tip: String,
     last_tray_icon_raw: isize,
     last_click_open: Instant,
+    last_auto_reinit: Option<Instant>,
     timer_ticks: u64,
 }
 
@@ -306,6 +311,7 @@ pub fn run_daemon() {
             last_tray_tip: String::new(),
             last_tray_icon_raw: 0,
             last_click_open: Instant::now() - Duration::from_secs(5),
+            last_auto_reinit: None,
             timer_ticks: 0,
         };
 
@@ -480,12 +486,22 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
-            diag::log_info("daemon", "WM_DISPLAYCHANGE received; requesting capture re-init");
             STATE.with(|s| {
-                if let Ok(guard) = s.try_borrow() {
-                    if let Some(st) = guard.as_ref() {
-                        if let Some(ref eng) = st.engine {
-                            eng.request_reinit();
+                if let Ok(mut guard) = s.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        let debounced = st
+                            .last_auto_reinit
+                            .map(|t| t.elapsed() < Duration::from_millis(1500))
+                            .unwrap_or(false);
+                        if !debounced {
+                            st.last_auto_reinit = Some(Instant::now());
+                            diag::log_info(
+                                "daemon",
+                                "WM_DISPLAYCHANGE received; requesting capture re-init",
+                            );
+                            if let Some(ref eng) = st.engine {
+                                eng.request_reinit();
+                            }
                         }
                     }
                 }
@@ -495,12 +511,22 @@ unsafe extern "system" fn wnd_proc(
         WM_POWERBROADCAST => {
             let ev = wparam.0 as u32;
             if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
-                diag::log_info("daemon", "System wake from sleep detected; requesting capture/audio re-init");
                 STATE.with(|s| {
                     if let Ok(mut guard) = s.try_borrow_mut() {
                         if let Some(st) = guard.as_mut() {
-                            if let Some(ref eng) = st.engine {
-                                eng.request_reinit();
+                            let debounced = st
+                                .last_auto_reinit
+                                .map(|t| t.elapsed() < Duration::from_millis(1500))
+                                .unwrap_or(false);
+                            if !debounced {
+                                st.last_auto_reinit = Some(Instant::now());
+                                diag::log_info(
+                                    "daemon",
+                                    "System wake from sleep detected; requesting capture/audio re-init",
+                                );
+                                if let Some(ref eng) = st.engine {
+                                    eng.request_reinit();
+                                }
                             }
                             sync_tray_icon(st);
                         }
@@ -629,7 +655,7 @@ unsafe extern "system" fn wnd_proc(
                 let monitors = enumerate_monitors();
                 let windows: Vec<WindowInfo> = enumerate_capturable_windows()
                     .into_iter()
-                    .take(12)
+                    .take(32)
                     .collect();
 
                 let menu_params = STATE.with(|s| {
@@ -847,10 +873,7 @@ unsafe fn show_context_menu_sync(
             for (i, w) in windows.iter().enumerate() {
                 let lbl = i18n::fmt_window_item(lang, &w.menu_label());
                 let is_cur = cfg.capture_target == CaptureTargetMode::Window
-                    && ((cfg.target_window_hwnd != 0 && cfg.target_window_hwnd == w.hwnd)
-                        || (!cfg.target_window_exe.is_empty()
-                            && cfg.target_window_exe.eq_ignore_ascii_case(&w.exe_stem)
-                            && cfg.target_window_title == w.title));
+                    && matches_target_window(cfg, w);
                 let mut flags = MF_STRING;
                 if is_cur {
                     flags |= MF_CHECKED;
@@ -1490,6 +1513,7 @@ fn toggle_live_recording() {
             let worker = thread::Builder::new()
                 .name("mp4_live_finalize".to_string())
                 .spawn(move || {
+                    let t0 = Instant::now();
                     let outcome = match handle.stop() {
                         Ok((path, dur_sec)) => {
                             let size_mb = fs::metadata(&path)
@@ -1500,6 +1524,7 @@ fn toggle_live_recording() {
                                 app_name,
                                 dur_sec,
                                 size_mb,
+                                elapsed_ms: t0.elapsed().as_millis() as u64,
                                 codec_name,
                                 is_manual: true,
                             }
@@ -1580,7 +1605,10 @@ impl<T> OptionReplaceExt<T> for Option<T> {
 }
 
 fn begin_async_save_replay() {
-    let detected_app = app_detect::detect_foreground_app_name();
+    // Capture foreground HWND in <5us (zero disk/PE I/O on the hotkey thread!) and
+    // defer PE metadata lookup to the async saver worker so snapshot latency is sub-millisecond.
+    let save_started = Instant::now();
+    let fg_hwnd = app_detect::capture_foreground_hwnd();
 
     let job = STATE.with(|s| {
         let Ok(mut guard) = s.try_borrow_mut() else {
@@ -1608,16 +1636,16 @@ fn begin_async_save_replay() {
             )));
         };
 
-        let save_app = if st.cfg.capture_target == CaptureTargetMode::Window {
-            eng.target_app_name().unwrap_or_else(|| detected_app.clone())
+        let fixed_window_app = if st.cfg.capture_target == CaptureTargetMode::Window {
+            eng.target_app_name()
         } else {
-            detected_app.clone()
+            None
         };
 
         match eng.take_snapshot(lang) {
             Ok((snapshot, dur_sec)) => {
                 st.is_saving = true;
-                st.last_status_msg = format!("{} ({})...", tr.tray_busy, save_app);
+                st.last_status_msg = format!("{}...", tr.tray_busy);
                 publish_telemetry(st);
                 let active_codec = eng.pipeline_info().codec_label;
                 let codec_name = if active_codec.is_empty() {
@@ -1634,7 +1662,9 @@ fn begin_async_save_replay() {
                     st.cfg.organize_by_app,
                     st.cfg.mp4_faststart,
                     lang,
-                    save_app,
+                    fixed_window_app,
+                    fg_hwnd,
+                    save_started,
                     codec_name,
                     st.save_mailbox.clone(),
                 ))
@@ -1667,13 +1697,17 @@ fn begin_async_save_replay() {
             organize_by_app,
             faststart,
             lang,
-            app_name,
+            fixed_window_app,
+            fg_hwnd_raw,
+            started_at,
             codec_name,
             mailbox,
         )) => {
             let worker = thread::Builder::new()
                 .name("mp4_saver".to_string())
                 .spawn(move || {
+                    let app_name = fixed_window_app
+                        .unwrap_or_else(|| app_detect::detect_app_name_for_raw_hwnd(fg_hwnd_raw));
                     let sub = if organize_by_app {
                         Some(app_name.as_str())
                     } else {
@@ -1696,6 +1730,7 @@ fn begin_async_save_replay() {
                                 app_name,
                                 dur_sec,
                                 size_mb,
+                                elapsed_ms: started_at.elapsed().as_millis() as u64,
                                 codec_name,
                                 is_manual: false,
                             }
@@ -1773,6 +1808,7 @@ unsafe fn handle_save_finished() {
                 app_name,
                 dur_sec,
                 size_mb,
+                elapsed_ms,
                 codec_name,
                 is_manual,
             } => {
@@ -1793,11 +1829,14 @@ unsafe fn handle_save_finished() {
                 };
                 st.last_status_msg = if st.cfg.organize_by_app {
                     format!(
-                        "Saved: {}\\{} ({:.1}s / {:.1} MB)",
-                        app_name, name, dur_sec, size_mb
+                        "Saved: {}\\{} ({:.1}s / {:.1} MB in {}ms)",
+                        app_name, name, dur_sec, size_mb, elapsed_ms
                     )
                 } else {
-                    format!("Saved: {} ({:.1}s / {:.1} MB)", name, dur_sec, size_mb)
+                    format!(
+                        "Saved: {} ({:.1}s / {:.1} MB in {}ms)",
+                        name, dur_sec, size_mb, elapsed_ms
+                    )
                 };
                 diag::log_info("save", &st.last_status_msg);
                 publish_telemetry(st);

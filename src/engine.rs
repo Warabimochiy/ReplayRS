@@ -157,6 +157,8 @@ impl ReplayEngine {
                 } else {
                     false
                 };
+                let _rt_guard =
+                    crate::rt_prio::RtThreadGuard::enter(crate::rt_prio::RtProfile::Capture);
                 unsafe {
                     let _ = MFStartup(MF_VERSION, 0);
                 }
@@ -233,8 +235,17 @@ impl ReplayEngine {
                         let mut was_paused = paused_clone.load(Ordering::Relaxed);
 
                         while !stop_clone.load(Ordering::Relaxed) {
-                            if reinit_clone.swap(false, Ordering::AcqRel) {
-                                audio_shared_clone.request_redetect();
+                            let explicit_reinit = reinit_clone.swap(false, Ordering::AcqRel);
+                            let encoder_faulted = !explicit_reinit && enc.is_faulted();
+                            if explicit_reinit || encoder_faulted {
+                                if explicit_reinit {
+                                    audio_shared_clone.request_redetect();
+                                }
+                                let reason = if explicit_reinit {
+                                    "Display/Device Redetect"
+                                } else {
+                                    "Video Encoder Fault Recovery"
+                                };
                                 if let Some((new_cap, new_enc, nw, nh)) = recover_video_pipeline(
                                     &cfg_clone,
                                     cap,
@@ -245,7 +256,7 @@ impl ReplayEngine {
                                     &last_rec_clone,
                                     &pipe_info_clone,
                                     &stop_clone,
-                                    "Display/Device Redetect",
+                                    reason,
                                     None,
                                 ) {
                                     cap = new_cap;
