@@ -492,15 +492,18 @@ mod tests {
     #[test]
     fn get_window_bounds_recovers_restored_rect_for_minimized_window() {
         unsafe {
+            // Use 640x360 so Windows does not clamp the restored window width on smaller
+            // headless/CI virtual displays (e.g. 1024x768), while still proving we recover
+            // the non-minimized rect instead of the minimized (-32000, -32000) coordinates.
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("STATIC"),
                 w!("ReplayRS_MinimizedTest"),
                 WS_OVERLAPPEDWINDOW,
-                100,
-                100,
-                1280,
-                720,
+                60,
+                60,
+                640,
+                360,
                 HWND::default(),
                 None,
                 None,
@@ -517,8 +520,8 @@ mod tests {
             let _ = DestroyWindow(hwnd);
 
             assert!(
-                w >= 1200 && h >= 680,
-                "Expected restored ~1280x720 bounds for minimized window, got {}x{} ({:?})",
+                w >= 600 && h >= 320 && bounds.left > -10000 && bounds.top > -10000,
+                "Expected restored ~640x360 bounds for minimized window, got {}x{} ({:?})",
                 w,
                 h,
                 bounds
