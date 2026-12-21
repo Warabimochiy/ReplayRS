@@ -128,7 +128,7 @@
 flowchart TB
   subgraph Daemon["ReplayRS.exe (상주 데몬 · CPU 0.214%)"]
     CAP["DXGI / WGC Capture<br/>(BGRA / HDR fp16 / 10-bit PQ)"]
-    VP["D3D11 VideoProcessor<br/>(GPU 크롭 / 스케일 / HDR→SDR → NV12 풀 5–7)"]
+    VP["D3D11 VideoProcessor<br/>(GPU 크롭 / 스케일 / HDR→SDR → NV12 풀 6–8)"]
     ENC["Async HW MFT Encoder · EcoQoS 해제 + MMCSS<br/>(AMD / NVIDIA / Intel / DX12 · SW 폴백)"]
     AUDIO["WASAPI Loopback & Mic · 락프리 SPSC<br/>(2048프레임 AAC-LC · 최소 깊이 PLL · 유리수 PTS)"]
     RING["RAM Ring Buffer (Arc&lt;[u8]&gt;)<br/>0 ops / 0 B 유휴 SSD 쓰기"]
@@ -171,7 +171,7 @@ flowchart TB
 | **OS** | Windows 10 (1809–22H2) | 🧪 구현됨 · 실기 미검증 | Build 판별 및 API 폴백 구현됨. 물리 Win10 PC 종합 검증 미실시 |
 | **아키텍처** | x64 (`x86_64`) & x86 (`i686`) | ✅ 실기 검증됨 | 양 타깃 CI (`VCRUNTIME140` 제로 검증) 및 유닛 테스트 45/45, x64 실기 E2E 10/10 (HW 9 + WinHTTP 1) |
 | **아키텍처** | ARM64 (`aarch64`) | ⚠️ 미검증 | Win11 ARM64에서 x64 에뮬레이션으로 설치 가능. 네이티브 빌드 미검증 |
-| **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 실기 검증됨 | Radeon RX 9070 XT에서 H.264 / HEVC / AV1 HW 녹화 및 리플레이 확인 (VRAM `88.14 MB`) |
+| **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 실기 검증됨 | Radeon RX 9070 XT에서 H.264 / HEVC / AV1 HW 녹화 및 리플레이 확인 (VRAM `93.89 MB`) |
 | **GPU** | NVIDIA (NVENC) | ✅ 테스터 검증됨 | NVIDIA GeForce RTX 5070 Ti 환경에서 테스터 동작 검증 완료 |
 | **GPU** | Intel (QSV) | 🧪 구현됨 · 실기 미검증 | PCI ID (`0x8086`), MFT 벤더 선택 및 `IsModifiable` 검사 구현·테스트 완료. 실기 미검증 |
 | **GPU** | CPU 소프트웨어 H.264 폴백 | ✅ 실기 검증됨 | `hw_e2e_software_cpu_fallback_h264`로 MP4 생성 확인 |

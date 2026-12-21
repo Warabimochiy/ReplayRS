@@ -1137,7 +1137,7 @@ impl AacPtsClock {
     fn note_input(&mut self, pts_100ns: i64, dur_100ns: i64) -> bool {
         let mut jumped = false;
         if let Some(exp) = self.expected_next_in_pts_100ns {
-            if (pts_100ns - exp).abs() > 2_500_000 {
+            if pts_100ns.abs_diff(exp) > 2_500_000 {
                 self.stream_base_pts_100ns = Some(pts_100ns);
                 self.emitted_frames = 0;
                 jumped = true;
@@ -1158,17 +1158,31 @@ impl AacPtsClock {
     }
 }
 
-/// Compute the wall-clock wake time (in active nanoseconds from epoch) for `tick_idx`.
-/// Adds `TARGET_BUFFER_NS` so the oldest `CHUNK_FRAMES` in `SpscAudioRing` at wake time
-/// correspond directly to `[tick_idx * CHUNK_FRAMES .. (tick_idx + 1) * CHUNK_FRAMES]`
+/// Compute the wall-clock wake time (in active nanoseconds from epoch) for `tick_idx`
+/// anchored at `clock_base_ns` (0 at startup, or re-anchored to `active_now_ns` after
+/// pause-resume / >250ms clock jumps when the ring buffers are cleared).
+/// Adds `TARGET_BUFFER_FRAMES` so the oldest `CHUNK_FRAMES` in `SpscAudioRing` at wake time
+/// correspond directly to `[clock_base_ns + tick_idx * chunk_dur .. +chunk_dur]`
 /// (~0 ms A/V offset, priming on tick 0 without an initial 42.67 ms silence shift).
 #[inline]
-fn audio_tick_target_ns(tick_idx: u64) -> u64 {
+fn audio_tick_target_ns(clock_base_ns: u64, tick_idx: u64) -> u64 {
     let total_frames = (tick_idx + 1) as u128 * (CHUNK_FRAMES as u128) + (TARGET_BUFFER_FRAMES as u128);
     let sr = AUDIO_SAMPLE_RATE as u128;
     // Ceiling division guarantees at least `CHUNK_FRAMES + TARGET_BUFFER_FRAMES` have elapsed
     // at wake time without sub-nanosecond truncation causing a 1-frame priming miss on tick 0.
-    ((total_frames * 1_000_000_000u128 + (sr - 1)) / sr) as u64
+    let rel_ns = ((total_frames * 1_000_000_000u128 + (sr - 1)) / sr) as u64;
+    clock_base_ns.saturating_add(rel_ns)
+}
+
+/// Exact rational chunk `(pts_100ns, dur_100ns)` anchored at `clock_base_ns`.
+#[inline]
+fn audio_tick_pts_and_dur_100ns(clock_base_ns: u64, tick_idx: u64) -> (i64, i64) {
+    let sr = AUDIO_SAMPLE_RATE as u128;
+    let cf = CHUNK_FRAMES as u128;
+    let base_100ns = (clock_base_ns / 100) as i64;
+    let rel_start = ((tick_idx as u128 * cf * 10_000_000u128) / sr) as i64;
+    let rel_end = (((tick_idx + 1) as u128 * cf * 10_000_000u128) / sr) as i64;
+    (base_100ns.saturating_add(rel_start), (rel_end - rel_start).max(1))
 }
 
 struct AacEncoder {
@@ -1471,9 +1485,9 @@ fn run_audio_clock_and_encode(
         let mut pkts1: Vec<EncodedAudioPacket> = Vec::with_capacity(4);
         let mut pkts2: Vec<EncodedAudioPacket> = Vec::with_capacity(4);
 
-        // Drift-free rational sample clock (2048 frames @ 48kHz = 42.666...ms)
-        let sr = AUDIO_SAMPLE_RATE as u64;
-        let cf = CHUNK_FRAMES as u64;
+        // Drift-free rational sample clock (2048 frames @ 48kHz = 42.666...ms), re-anchored to
+        // `clock_base_ns` on resume/clock-jump so post-clear tick 0 always primes with 0ms offset.
+        let mut clock_base_ns: u64 = 0;
         let mut tick_idx: u64 = 0;
         let mut was_paused = paused.load(Ordering::Relaxed);
         let mut seen_resume_gen = resume_gen.load(Ordering::Acquire);
@@ -1514,17 +1528,18 @@ fn run_audio_clock_and_encode(
                 let p_ns = paused_accum_ns.load(Ordering::Acquire);
                 let active_ns = (Instant::now().duration_since(epoch).as_nanos() as u64)
                     .saturating_sub(p_ns);
-                tick_idx = ((active_ns as u128 * sr as u128) / (1_000_000_000u128 * cf as u128)) as u64;
+                clock_base_ns = active_ns;
+                tick_idx = 0;
             }
 
             let p_ns = paused_accum_ns.load(Ordering::Acquire);
-            let target_ns = audio_tick_target_ns(tick_idx);
+            let target_ns = audio_tick_target_ns(clock_base_ns, tick_idx);
             let active_now_ns = (Instant::now().duration_since(epoch).as_nanos() as u64)
                 .saturating_sub(p_ns);
 
             if target_ns > active_now_ns + 250_000_000 || active_now_ns > target_ns + 250_000_000 {
-                // Clock jump (>250ms, e.g., system stall or sleep/wake): flush AAC encoders so
-                // rational PTS re-anchors to the new timeline instead of sticking to the old base.
+                // Clock jump (>250ms, e.g., system stall or sleep/wake): flush AAC encoders and
+                // re-anchor `clock_base_ns` to `active_now_ns` so post-jump tick 0 primes with 0ms offset.
                 sys_state.reset();
                 mic_state.reset();
                 sys_buf.clear_consumer();
@@ -1533,17 +1548,20 @@ fn run_audio_clock_and_encode(
                 if let Some(ref mut e2) = enc2 {
                     e2.flush();
                 }
-                tick_idx = ((active_now_ns as u128 * sr as u128) / (1_000_000_000u128 * cf as u128)) as u64;
+                clock_base_ns = active_now_ns;
+                tick_idx = 0;
                 diag::log_warn(
                     "audio",
                     &format!(
-                        "Audio clock resynced after >250ms jump (new tick_idx={})",
-                        tick_idx
+                        "Audio clock resynced after >250ms jump (new base_ms={})",
+                        clock_base_ns / 1_000_000
                     ),
                 );
                 continue;
             } else if target_ns > active_now_ns {
-                let wait_ns = (target_ns - active_now_ns).min(120_000_000);
+                let rem_ns = target_ns - active_now_ns;
+                let partial_wait = rem_ns > 120_000_000;
+                let wait_ns = rem_ns.min(120_000_000);
                 if let Some(ht) = htimer {
                     let due_100ns = -((wait_ns / 100).max(1) as i64);
                     if SetWaitableTimer(ht, &due_100ns, 0, None, None, false).is_ok() {
@@ -1554,16 +1572,16 @@ fn run_audio_clock_and_encode(
                 } else {
                     thread::sleep(Duration::from_nanos(wait_ns));
                 }
+                if partial_wait {
+                    continue;
+                }
             }
 
             if stop.load(Ordering::Relaxed) || paused.load(Ordering::Relaxed) {
                 continue;
             }
 
-            let pts_100ns = ((tick_idx as u128 * cf as u128 * 10_000_000u128) / sr as u128) as i64;
-            let next_pts_100ns =
-                (((tick_idx + 1) as u128 * cf as u128 * 10_000_000u128) / sr as u128) as i64;
-            let chunk_dur_100ns = (next_pts_100ns - pts_100ns).max(1);
+            let (pts_100ns, chunk_dur_100ns) = audio_tick_pts_and_dur_100ns(clock_base_ns, tick_idx);
             // Poll UI meter heartbeat at ~5Hz (every 5th tick) to avoid per-tick SystemTime syscalls
             if tick_idx % 5 == 0 {
                 meter_on = telemetry
@@ -2432,20 +2450,30 @@ mod tests {
 
     #[test]
     fn aac_pts_clock_reanchors_on_discontinuity_and_zero_offset_tick_target() {
-        // 1. Verify tick 0 wake target includes TARGET_BUFFER_NS so a live 48kHz stream primes
-        //    immediately on tick 0 with 0.0ms A/V offset instead of emitting a 42.67ms silence shift.
-        let wake0_ns = audio_tick_target_ns(0);
-        let produced_frames_at_wake0 = ((wake0_ns as u128 * AUDIO_SAMPLE_RATE as u128) / 1_000_000_000u128) as usize;
-        assert_eq!(produced_frames_at_wake0, CHUNK_FRAMES + TARGET_BUFFER_FRAMES);
-        let mut st = AudioPopState::new();
-        let consume = st.plan_consume_frames(produced_frames_at_wake0 * 2, CHUNK_FRAMES);
-        assert_eq!(
-            consume,
-            Some(CHUNK_FRAMES),
-            "Live 48kHz stream must prime on tick 0 with zero initial silence offset"
-        );
+        // 1. Verify tick 0 wake target includes TARGET_BUFFER_FRAMES so a live 48kHz stream primes
+        //    immediately on tick 0 with 0.0ms A/V offset both at startup (base=0) AND after a
+        //    non-grid resume/clock-jump (e.g. active_now_ns = 10.000s, where 10s % 42.667ms = 16ms).
+        for &base_ns in &[0u64, 10_000_000_000u64, 10_025_000_000u64] {
+            let wake0_ns = audio_tick_target_ns(base_ns, 0);
+            let wait_ns = wake0_ns - base_ns;
+            let produced_frames_at_wake0 =
+                ((wait_ns as u128 * AUDIO_SAMPLE_RATE as u128) / 1_000_000_000u128) as usize;
+            assert_eq!(produced_frames_at_wake0, CHUNK_FRAMES + TARGET_BUFFER_FRAMES);
+            let mut st = AudioPopState::new();
+            let consume = st.plan_consume_frames(produced_frames_at_wake0 * 2, CHUNK_FRAMES);
+            assert_eq!(
+                consume,
+                Some(CHUNK_FRAMES),
+                "Live 48kHz stream at base_ns={} must prime on tick 0 with zero initial silence offset",
+                base_ns
+            );
+            let (pts0, dur0) = audio_tick_pts_and_dur_100ns(base_ns, 0);
+            assert_eq!(pts0, (base_ns / 100) as i64, "Tick 0 PTS must anchor exactly at base_ns");
+            assert_eq!(dur0, 426_666);
+        }
 
-        // 2. Verify AacPtsClock stays drift-free on normal ticks and re-anchors cleanly after >250ms jump.
+        // 2. Verify AacPtsClock stays drift-free on normal ticks and re-anchors cleanly on both
+        //    forward and backward >250ms jumps.
         let mut clk = AacPtsClock::default();
         let chunk_dur = ((CHUNK_FRAMES as u128 * 10_000_000) / AUDIO_SAMPLE_RATE as u128) as i64;
         assert!(!clk.note_input(0, chunk_dur));
@@ -2459,11 +2487,17 @@ mod tests {
         let (p2, _) = clk.next_packet_timing(chunk_dur);
         assert_eq!(p2, 426_666);
 
-        // Simulate a +2.0s stall jump -> must re-anchor immediately
+        // Forward +2.0s stall jump -> must re-anchor immediately
         let jump_pts = 20_000_000i64;
         assert!(clk.note_input(jump_pts, chunk_dur));
         let (pj, _) = clk.next_packet_timing(jump_pts);
         assert_eq!(pj, jump_pts, "AAC PTS must re-anchor to post-jump timeline");
+
+        // Backward -1.0s jump -> must also re-anchor immediately
+        let back_pts = 10_000_000i64;
+        assert!(clk.note_input(back_pts, chunk_dur));
+        let (pb, _) = clk.next_packet_timing(back_pts);
+        assert_eq!(pb, back_pts, "AAC PTS must re-anchor on backward jump");
 
         // 3. Exercise SpscAudioRing::push_zeros across wraparound boundary
         let ring = SpscAudioRing::new();

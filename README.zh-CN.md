@@ -128,7 +128,7 @@
 flowchart TB
   subgraph Daemon["ReplayRS.exe（常驻守护进程 · CPU 0.214%）"]
     CAP["DXGI / WGC Capture<br/>(BGRA / HDR fp16 / 10-bit PQ)"]
-    VP["D3D11 VideoProcessor<br/>(GPU 裁剪 / 缩放 / HDR→SDR → NV12 池 5–7)"]
+    VP["D3D11 VideoProcessor<br/>(GPU 裁剪 / 缩放 / HDR→SDR → NV12 池 6–8)"]
     ENC["Async HW MFT Encoder · 禁用 EcoQoS + MMCSS<br/>(AMD / NVIDIA / Intel / DX12 · SW 回退)"]
     AUDIO["WASAPI Loopback & Mic · 无锁 SPSC<br/>(2048 帧 AAC-LC · 最小深度 PLL · 有理数 PTS)"]
     RING["RAM Ring Buffer (Arc&lt;[u8]&gt;)<br/>0 ops / 0 B 空闲 SSD 写入"]
@@ -171,7 +171,7 @@ flowchart TB
 | **操作系统** | Windows 10 (1809–22H2) | 🧪 已实现 · 实机未验证 | 已实现 Build 检测与 API 回退；尚未在物理 Win10 主机上全面测试 |
 | **架构** | x64 (`x86_64`) & x86 (`i686`) | ✅ 实机已验证 | 双目标 CI（零 `VCRUNTIME140` 校验）与单元测试 45/45；x64 实机 E2E 10/10（HW 9 + WinHTTP 1） |
 | **架构** | ARM64 (`aarch64`) | ⚠️ 未验证 | 可在 Win11 ARM64 上通过 x64 模拟运行；原生 ARM64 构建未测试 |
-| **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 实机已验证 | 已在 Radeon RX 9070 XT 上验证 H.264 / HEVC / AV1 硬件录制与回放（显存 `88.14 MB`） |
+| **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 实机已验证 | 已在 Radeon RX 9070 XT 上验证 H.264 / HEVC / AV1 硬件录制与回放（显存 `93.89 MB`） |
 | **GPU** | NVIDIA (NVENC) | ✅ 测试者已验证 | 已完成 NVIDIA GeForce RTX 5070 Ti 环境实机测试验证 |
 | **GPU** | Intel (QSV) | 🧪 已实现 · 实机未验证 | 已实现 PCI ID（`0x8086`）、MFT 厂商选择与 `IsModifiable` 校验；实机未验证 |
 | **GPU** | CPU 软件 H.264 回退 | ✅ 实机已验证 | 已通过 `hw_e2e_software_cpu_fallback_h264` 验证 MP4 生成 |

@@ -84,7 +84,7 @@ Measured on the same `2560×1440 @ 60 fps` / RX 9070 XT testbed (1.35 GiB / 360 
 | --- | :---: | :---: | --- |
 | **360 s / 1.35 GiB FastStart Save Time** | `4.2 – 4.7 s` (`IMFSinkWriter` + 2-pass rewrite) | **`414.3 ms`** (`3,329.8 MiB/s`) | **~10× faster** (1-pass native MP4) |
 | **1.35 GiB Save Breakdown** | Write temp MP4 + copy-rewrite full file | `21.6 ms` SSE2 index · `0.7 ms` `moov` · `0.1 ms` `set_len` · `391.5 ms` write+flush | Zero temp file, zero second pass |
-| **USB DAC Clock-Drift Audio Continuity** | Periodic `42.67 ms` dropout on drifted USB DACs | **`0` dropouts** (`±1000..2930 ppm` PLL tracking) | Adaptive 40 ms cushion + deadband PLL |
+| **USB DAC Clock-Drift Audio Continuity** | Periodic `42.67 ms` dropout on drifted USB DACs | **`0` dropouts** (`±488..1953 ppm` PLL tracking) | Offset-compensated 22 ms cushion + `[11..32 ms]` deadband PLL |
 | **Frame Drops / Max Inter-Frame Gap (HW E2E)** | `0` drops (`max_gap 17.1–17.3 ms`) | **`0` drops (`max_gap 16.7 ms`, `gaps > 25 ms = 0`)** | MMCSS `Capture`/`Pro Audio` + 12/16 NV12 pool |
 | **Muxer Fallback Rate (HW E2E)** | `100%` `IMFSinkWriter` | **`0%` fallbacks** (`100%` native `mp4_fast`) | Verified via `IMFSourceReader` & `ffmpeg -v error` |
 
@@ -96,7 +96,7 @@ Measured on the same `2560×1440 @ 60 fps` HEVC `30 Mbps` / RX 9070 XT testbed (
 | --- | :---: | :---: | --- |
 | **Dedicated VRAM (WQHD 1440p60 HEVC)** | `127.88 MB` | **`93.89 MB`** | **`-33.99 MB` (`-26.6%`)** (NV12 `6/8`, WGC `2`, queue `3/5` = 3-slot headroom) |
 | **Dedicated VRAM w/ `low_vram_dpb = true`** | — | **`88.14 MB`** (`5/7` ref., `dpb1=true(true)`) | AMD driver keeps minimal DPB inside existing slab when B-frames=0 |
-| **HUD Toast / Pill VRAM Leak (Post-Idle + Trim)** | — | **`0.00 MB`** (`88.14 MB` unchanged) | `D2D1_RENDER_TARGET_TYPE_SOFTWARE` + explicit COM drop |
+| **HUD Toast / Pill VRAM Leak (Post-Idle + Trim)** | — | **`0.00 MB`** (`88.14 MB` unchanged on `5/7` ref.) | `D2D1_RENDER_TARGET_TYPE_SOFTWARE` + explicit COM drop |
 | **360 s / 1.35 GiB FastStart Save Time** | `414.3 ms` (`3,329.8 MiB/s`) | **`408.7 ms` (`3,375.3 MiB/s`)** | `20.7 ms` index · `0.7 ms` `moov` · `0.1 ms` `set_len` · `386.8 ms` write+flush |
 | **Active GPU Engines (3 s Avg, Desktop Sample)** | VCN `12.9–13.2%` | VCN **`13.031%`** (`13.193%` after 7 s active desktop) · 3D **`0.515–0.518%`** | VCN parity maintained; `realtime=false` (`IsModifiable == S_FALSE` on AMD) |
 | **MP4 Spec & CFR Pacing (Live HEVC Capture)** | `stts=1` | **`stts=1` (`242 × 1500` / `0.016667 s`)** | `ftyp`, `moov`, `mdat`, `hvcC`, `colr`, `pasp`, `esds`, `stts` verified |
@@ -104,8 +104,8 @@ Measured on the same `2560×1440 @ 60 fps` HEVC `30 Mbps` / RX 9070 XT testbed (
 | **Win11 EcoQoS (`ProcessPowerThrottling`)** | Default OS policy | **`ControlMask=0x5 StateMask=0x0`** | Opt-out verified in `diagnostic.log`; zero `timeBeginPeriod(1)` |
 | **Audio Ring & Drift Controller** | `Mutex<VecDeque<i16>>` | **Lock-free `SpscAudioRing` (`32,768` samples)** | `22 ms` offset-compensated target (`[11..32 ms]` deadband) + 24-tick min-depth EMA PLL + `>250 ms` jump re-anchor |
 | **External CRT DLL Dependency (`VCRUNTIME140.dll`)** | Dynamically linked (MSVC) | **None (`+crt-static`)** | Zero `VCRUNTIME140`/`MSVCP140` (CI `dumpbin /dependents` gate on x64 & x86) |
-| **x64 Release Binary Size (`llvm-mingw`)** | — | x64 `5,667,328 B` | Measured on `v2.3.0` post-audit build |
-| **Test Suite** | `40` unit / `9` HW E2E | **`47` unit (x64 & x86) / `10/10` E2E (`40.76s`)** | `0` warnings; `0` drops; `max_gap=16.7 ms`; `gaps>25 ms=0`; ISO `0:a:0` verified |
+| **x64 Release Binary Size (`llvm-mingw`)** | — | x64 `5,667,840 B` | Measured on `v2.3.0` post-audit build |
+| **Test Suite** | `40` unit / `9` HW E2E | **`49` unit (x64 & x86) / `10/10` E2E (`40.80s`)** | `0` warnings; `0` drops; `max_gap=16.7 ms`; `gaps>25 ms=0`; ISO `0:a:0` (`default=1`) verified |
 
 > **Honest measurement note**: During the `v2.3.0` 3 s desktop sampling window, the display was receiving live updates, so `eng_0_engtype_3d` measured `0.515–0.518%` and post-7 s `Video Codec Engine` measured `13.193%` (compared with the `v2.1.1` completely untouched static screen test of `0.72–1.34%` VCN and `0.01%` 3D). `WASAPI DATA_DISCONTINUITY observed (count=1)` appeared once immediately upon stream open and did not increment during continuous capture.
 

@@ -10,7 +10,7 @@ Comprehensive 8-item optimization audit & hardening release: **`-26.6%` dedicate
 - **VRAM Pool Minimization & Safe Idle Optimization (`src/capture.rs`, `src/wgc_capture.rs`, `src/video_enc.rs`, `src/engine.rs`)**:
   - Reduced the NV12 GPU surface pool (`12/16 → 6/8`), WGC `Direct3D11CaptureFramePool` count (`3 → 2`), and encoder input queue (`8 → 3` at `≤60 fps`, `5` at `>60 fps`), preserving 3 full slots of headroom for in-flight async HW MFT samples + next capture blit, checking slot availability before `CopyResource`, and counting backpressure explicitly via `CapturePoll::PoolExhausted`. Measured on Radeon RX 9070 XT (`2560×1440@60fps HEVC 30 Mbps`): dedicated VRAM dropped from **`127.88 MB` → `93.89 MB`** (**`-33.99 MB` / `-26.6%`**).
   - Strictly gated `LastPresentTime == 0` skips on `capture_cursor` (when cursor capture is OFF, skip unconditionally; when ON, skip only when `AccumulatedFrames == 0`), avoided cloning on idle (`CapturePoll::Unchanged`), reused the last NV12 frame on 500 ms keepalives, and added `IDXGIDevice3::Trim()` on pause and 5 s+ static idle.
-  - Added optional **Low-VRAM Reference Pool (`DPB=1`, `low_vram_dpb`, default OFF)** (`CODECAPI_AVEncVideoMaxNumRefFrame = 1`). Verified applied on AMD RX 9070 XT (`dpb1=true(true)`); VRAM stayed `88.14 MB` on AMD where the driver keeps minimal DPB within its existing slab when `BPictureCount=0`.
+  - Added optional **Low-VRAM Reference Pool (`DPB=1`, `low_vram_dpb`, default OFF)** (`CODECAPI_AVEncVideoMaxNumRefFrame = 1`). Verified applied on AMD RX 9070 XT (`dpb1=true(true)`); VRAM stayed flat (`88.14 MB` on the 5/7 ref. run) on AMD where the driver keeps minimal DPB within its existing slab when `BPictureCount=0`.
 - **Windows 11 EcoQoS Opt-Out & High-Res Timer Hygiene (`src/rt_prio.rs`, `src/tray.rs`, `src/engine.rs`)**:
   - Opts out of Windows 11 `ProcessPowerThrottling` (`EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION`, `StateMask = 0`, Win10 fallback to `EXECUTION_SPEED` only) at daemon startup and engine start. Verified `EcoQoS opt-out active: ProcessPowerThrottling ControlMask=0x5 StateMask=0x0`.
   - Audited timer usage: zero `timeBeginPeriod(1)` calls anywhere; uses `CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` only while actively waiting.
@@ -37,7 +37,7 @@ Comprehensive 8-item optimization audit & hardening release: **`-26.6%` dedicate
 - Audited `Cargo.toml` (`panic = "abort"` retained cleanly across x64/x86).
 
 ### Verification & Tests
-- **Unit tests**: `40` → **`47` passing** on both x64 and x86 (0 warnings).
+- **Unit tests**: `40` → **`49` passing** on both x64 and x86 (0 warnings), including `HotkeyThread` `WM_HOTKEY_STOP` lifecycle and concurrent save/live-rec slot serialization tests.
 - **Live E2E (AMD RX 9070 XT)**: **`10/10` passing** (`9` HW + `1` WinHTTP) in `40.76s` (`dropped=0`, `max_gap=16.7 ms`, `gaps>25 ms=0`, `faststart=true`, `mp4_fast=true`, plus `ffprobe`/`ffmpeg` ISO `0:a:0` 2-track verification).
 - **Tester Hardware Verification**: **NVIDIA GeForce RTX 5070 Ti** tester verification completed.
 

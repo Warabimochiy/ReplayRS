@@ -128,7 +128,7 @@
 flowchart TB
   subgraph Daemon["ReplayRS.exe (常駐デーモン · CPU 0.214%)"]
     CAP["DXGI / WGC Capture<br/>(BGRA / HDR fp16 / 10-bit PQ)"]
-    VP["D3D11 VideoProcessor<br/>(GPU Crop / Scale / HDR→SDR → NV12 Pool 5–7)"]
+    VP["D3D11 VideoProcessor<br/>(GPU Crop / Scale / HDR→SDR → NV12 Pool 6–8)"]
     ENC["Async HW MFT Encoder · EcoQoS Off + MMCSS<br/>(AMD / NVIDIA / Intel / DX12 · SW Fallback)"]
     AUDIO["WASAPI Loopback & Mic · Lock-Free SPSC<br/>(2048f AAC-LC · Min-Depth PLL · Rational PTS)"]
     RING["RAM Ring Buffer (Arc&lt;[u8]&gt;)<br/>0 ops / 0 B Idle SSD Writes"]
@@ -171,7 +171,7 @@ flowchart TB
 | **OS** | Windows 10 (1809–22H2) | 🧪 実装済・実機未検証 | Build 判定・API フォールバック実装済。実機 Win10 総合検証は未実施 |
 | **アーキテクチャ** | x64 (`x86_64`) & x86 (`i686`) | ✅ 実機検証済 | 両ターゲット CI（`VCRUNTIME140` 依存ゼロ確認）＆ ユニットテスト 45/45、x64 実機 E2E 10/10（HW 9 + WinHTTP 1） |
 | **アーキテクチャ** | ARM64 (`aarch64`) | ⚠️ 未検証 | Win11 ARM64 で x64 エミュレーション導入可。ネイティブビルド未検証 |
-| **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 実機検証済 | Radeon RX 9070 XT で H.264 / HEVC / AV1 HW 録画・リプレイ確認（VRAM `88.14 MB`） |
+| **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 実機検証済 | Radeon RX 9070 XT で H.264 / HEVC / AV1 HW 録画・リプレイ確認（VRAM `93.89 MB`） |
 | **GPU** | NVIDIA (NVENC) | ✅ テスター検証済 | NVIDIA GeForce RTX 5070 Ti 環境でのテスター動作チェック完了 |
 | **GPU** | Intel (QSV) | 🧪 実装済・実機未検証 | PCI ID (`0x8086`) ＆ MFT ベンダー選択・`IsModifiable` 準拠は実装・テスト済。実機未検証 |
 | **GPU** | CPU ソフトウェア H.264 | ✅ 実機検証済 | `hw_e2e_software_cpu_fallback_h264` で MP4 生成確認済 |

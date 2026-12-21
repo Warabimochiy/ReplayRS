@@ -566,7 +566,7 @@ mod hw_e2e_tests {
                 "-select_streams",
                 "a",
                 "-show_entries",
-                "stream=index,disposition=default:stream_tags=handler_name",
+                "stream=index:stream_disposition=default:stream_tags=handler_name",
                 "-of",
                 "csv=p=0",
             ])
@@ -578,14 +578,17 @@ mod hw_e2e_tests {
         let lines: Vec<&str> = out_str.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
         assert_eq!(lines.len(), 2, "Expected 2 audio streams in ffprobe: {:?}", lines);
         if expect_named_tracks {
+            // csv=p=0 outputs `<index>,<default>,<handler_name>` (e.g. `1,1,System Audio`, `2,0,Microphone`)
+            let cols0: Vec<&str> = lines[0].split(',').collect();
+            let cols1: Vec<&str> = lines[1].split(',').collect();
             assert!(
-                lines[0].contains("System Audio"),
-                "ISO 0:a:0 must be System Audio, got {:?}",
+                cols0.len() >= 3 && cols0[1] == "1" && cols0[2].contains("System Audio"),
+                "ISO 0:a:0 must be default=1 System Audio, got {:?}",
                 lines
             );
             assert!(
-                lines[1].contains("Microphone"),
-                "ISO 0:a:1 must be Microphone, got {:?}",
+                cols1.len() >= 3 && cols1[1] == "0" && cols1[2].contains("Microphone"),
+                "ISO 0:a:1 must be default=0 Microphone, got {:?}",
                 lines
             );
         }

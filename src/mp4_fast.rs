@@ -1307,9 +1307,11 @@ fn build_moov(
     // Standard ISO/IEC 14496-12 & FFmpeg/OBS track layout: place Audio Track 1 (System/Game)
     // FIRST (`track_id=2`, `flags=0x03`, `alternate_group=1`, `hdlr="System Audio"`) and
     // Audio Track 2 (Microphone) SECOND (`track_id=3`, `flags=0x02`, `alternate_group=1`,
-    // `hdlr="Microphone"`). Every player & NLE (VLC, FFmpeg, Discord, Chrome, Premiere,
-    // DaVinci Resolve, Windows Media Player) selects System/Game audio as default Track 1
-    // while keeping Microphone cleanly separated as Track 2.
+    // `hdlr="Microphone"`). Standard players & NLEs (VLC, FFmpeg, Discord, Chrome, Premiere,
+    // DaVinci Resolve) select System/Game audio as default Track 1 (`0:a:0`) while keeping
+    // Microphone cleanly separated as Track 2 (`0:a:1`). (Note: legacy Windows Media Player /
+    // `mfmp4srcsnk.dll` enumerates MP4 `trak` boxes in reverse order and ignores `tkhd.flags`,
+    // the same Microsoft quirk affecting OBS Studio 2-track MP4s.)
     let two_audio = has_a1 && has_a2;
     let a1_tid = if has_a1 {
         let id = next_track_id;

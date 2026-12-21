@@ -126,7 +126,7 @@ All icons (`.ico`, titlebar, sidebar, and DPI-aware 3-state tray icons) are gene
 | `src/main.rs` | Entry point, Per-Monitor V2 DPI setup, CLI flags (`--settings`, `--compat-report`, `--test-*`, `--gen-icons`), and 10 `#[ignore]` E2E tests (9 HW + 1 WinHTTP) |
 | `src/engine.rs` | Top-level `ReplayEngine`, frame pacing loop, pause/resume clock compensation, `IDXGIDevice3::Trim()` idle management, auto-recovery, and `LiveRecordingHandle` |
 | `src/rt_prio.rs` | Windows 11 EcoQoS opt-out (`ProcessPowerThrottling StateMask=0`), RAII MMCSS (`Pro Audio` / `Capture`) thread priority guards, and opt-in mild `+1` `IDXGIDevice::SetGPUThreadPriority` |
-| `src/capture.rs` | DXGI Desktop Duplication (strict `capture_cursor` `LastPresentTime==0` gating), HDR `DuplicateOutput1`, D3D11 VideoProcessor NV12 conversion (5–7 pool), `reuse_last_nv12()`, `Trim()`, `SlotLease` |
+| `src/capture.rs` | DXGI Desktop Duplication (strict `capture_cursor` `LastPresentTime==0` gating), HDR `DuplicateOutput1`, D3D11 VideoProcessor NV12 conversion (6–8 pool), `CapturePoll::PoolExhausted`, `reuse_last_nv12()`, `Trim()`, `SlotLease` |
 | `src/wgc_capture.rs` | Windows Graphics Capture (Window & Monitor fallback), 2-slot frame pool, HDR fp16, `Trim()`, minimized deferral, exponential backoff, dynamic resize & post-restore re-attach |
 | `src/video_enc.rs` | Async HW & Sync SW Media Foundation MFT encoder (4–6 queue), `ICodecAPI::IsModifiable` hygiene, AMD CBR cap, `Speed`/`Balanced` preset, optional `DPB=1`, `TrackedSlotReleaser`, parameter-set re-injection, fault recovery |
 | `src/ring_buffer.rs` | `Arc<[u8]>` zero-copy RAM ring buffer, O(1) GOP trimming, O(log N) snapshots, live recording tap, 32-bit 768 MB ceiling |

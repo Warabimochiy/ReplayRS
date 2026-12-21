@@ -356,6 +356,44 @@ unsafe extern "system" fn hotkey_wnd_proc(
     }
 }
 
+/// RAII guard guaranteeing `WM_SAVE_FINISHED` is always posted to the daemon window even if a
+/// saver thread unwinds unexpectedly, preventing `is_saving` from remaining permanently stuck.
+struct SaveFinishNotifyGuard {
+    daemon_hwnd: usize,
+    notified: bool,
+}
+
+impl SaveFinishNotifyGuard {
+    fn new(daemon_hwnd: usize) -> Self {
+        Self {
+            daemon_hwnd,
+            notified: false,
+        }
+    }
+
+    fn notify_now(&mut self) {
+        if !self.notified {
+            self.notified = true;
+            if self.daemon_hwnd != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(self.daemon_hwnd as *mut _),
+                        WM_SAVE_FINISHED,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SaveFinishNotifyGuard {
+    fn drop(&mut self) {
+        self.notify_now();
+    }
+}
+
 /// Instant snapshot trigger safe to invoke directly from the dedicated hotkey thread
 /// (never blocked by Explorer shell IPC or tray context menus on the daemon UI thread).
 fn trigger_fast_snapshot_save(shared: &Arc<HotkeyShared>) {
@@ -450,6 +488,7 @@ fn trigger_fast_snapshot_save(shared: &Arc<HotkeyShared>) {
     let worker = thread::Builder::new()
         .name("mp4_saver".to_string())
         .spawn(move || {
+            let mut finish_guard = SaveFinishNotifyGuard::new(daemon_hwnd);
             diag::log_info(
                 "save",
                 &format!(
@@ -494,14 +533,7 @@ fn trigger_fast_snapshot_save(shared: &Arc<HotkeyShared>) {
             if let Ok(mut mb) = mailbox.lock() {
                 *mb = Some(outcome);
             }
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(daemon_hwnd as *mut _),
-                    WM_SAVE_FINISHED,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
+            finish_guard.notify_now();
         })
         .ok();
 
@@ -806,6 +838,15 @@ unsafe fn shutdown_daemon_state() {
                 }
                 if let Some(h) = st.reload_worker.take() {
                     let _ = h.join();
+                }
+                // Stop any newly created ReplayEngine sitting unconsumed in `reload_mailbox`
+                // if shutdown arrived mid-reload, so capture/encoder/audio threads exit cleanly.
+                if let Ok(mut mb) = st.reload_mailbox.lock() {
+                    if let Some(outcome) = mb.take() {
+                        if let Ok(eng) = outcome.result {
+                            eng.stop();
+                        }
+                    }
                 }
                 if let Some(eng) = st.engine.take() {
                     eng.stop();
@@ -1705,14 +1746,19 @@ unsafe fn handle_engine_ready() {
             return None;
         };
         let st = guard.as_mut()?;
-        st.is_reloading.store(false, Ordering::Release);
         if let Some(h) = st.reload_worker.take() {
             let _ = h.join();
         }
         trigger_pending = st.pending_reload;
         st.pending_reload = false;
 
-        let outcome = st.reload_mailbox.lock().ok()?.take()?;
+        let outcome = st.reload_mailbox.lock().ok().and_then(|mut mb| mb.take());
+        let Some(outcome) = outcome else {
+            st.is_reloading.store(false, Ordering::Release);
+            publish_telemetry(st);
+            sync_tray_icon(st);
+            return None;
+        };
         if let Some((saved_path, _dur)) = outcome.finalized_live_rec {
             st.last_saved = saved_path.to_string_lossy().to_string();
         }
@@ -1763,7 +1809,10 @@ unsafe fn handle_engine_ready() {
             }
         };
 
+        // Publish the new HotkeySaveTarget BEFORE clearing `is_reloading` so the dedicated hotkey
+        // thread never observes `is_reloading == false` paired with a stale `None` save target.
         sync_hotkey_save_target(st);
+        st.is_reloading.store(false, Ordering::Release);
         publish_telemetry(st);
         sync_tray_icon(st);
         res_toast
@@ -1998,6 +2047,7 @@ fn toggle_live_recording() {
             let worker = thread::Builder::new()
                 .name("mp4_live_finalize".to_string())
                 .spawn(move || {
+                    let mut finish_guard = SaveFinishNotifyGuard::new(hwnd_raw);
                     let t0 = Instant::now();
                     let outcome = match handle.stop() {
                         Ok((path, dur_sec)) => {
@@ -2022,14 +2072,7 @@ fn toggle_live_recording() {
                     if let Ok(mut mb) = mailbox.lock() {
                         *mb = Some(outcome);
                     }
-                    unsafe {
-                        let _ = PostMessageW(
-                            HWND(hwnd_raw as *mut _),
-                            WM_SAVE_FINISHED,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
+                    finish_guard.notify_now();
                 })
                 .ok();
             if let Some(h) = worker {
@@ -2787,5 +2830,114 @@ fn copy_wide_fixed(dst: &mut [u16], src: &str) {
     dst.fill(0);
     for (i, ch) in src.encode_utf16().take(dst.len().saturating_sub(1)).enumerate() {
         dst[i] = ch;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    fn make_test_hotkey_shared() -> Arc<HotkeyShared> {
+        // Use an obscure Ctrl+Alt+Shift+F24 combo so tests never collide with a running daemon's hotkeys
+        let hk = HotkeyConfig {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            vk_code: 0x87, // VK_F24
+        };
+        Arc::new(HotkeyShared {
+            daemon_hwnd: 0,
+            is_saving: Arc::new(AtomicBool::new(false)),
+            is_reloading: Arc::new(AtomicBool::new(false)),
+            save_hotkey_ok: AtomicBool::new(true),
+            record_hotkey_ok: AtomicBool::new(true),
+            save_mailbox: Arc::new(Mutex::new(None)),
+            save_worker: Mutex::new(None),
+            hotkey_cfg: Mutex::new((hk.clone(), false, hk)),
+            save_target: Mutex::new(None),
+        })
+    }
+
+    #[test]
+    fn hotkey_thread_starts_reconfigures_and_stops_cleanly_via_wm_hotkey_stop() {
+        let shared = make_test_hotkey_shared();
+        let ht = HotkeyThread::start(shared.clone()).expect("HotkeyThread::start must succeed");
+        assert_ne!(ht.hwnd_raw, 0);
+        // Exercise synchronous WM_HOTKEY_RECONFIG both normal & clear paths
+        ht.reconfigure();
+        ht.clear_hotkeys();
+        // Exercise clean WM_HOTKEY_STOP -> DestroyWindow -> WM_DESTROY -> PostQuitMessage(0) shutdown
+        ht.stop();
+        // Calling trigger_fast_snapshot_save with no save_target must release is_saving cleanly
+        trigger_fast_snapshot_save(&shared);
+        assert!(
+            !shared.is_saving.load(Ordering::Acquire),
+            "is_saving must be released when save_target is None"
+        );
+    }
+
+    #[test]
+    fn save_slot_protocol_serializes_concurrent_snapshot_and_live_rec_stop() {
+        let shared = make_test_hotkey_shared();
+        let completed = Arc::new(AtomicU32::new(0));
+        let mut live_rec_active = true;
+
+        // Simulate 40 rounds of concurrent hotkey snapshot save vs live-recording stop contention
+        for round in 0..40u32 {
+            assert!(shared
+                .is_saving
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok());
+
+            // Hold save_worker lock across worker spawn (matching trigger_fast_snapshot_save)
+            let mut sw_guard = shared.save_worker.lock().unwrap();
+            let mb_c = shared.save_mailbox.clone();
+            let done_c = completed.clone();
+            let h = thread::spawn(move || {
+                let mut mb = mb_c.lock().unwrap();
+                assert!(mb.is_none(), "save_mailbox must never be clobbered while is_saving=true");
+                *mb = Some(SaveOutcome::Err {
+                    msg: format!("round-{}", round),
+                    is_manual: false,
+                });
+                done_c.fetch_add(1, Ordering::Release);
+            });
+            *sw_guard = Some(h);
+            drop(sw_guard);
+
+            // Concurrent toggle_live_recording stop attempt while save is in flight MUST fail CAS
+            // and MUST leave live_rec_active intact without touching save_mailbox or save_worker.
+            let stop_claimed = shared
+                .is_saving
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+            assert!(!stop_claimed, "Live rec stop must be rejected while snapshot save holds is_saving");
+            assert!(live_rec_active, "live_rec must stay intact when stop attempt is rejected");
+
+            // Simulate handle_save_finished: join worker + drain mailbox BEFORE clearing is_saving
+            let finished = shared.save_worker.lock().unwrap().take();
+            if let Some(w) = finished {
+                w.join().unwrap();
+            }
+            let outcome = shared.save_mailbox.lock().unwrap().take();
+            shared.is_saving.store(false, Ordering::Release);
+            match outcome {
+                Some(SaveOutcome::Err { msg, is_manual: false }) => {
+                    assert_eq!(msg, format!("round-{}", round));
+                }
+                other => panic!("unexpected mailbox outcome: {:?}", other.is_some()),
+            }
+        }
+
+        // Now that is_saving == false, live_rec stop claims the slot cleanly
+        assert!(shared
+            .is_saving
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok());
+        live_rec_active = false;
+        assert!(!live_rec_active);
+        shared.is_saving.store(false, Ordering::Release);
+        assert_eq!(completed.load(Ordering::Acquire), 40);
     }
 }
