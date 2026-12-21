@@ -1,7 +1,8 @@
 use crate::app_detect;
 use crate::capture::{
     apply_vp_input_colorspace, clamp_crop_rect, compute_aspect_fit_rect, create_nv12_output_view,
-    create_video_processor, nv12_pool_size_for_fps, CaptureError, SlotLease, TrackedNv12Frame,
+    create_video_processor, nv12_pool_size_for_fps, CaptureError, CapturePoll, SlotLease,
+    TrackedNv12Frame,
 };
 use crate::compat::{self, GpuVendor};
 use crate::devices::resolve_target_window;
@@ -33,7 +34,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VPIV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIDevice3, IDXGIFactory1,
+};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -140,6 +143,7 @@ impl WgcCapture {
         fps: u32,
         hdr_tonemap: bool,
         capture_cursor: bool,
+        gpu_priority_boost: bool,
     ) -> Result<Self, String> {
         let mut cap = Self::create_base(
             adapter_index,
@@ -150,6 +154,7 @@ impl WgcCapture {
             fps,
             hdr_tonemap,
             capture_cursor,
+            gpu_priority_boost,
             initial_hwnd,
             target_exe,
             target_title,
@@ -196,6 +201,7 @@ impl WgcCapture {
         fps: u32,
         hdr_tonemap: bool,
         capture_cursor: bool,
+        gpu_priority_boost: bool,
     ) -> Result<Self, String> {
         let mut cap = Self::create_base(
             adapter_index,
@@ -206,6 +212,7 @@ impl WgcCapture {
             fps,
             hdr_tonemap,
             capture_cursor,
+            gpu_priority_boost,
             None,
             String::new(),
             String::new(),
@@ -224,6 +231,7 @@ impl WgcCapture {
         fps: u32,
         hdr_tonemap: bool,
         capture_cursor: bool,
+        gpu_priority_boost: bool,
         initial_hwnd: Option<HWND>,
         target_exe: String,
         target_title: String,
@@ -292,7 +300,9 @@ impl WgcCapture {
                 .cast()
                 .map_err(|e| format!("Cast ID3D11Multithread: {}", e))?;
             let _ = mt.SetMultithreadProtected(true);
-            let _ = crate::rt_prio::try_boost_gpu_thread_priority(&device);
+            if gpu_priority_boost {
+                let _ = crate::rt_prio::try_boost_gpu_thread_priority(&device);
+            }
 
             let dxgi_device: IDXGIDevice = device
                 .cast()
@@ -495,7 +505,7 @@ impl WgcCapture {
             match Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &self.d3d_winrt_device,
                 DirectXPixelFormat::R16G16B16A16Float,
-                3,
+                2,
                 item_size,
             ) {
                 Ok(fp) => {
@@ -509,7 +519,7 @@ impl WgcCapture {
                     Direct3D11CaptureFramePool::CreateFreeThreaded(
                         &self.d3d_winrt_device,
                         DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        3,
+                        2,
                         item_size,
                     )
                     .map_err(|e| format!("CreateFreeThreaded: {}", e))?,
@@ -521,7 +531,7 @@ impl WgcCapture {
                 Direct3D11CaptureFramePool::CreateFreeThreaded(
                     &self.d3d_winrt_device,
                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    3,
+                    2,
                     item_size,
                 )
                 .map_err(|e| format!("CreateFreeThreaded: {}", e))?,
@@ -643,7 +653,7 @@ impl WgcCapture {
         None
     }
 
-    pub fn capture_nv12(&mut self) -> Result<Option<TrackedNv12Frame>, CaptureError> {
+    pub fn capture_nv12(&mut self) -> Result<CapturePoll, CaptureError> {
         if self.kind == WgcTargetKind::Window {
             let alive = self
                 .target_hwnd
@@ -689,7 +699,7 @@ impl WgcCapture {
                         }
                     }
                 }
-                return Ok(self.last_nv12_texture());
+                return Ok(CapturePoll::Unchanged);
             }
 
             if let Some(hwnd) = self.target_hwnd {
@@ -697,7 +707,7 @@ impl WgcCapture {
                     self.was_iconic = true;
                     // Reset backoff while minimized so restore retries quickly (250ms)
                     self.attach_fail_streak = 0;
-                    return Ok(self.last_nv12_texture());
+                    return Ok(CapturePoll::Unchanged);
                 }
                 // Window is live and not minimized: attach now if deferred while minimized,
                 // or recover cleanly if WGC stalled after an exclusive-fullscreen Alt-Tab restore.
@@ -726,7 +736,7 @@ impl WgcCapture {
                             }
                         }
                     }
-                    return Ok(self.last_nv12_texture());
+                    return Ok(CapturePoll::Unchanged);
                 } else if self.was_iconic {
                     self.was_iconic = false;
                     self.needs_restore_check = true;
@@ -738,7 +748,7 @@ impl WgcCapture {
         }
 
         let Some(ref pool) = self.frame_pool else {
-            return Ok(self.last_nv12_texture());
+            return Ok(CapturePoll::Unchanged);
         };
 
         let mut latest_frame: Option<WgcFrameGuard> = None;
@@ -766,7 +776,7 @@ impl WgcCapture {
                     }
                 }
             }
-            return Ok(self.last_nv12_texture());
+            return Ok(CapturePoll::Unchanged);
         };
         self.needs_restore_check = false;
         self.last_wgc_frame_at = Instant::now();
@@ -774,17 +784,17 @@ impl WgcCapture {
         let content_size = frame_guard.get().ContentSize().unwrap_or(self.pool_size);
         let surface = match frame_guard.get().Surface() {
             Ok(s) => s,
-            Err(_) => return Ok(self.last_nv12_texture()),
+            Err(_) => return Ok(CapturePoll::Unchanged),
         };
 
         let access: IDirect3DDxgiInterfaceAccess = match surface.cast() {
             Ok(a) => a,
-            Err(_) => return Ok(self.last_nv12_texture()),
+            Err(_) => return Ok(CapturePoll::Unchanged),
         };
 
         let acquired_tex: ID3D11Texture2D = match unsafe { access.GetInterface() } {
             Ok(t) => t,
-            Err(_) => return Ok(self.last_nv12_texture()),
+            Err(_) => return Ok(CapturePoll::Unchanged),
         };
 
         unsafe {
@@ -898,7 +908,7 @@ impl WgcCapture {
                     if p.Recreate(
                         &self.d3d_winrt_device,
                         self.pool_pixel_format,
-                        3,
+                        2,
                         content_size,
                     )
                     .is_ok()
@@ -909,7 +919,7 @@ impl WgcCapture {
             }
 
             let Some(idx) = self.select_free_pool_slot() else {
-                return Ok(self.last_nv12_texture());
+                return Ok(CapturePoll::Unchanged);
             };
 
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
@@ -950,15 +960,14 @@ impl WgcCapture {
             self.last_valid_idx = idx;
             self.has_valid_frame = true;
 
-            Ok(Some(TrackedNv12Frame {
+            Ok(CapturePoll::Fresh(TrackedNv12Frame {
                 texture: self.nv12_pool[idx].clone(),
                 lease: SlotLease::acquire(&self.nv12_readers[idx]),
-                is_fresh: true,
             }))
         }
     }
 
-    fn last_nv12_texture(&self) -> Option<TrackedNv12Frame> {
+    pub fn last_nv12_texture(&self) -> Option<TrackedNv12Frame> {
         if !self.has_valid_frame {
             return None;
         }
@@ -966,8 +975,15 @@ impl WgcCapture {
         Some(TrackedNv12Frame {
             texture: self.nv12_pool[idx].clone(),
             lease: SlotLease::acquire(&self.nv12_readers[idx]),
-            is_fresh: false,
         })
+    }
+
+    pub fn trim_gpu_memory(&self) {
+        unsafe {
+            if let Ok(dxgi3) = self.device.cast::<IDXGIDevice3>() {
+                dxgi3.Trim();
+            }
+        }
     }
 }
 
@@ -1079,6 +1095,7 @@ mod tests {
                 60,
                 false,
                 true,
+                false,
             ) {
                 Ok(c) => c,
                 Err(e)
@@ -1111,15 +1128,15 @@ mod tests {
             assert!(cap.session.is_none());
             assert_eq!(cap.attach_fail_streak, 1);
 
-            // Immediate capture_nv12 returns Ok(None) cleanly without aborting or busy-retrying
+            // Immediate capture_nv12 returns Unchanged cleanly without aborting or busy-retrying
             let frame0 = cap.capture_nv12().expect("capture_nv12 must not error during deferral");
-            assert!(frame0.is_none());
+            assert!(matches!(frame0, CapturePoll::Unchanged));
             assert_eq!(cap.attach_fail_streak, 1, "must honor 500ms backoff before retry #2");
 
             // Force backoff expiry and confirm capture_nv12 attempts retry & increments backoff streak
             cap.last_reattach_try = Instant::now() - Duration::from_secs(1);
             let frame1 = cap.capture_nv12().expect("capture_nv12 retry must not error");
-            assert!(frame1.is_none());
+            assert!(matches!(frame1, CapturePoll::Unchanged));
             assert_eq!(cap.attach_fail_streak, 2);
 
             drop(cap);

@@ -16,6 +16,9 @@ rustflags = [
     "dlltool=llvm-dlltool.exe",
 ]
 
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
+
 [target.i686-pc-windows-gnullvm]
 linker = "i686-w64-mingw32-clang.exe"
 rustflags = [

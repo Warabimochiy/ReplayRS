@@ -4,15 +4,19 @@
 //! video-encoder, and WASAPI audio threads with Windows MMCSS (`avrt.dll`) so 95-100% CPU/GPU
 //! game workloads do not starve frame pacing or audio packet draining.
 
+use crate::diag;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL,
+    GetCurrentProcess, GetCurrentThread, GetProcessInformation, ProcessPowerThrottling,
+    SetProcessInformation, SetThreadPriority, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    PROCESS_POWER_THROTTLING_STATE, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL,
     THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
 };
 
@@ -126,23 +130,120 @@ impl Drop for RtThreadGuard {
     }
 }
 
-/// Best-effort GPU command-queue priority elevation (`IDXGIDevice::SetGPUThreadPriority`).
+/// Result of opting out of Windows 10/11 EcoQoS (`ProcessPowerThrottling`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PowerThrottlingStatus {
+    pub supported: bool,
+    pub control_mask: u32,
+    pub state_mask: u32,
+}
+
+static POWER_THROTTLE_ONCE: Once = Once::new();
+
+/// Query current process `PROCESS_POWER_THROTTLING_STATE` (`(ControlMask, StateMask)`).
+pub fn query_process_power_throttling() -> Option<(u32, u32)> {
+    unsafe {
+        let mut state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: 0,
+            StateMask: 0,
+        };
+        if GetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &mut state as *mut _ as *mut c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+        .is_ok()
+        {
+            Some((state.ControlMask, state.StateMask))
+        } else {
+            None
+        }
+    }
+}
+
+/// Opt out of Windows 11 EcoQoS E-core pinning & 15.6 ms timer-resolution throttling
+/// (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`,
+/// `StateMask = 0`). Falls back cleanly to `EXECUTION_SPEED` only on Windows 10 1709–22H2, and
+/// returns `supported: false` on pre-1709 builds without failing.
+pub fn disable_process_power_throttling() -> PowerThrottlingStatus {
+    unsafe {
+        let both_masks = PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        for mask in [both_masks, PROCESS_POWER_THROTTLING_EXECUTION_SPEED] {
+            let state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: mask,
+                StateMask: 0,
+            };
+            if SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                &state as *const _ as *const c_void,
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+            .is_ok()
+            {
+                let (ctrl, st) = query_process_power_throttling().unwrap_or((mask, 0));
+                return PowerThrottlingStatus {
+                    supported: true,
+                    control_mask: ctrl,
+                    state_mask: st,
+                };
+            }
+        }
+        PowerThrottlingStatus {
+            supported: false,
+            control_mask: 0,
+            state_mask: 0,
+        }
+    }
+}
+
+/// Run `disable_process_power_throttling()` once per process and record the result in `diagnostic.log`.
+pub fn ensure_process_power_throttling_disabled() {
+    POWER_THROTTLE_ONCE.call_once(|| {
+        let status = disable_process_power_throttling();
+        if status.supported {
+            diag::log_info(
+                "rt_prio",
+                &format!(
+                    "EcoQoS opt-out active: ProcessPowerThrottling ControlMask=0x{:X} StateMask=0x{:X}",
+                    status.control_mask, status.state_mask
+                ),
+            );
+        } else {
+            diag::log_info(
+                "rt_prio",
+                "ProcessPowerThrottling API unavailable on this Windows build (skipped)",
+            );
+        }
+    });
+}
+
+/// Opt-in mild GPU command-queue priority elevation (`IDXGIDevice::SetGPUThreadPriority(+1)`).
 ///
-/// Helps D3D11 `VideoProcessorBlt` complete promptly when a 3D game saturates 99% GPU utilization.
-/// Returns `true` if a positive GPU priority was accepted by WDDM (elevated privileges may be
-/// required on some Windows builds; non-elevated `E_ACCESSDENIED` is safely ignored).
+/// Uses mild `+1` instead of aggressive `+5` to avoid degrading 3D game frame times.
+/// Returns `true` if WDDM accepted the priority request (non-elevated `E_ACCESSDENIED` is safely ignored).
 pub fn try_boost_gpu_thread_priority(device: &ID3D11Device) -> bool {
     unsafe {
         let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() else {
             return false;
         };
-        // Priority range is -7..=7; try high (+5), then mild (+1).
-        for prio in [5i32, 1i32] {
-            if dxgi_dev.SetGPUThreadPriority(prio).is_ok() {
-                return true;
+        match dxgi_dev.SetGPUThreadPriority(1) {
+            Ok(()) => {
+                diag::log_info("rt_prio", "Opt-in GPU thread priority (+1) enabled");
+                true
+            }
+            Err(e) => {
+                diag::log_info(
+                    "rt_prio",
+                    &format!("Opt-in GPU thread priority (+1) unavailable/denied: {}", e),
+                );
+                false
             }
         }
-        false
     }
 }
 
@@ -163,5 +264,21 @@ mod tests {
         // On standard Windows desktop editions avrt.dll is always present and succeeds.
         assert!(active1, "MMCSS Pro Audio registration should succeed on Windows");
         assert!(active2, "MMCSS Capture registration should succeed on Windows");
+    }
+
+    #[test]
+    fn ecoqos_opt_out_sets_state_mask_zero() {
+        let status = disable_process_power_throttling();
+        if status.supported {
+            assert_eq!(
+                status.state_mask, 0,
+                "Expected EcoQoS StateMask = 0 after opt-out, got 0x{:X}",
+                status.state_mask
+            );
+            assert_ne!(
+                status.control_mask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                0
+            );
+        }
     }
 }

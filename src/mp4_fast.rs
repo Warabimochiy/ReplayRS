@@ -493,7 +493,15 @@ fn compute_video_timing(
             }
         } else if rel_audio_end_90k > total_dur {
             let tail = rel_audio_end_90k - total_dur;
-            tail.clamp(nominal_delta as u64, MAX_TAIL_GAP_90K) as u32
+            // On a pure CFR video stream, do not stretch the last video frame for a normal
+            // AAC packet overshoot (<= ~66ms / 4 frames); `movie_dur_90k` already covers the
+            // full audio tail, keeping `stts_entries == 1` and max frame delta <= 16.667ms.
+            let cfr_tail_tol = (nominal_delta as u64 * 4).max(6_000);
+            if stts.len() <= 1 && tail <= cfr_tail_tol {
+                nominal_delta
+            } else {
+                tail.clamp(nominal_delta as u64, MAX_TAIL_GAP_90K) as u32
+            }
         } else {
             nominal_delta
         };
@@ -1547,6 +1555,13 @@ fn build_colr_bt709() -> Vec<u8> {
     make_box(b"colr", &b)
 }
 
+fn build_pasp_1_1() -> Vec<u8> {
+    let mut b = Vec::with_capacity(8);
+    b.extend_from_slice(&1u32.to_be_bytes()); // hSpacing = 1
+    b.extend_from_slice(&1u32.to_be_bytes()); // vSpacing = 1
+    make_box(b"pasp", &b)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_video_trak(
     track_id: u32,
@@ -1569,7 +1584,8 @@ fn build_video_trak(
     };
 
     let colr = build_colr_bt709();
-    let mut entry = Vec::with_capacity(78 + video_cfg_box.len() + colr.len());
+    let pasp = build_pasp_1_1();
+    let mut entry = Vec::with_capacity(78 + video_cfg_box.len() + colr.len() + pasp.len());
     entry.extend_from_slice(&[0u8; 6]); // reserved
     entry.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
     entry.extend_from_slice(&[0u8; 16]); // pre_defined + reserved
@@ -1584,6 +1600,7 @@ fn build_video_trak(
     entry.extend_from_slice(&0xFFFFu16.to_be_bytes()); // pre_defined = -1
     entry.extend_from_slice(video_cfg_box);
     entry.extend_from_slice(&colr);
+    entry.extend_from_slice(&pasp);
     let sample_entry = make_box(sample_tag, &entry);
 
     let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
@@ -1620,11 +1637,17 @@ fn build_video_trak(
 }
 
 fn build_esds(asc: &[u8], bitrate_bps: u32) -> Vec<u8> {
-    let dec_spec_len = asc.len() as u8;
-    let dec_cfg_len = (13 + 2 + asc.len()) as u8;
+    // Guard 1-byte MPEG-4 descriptor length encoding against abnormally large AudioSpecificConfig blobs.
+    let safe_asc = if asc.len() > 64 {
+        &[0x11u8, 0x90u8][..]
+    } else {
+        asc
+    };
+    let dec_spec_len = safe_asc.len() as u8;
+    let dec_cfg_len = (13 + 2 + safe_asc.len()) as u8;
     let es_desc_len = (3 + 2 + dec_cfg_len as usize + 3) as u8;
 
-    let mut b = Vec::with_capacity(32 + asc.len());
+    let mut b = Vec::with_capacity(32 + safe_asc.len());
     // ES_Descriptor (tag 0x03)
     b.push(0x03);
     b.push(es_desc_len);
@@ -1644,7 +1667,7 @@ fn build_esds(asc: &[u8], bitrate_bps: u32) -> Vec<u8> {
     // DecoderSpecificInfo (tag 0x05)
     b.push(0x05);
     b.push(dec_spec_len);
-    b.extend_from_slice(asc);
+    b.extend_from_slice(safe_asc);
 
     // SLConfigDescriptor (tag 0x06)
     b.push(0x06);
@@ -2332,6 +2355,71 @@ mod tests {
             .collect();
         // Audio Track 2 (Mic, +750ms = 67,500) is emitted before Audio Track 1 (System, +250ms = 22,500)
         assert_eq!(elst_offsets, vec![67_500, 22_500]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cfr_with_trailing_audio_overshoot_keeps_single_stts_entry_and_pasp() {
+        let dir = std::env::temp_dir().join("replayrs_mp4_fast_cfr_pasp");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("cfr_pasp.mp4");
+
+        let sps_pps = vec![
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9, 0x40,
+            0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80,
+        ];
+        // 60 frames @ 60fps = 1.000s exactly
+        let video: Vec<EncodedVideoPacket> = (0..60i64)
+            .map(|i| EncodedVideoPacket {
+                data: Arc::from(
+                    if i == 0 {
+                        [0, 0, 0, 1, 0x65, 0x88, 0x84].as_slice()
+                    } else {
+                        [0, 0, 0, 1, 0x41, 0x9A, 0x22].as_slice()
+                    },
+                ),
+                pts_100ns: ((i as u128 * 10_000_000) / 60) as i64,
+                duration_100ns: 166_666,
+                is_keyframe: i == 0,
+            })
+            .collect();
+        // Audio extends 35ms past 1.000s (normal AAC packet boundary overshoot)
+        let audio: Vec<EncodedAudioPacket> = (0..49i64)
+            .map(|i| EncodedAudioPacket {
+                data: Arc::from([0x21u8; 8].as_slice()),
+                pts_100ns: ((i as u128 * 1024 * 10_000_000) / 48_000) as i64,
+                duration_100ns: 213_333,
+            })
+            .collect();
+
+        let (v_stts, v_dur, _) = compute_video_timing(&video, &audio, &[], 60);
+        assert_eq!(v_stts, vec![(60, 1500)], "CFR clip with 35ms AAC tail must keep stts_entries == 1");
+        assert_eq!(v_dur, 90_000);
+
+        let snap = ReplaySnapshot {
+            meta: StreamMeta {
+                codec: VideoCodec::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                video_bitrate_bps: 20_000_000,
+                audio_bitrate_bps: 192_000,
+                audio_tracks: 1,
+                video_seq_header: sps_pps,
+                audio_user_data: vec![0x01; 128], // intentionally oversized -> safely falls back to [0x11, 0x90]
+            },
+            video,
+            audio_track1: audio,
+            audio_track2: Vec::new(),
+        };
+        write_snapshot_mp4_single_pass(&snap, &out).expect("CFR pasp write should succeed");
+        assert!(verify_mp4_is_faststart(&out).unwrap());
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(bytes.windows(4).any(|w| w == b"avcC"));
+        assert!(bytes.windows(4).any(|w| w == b"colr"));
+        assert!(bytes.windows(4).any(|w| w == b"pasp"));
+        assert!(bytes.windows(4).any(|w| w == b"esds"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

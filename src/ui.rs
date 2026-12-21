@@ -2,8 +2,8 @@ use crate::brand_icon::{self, IconState};
 use crate::compat::{self, CompatReport};
 use crate::config::{
     self, vk_to_name, AppConfig, AudioTrackMode, CaptureBackend, CaptureTargetMode,
-    EncoderPreference, HotkeyConfig, OverlayCorner, ProcessPriority, RateControlMode,
-    ResolutionPreset, VideoCodec,
+    EncoderPreference, EncoderQualityPreset, HotkeyConfig, OverlayCorner, ProcessPriority,
+    RateControlMode, ResolutionPreset, VideoCodec,
 };
 use crate::devices::{
     enumerate_audio_devices, enumerate_capturable_windows, enumerate_monitors,
@@ -253,14 +253,14 @@ fn build_search_index(lang: ResolvedLang) -> Vec<SearchEntry> {
             card_key: "adv_compat",
             title: tr.enc_card_compat,
             desc: tr.enc_toggle_faststart_hint,
-            keywords: "amd nvidia intel nvenc qsv cpu software fallback faststart moov discord web sns vfr gpu idle power 互換性 フォールバック 省電力 静止 負荷 兼容 回退 节能 호환성 폴백 절전",
+            keywords: "amd nvidia intel nvenc qsv cpu software fallback faststart moov discord web sns vfr gpu idle power vram dpb ref reference priority boost 互換性 フォールバック 省電力 静止 負荷 低vram 優先度 兼容 回退 节能 显存 优先级 호환성 폴백 절전 저vram 우선순위",
         },
         SearchEntry {
             page: NavPage::AdvEncode,
             card_key: "adv_bitrate",
             title: tr.enc_card_bitrate,
             desc: tr.enc_rate_ctrl_hint,
-            keywords: "bitrate mbps gop keyframe vbr cbr quality ビットレート 画質 キーフレーム 码率 关键帧 비트레이트 키프레임",
+            keywords: "bitrate mbps gop keyframe vbr cbr quality preset speed balanced ビットレート 画質 キーフレーム プリセット 速度 バランス 码率 关键帧 预设 速度 均衡 비트레이트 키프레임 프리셋 속도 균형",
         },
         SearchEntry {
             page: NavPage::AdvEncode,
@@ -3122,6 +3122,24 @@ impl SettingsApp {
                 tr.enc_toggle_idle_vfr_hint,
                 &mut self.cfg.idle_vfr_power_save,
             );
+
+            hairline_divider(ui, 8.0);
+
+            toggle_setting_row(
+                ui,
+                tr.enc_toggle_low_vram_dpb,
+                tr.enc_toggle_low_vram_dpb_hint,
+                &mut self.cfg.low_vram_dpb,
+            );
+
+            hairline_divider(ui, 8.0);
+
+            toggle_setting_row(
+                ui,
+                tr.enc_toggle_gpu_prio,
+                tr.enc_toggle_gpu_prio_hint,
+                &mut self.cfg.gpu_priority_boost,
+            );
         });
 
         ui.add_space(12.0);
@@ -3129,6 +3147,21 @@ impl SettingsApp {
         // Card 3: Bitrate, Rate Control & GOP
         let hl_br = self.card_highlight("adv_bitrate");
         bento_card(ui, Some(tr.enc_card_bitrate), hl_br, |ui| {
+            setting_row(ui, tr.enc_quality_preset, tr.enc_quality_preset_hint, |ui| {
+                ui.horizontal(|ui| {
+                    for (preset, lbl) in [
+                        (EncoderQualityPreset::Speed, tr.enc_preset_speed),
+                        (EncoderQualityPreset::Balanced, tr.enc_preset_balanced),
+                    ] {
+                        if pill_button(ui, lbl, self.cfg.encoder_quality_preset == preset) {
+                            self.cfg.encoder_quality_preset = preset;
+                        }
+                    }
+                });
+            });
+
+            hairline_divider(ui, 8.0);
+
             let quality_hint = match self.cfg.video_bitrate_mbps {
                 0..=12 => tr.enc_q_light,
                 13..=35 => tr.enc_q_standard,

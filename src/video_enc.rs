@@ -1,6 +1,6 @@
 use crate::capture::TrackedNv12Frame;
 use crate::compat::{self, GpuVendor};
-use crate::config::{EncoderPreference, RateControlMode, VideoCodec};
+use crate::config::{EncoderPreference, EncoderQualityPreset, RateControlMode, VideoCodec};
 use crate::diag;
 use crate::ring_buffer::{EncodedVideoPacket, ReplayRingBuffer};
 use std::collections::VecDeque;
@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use windows::core::{implement, Interface, GUID, VARIANT};
+use windows::Win32::Foundation::S_FALSE;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
@@ -21,7 +22,8 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
     CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncCommonRealTime, CODECAPI_AVEncMPVDefaultBPictureCount,
-    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMaxNumRefFrame,
+    CODECAPI_AVLowLatencyMode,
     ICodecAPI, IMF2DBuffer, IMFActivate, IMFAsyncCallback,
     IMFAsyncCallback_Impl, IMFAsyncResult, IMFDXGIDeviceManager, IMFMediaEventGenerator,
     IMFMediaType, IMFSample, IMFShutdown, IMFTransform, METransformDrainComplete,
@@ -51,6 +53,8 @@ pub struct EncoderStartOptions {
     pub encoder_preference: EncoderPreference,
     pub auto_codec_fallback: bool,
     pub allow_software_fallback: bool,
+    pub quality_preset: EncoderQualityPreset,
+    pub low_vram_dpb: bool,
     pub rate_control: RateControlMode,
     pub adapter_vendor: GpuVendor,
     pub width: u32,
@@ -161,8 +165,9 @@ impl HardwareVideoEncoder {
         opts: EncoderStartOptions,
         ring: Arc<Mutex<ReplayRingBuffer>>,
     ) -> Result<Self, String> {
-        // Depth 8 absorbs transient GPU/VCN spikes under 99% gaming load without dropping frames.
-        let (tx, rx) = mpsc::sync_channel::<GpuVideoFrame>(8);
+        // Scale bounded encoder queue to match the minimized NV12 pool (5 slots @ <=60fps, 7 @ >60fps).
+        let q_depth = if opts.fps > 60 { 6 } else { 4 };
+        let (tx, rx) = mpsc::sync_channel::<GpuVideoFrame>(q_depth);
         let (init_tx, init_rx) = mpsc::channel::<Result<EncoderActiveInfo, String>>();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let force_keyframe_flag = Arc::new(AtomicBool::new(false));
@@ -477,7 +482,7 @@ unsafe fn try_init_hw_mft_for_codec(
             }
         };
 
-        match configure_mft(&mft, Some(dxgi_manager), codec, subtype, opts) {
+        match configure_mft(&mft, Some(dxgi_manager), codec, subtype, opts, GpuVendor::from_name(&friendly_name)) {
             Ok(seq_hdr) => {
                 diag::log_info(
                     "video_enc",
@@ -572,7 +577,7 @@ unsafe fn try_init_sw_mft_for_codec(
             }
         };
 
-        match configure_mft(&mft, None, codec, subtype, opts) {
+        match configure_mft(&mft, None, codec, subtype, opts, GpuVendor::Microsoft) {
             Ok(seq_hdr) => {
                 diag::log_info(
                     "video_enc",
@@ -625,12 +630,22 @@ fn codec_to_subtype(codec: VideoCodec) -> GUID {
     }
 }
 
+/// Check `ICodecAPI::IsModifiable` before calling `SetValue` for cross-vendor safety
+/// (skips read-only properties where drivers explicitly return `S_FALSE`).
+unsafe fn set_codec_api_checked(capi: &ICodecAPI, key: &GUID, val: &VARIANT) -> bool {
+    if capi.IsModifiable(key) == S_FALSE {
+        return false;
+    }
+    capi.SetValue(key, val).is_ok()
+}
+
 unsafe fn configure_mft(
     mft: &IMFTransform,
     dxgi_manager: Option<&IMFDXGIDeviceManager>,
     codec: VideoCodec,
     subtype: GUID,
     opts: &EncoderStartOptions,
+    enc_vendor: GpuVendor,
 ) -> Result<Vec<u8>, String> {
     if let Some(mgr) = dxgi_manager {
         if let Ok(attrs) = mft.GetAttributes() {
@@ -643,83 +658,112 @@ unsafe fn configure_mft(
             .map_err(|e| format!("MFT_MESSAGE_SET_D3D_MANAGER: {}", e))?;
     }
 
+    let eff_vendor = if enc_vendor != GpuVendor::Other {
+        enc_vendor
+    } else {
+        opts.adapter_vendor
+    };
+    let eff_bitrate_bps = if opts.rate_control == RateControlMode::Cbr && eff_vendor == GpuVendor::Amd {
+        // AMD AMF CBR can reject or misbehave above 100 Mbps on some driver branches.
+        opts.bitrate_bps.min(100_000_000)
+    } else {
+        opts.bitrate_bps
+    };
+
     if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
         match opts.rate_control {
             RateControlMode::Cbr => {
                 let v = VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
-                let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
+                let _ = set_codec_api_checked(&codec_api, &CODECAPI_AVEncCommonRateControlMode, &v);
             }
             RateControlMode::Quality => {
                 let v = VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32);
-                if codec_api
-                    .SetValue(&CODECAPI_AVEncCommonRateControlMode, &v)
-                    .is_ok()
-                {
-                    let q_val = ((opts.bitrate_bps / 1_000_000).clamp(10, 100) * 65 / 100 + 30)
+                if set_codec_api_checked(&codec_api, &CODECAPI_AVEncCommonRateControlMode, &v) {
+                    let q_val = ((eff_bitrate_bps / 1_000_000).clamp(10, 100) * 65 / 100 + 30)
                         .clamp(55, 95);
                     let v_q = VARIANT::from(q_val);
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQuality, &v_q);
+                    let _ = set_codec_api_checked(&codec_api, &CODECAPI_AVEncCommonQuality, &v_q);
                 } else {
                     let v_vbr =
                         VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_vbr);
+                    let _ = set_codec_api_checked(
+                        &codec_api,
+                        &CODECAPI_AVEncCommonRateControlMode,
+                        &v_vbr,
+                    );
                 }
             }
             RateControlMode::Vbr => {
                 let v_rc = VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
-                if codec_api
-                    .SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc)
-                    .is_err()
-                {
+                if !set_codec_api_checked(&codec_api, &CODECAPI_AVEncCommonRateControlMode, &v_rc) {
                     let v_cbr = VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_cbr);
+                    let _ = set_codec_api_checked(
+                        &codec_api,
+                        &CODECAPI_AVEncCommonRateControlMode,
+                        &v_cbr,
+                    );
                 }
             }
         }
-        let v_br = VARIANT::from(opts.bitrate_bps);
-        let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_br);
-        // 1.5x peak headroom for VBR preserves detail in fast-motion gaming scenes (PUBG/SF6/FPS)
-        let max_br = match opts.rate_control {
-            RateControlMode::Cbr => opts.bitrate_bps,
-            _ => (opts.bitrate_bps as u64 * 3 / 2).min(u32::MAX as u64) as u32,
-        };
-        let v_max_br = VARIANT::from(max_br);
-        let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max_br);
+        let v_br = VARIANT::from(eff_bitrate_bps);
+        let _ = set_codec_api_checked(&codec_api, &CODECAPI_AVEncCommonMeanBitRate, &v_br);
+
+        // Omit MaxBitRate under AMD CBR; preserve 1.5x peak headroom for VBR/Quality.
+        if !(opts.rate_control == RateControlMode::Cbr && eff_vendor == GpuVendor::Amd) {
+            let max_br = match opts.rate_control {
+                RateControlMode::Cbr => eff_bitrate_bps,
+                _ => (eff_bitrate_bps as u64 * 3 / 2).min(u32::MAX as u64) as u32,
+            };
+            let v_max_br = VARIANT::from(max_br);
+            let _ = set_codec_api_checked(&codec_api, &CODECAPI_AVEncCommonMaxBitRate, &v_max_br);
+        }
+
         // 1.0s VBV buffer size in bytes prevents extreme multi-MB single-IDR spikes during playback/seeking
-        let vbv_bytes = (opts.bitrate_bps / 8).max(256 * 1024);
+        let vbv_bytes = (eff_bitrate_bps / 8).max(256 * 1024);
         let v_vbv = VARIANT::from(vbv_bytes);
-        let _ = codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_vbv);
+        let _ = set_codec_api_checked(&codec_api, &CODECAPI_AVEncCommonBufferSize, &v_vbv);
 
         let gop_frames = (opts.fps * opts.gop_sec.max(1)).max(15);
         let v_gop = VARIANT::from(gop_frames);
-        let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
+        let _ = set_codec_api_checked(&codec_api, &CODECAPI_AVEncMPVGOPSize, &v_gop);
 
-        // Minimize VCN / NVENC / QSV silicon load: Speed tier (33 = top of AMD Speed preset,
-        // avoids extreme macroblocking on Intel QSV / NVENC vs 0), 0 B-frames, Real-Time + Low-Latency
-        let v_speed = VARIANT::from(33u32);
-        let qvs_ok = codec_api
-            .SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_speed)
-            .is_ok();
+        // Minimize VCN / NVENC / QSV silicon load: Speed (33) or Balanced (66), 0 B-frames,
+        // Real-Time + Low-Latency, plus optional DPB=1 for lower dedicated VRAM footprint.
+        let qvs_val: u32 = match opts.quality_preset {
+            EncoderQualityPreset::Speed => 33,
+            EncoderQualityPreset::Balanced => 66,
+        };
+        let v_speed = VARIANT::from(qvs_val);
+        let qvs_ok = set_codec_api_checked(&codec_api, &CODECAPI_AVEncCommonQualityVsSpeed, &v_speed);
         let v_bframes = VARIANT::from(0u32);
-        let bf_ok = codec_api
-            .SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_bframes)
-            .is_ok();
+        let bf_ok = set_codec_api_checked(&codec_api, &CODECAPI_AVEncMPVDefaultBPictureCount, &v_bframes);
         let v_rt = VARIANT::from(true);
-        let rt_ok = codec_api
-            .SetValue(&CODECAPI_AVEncCommonRealTime, &v_rt)
-            .is_ok();
+        let rt_ok = set_codec_api_checked(&codec_api, &CODECAPI_AVEncCommonRealTime, &v_rt);
         // Note: Do NOT set CODECAPI_AVEncCommonLowLatency here — AMD H.264 MFT interprets it as
         // intra-refresh / non-IDR mode that breaks standard MP4 decoding. CODECAPI_AVLowLatencyMode
-        // + MF_LOW_LATENCY works cleanly across AMD H.264/HEVC/AV1, NVENC, QSV, and SW MFTs.
+        // works cleanly across AMD H.264/HEVC/AV1, NVENC, QSV, and SW MFTs.
         let v_ll = VARIANT::from(true);
-        let llm_ok = codec_api
-            .SetValue(&CODECAPI_AVLowLatencyMode, &v_ll)
-            .is_ok();
+        let llm_ok = set_codec_api_checked(&codec_api, &CODECAPI_AVLowLatencyMode, &v_ll);
+        let dpb1_ok = if opts.low_vram_dpb {
+            let v_ref = VARIANT::from(1u32);
+            set_codec_api_checked(&codec_api, &CODECAPI_AVEncVideoMaxNumRefFrame, &v_ref)
+        } else {
+            false
+        };
         diag::log_info(
             "video_enc",
             &format!(
-                "ICodecAPI low-overhead hints: speed={} bframes0={} realtime={} lowlat_mode={}",
-                qvs_ok, bf_ok, rt_ok, llm_ok
+                "ICodecAPI hygiene (vendor={:?}): preset={:?}({}) dpb1={}({:?}) speed={} bframes0={} realtime={} lowlat_mode={} br={}Mbps",
+                eff_vendor,
+                opts.quality_preset,
+                qvs_val,
+                dpb1_ok,
+                opts.low_vram_dpb,
+                qvs_ok,
+                bf_ok,
+                rt_ok,
+                llm_ok,
+                eff_bitrate_bps / 1_000_000
             ),
         );
     }
@@ -993,7 +1037,7 @@ unsafe fn run_async_hw_encoder_loop(
                 if force_keyframe.swap(false, Ordering::AcqRel) {
                     if let Some(ref capi) = codec_api_opt {
                         let v_one = VARIANT::from(1u32);
-                        let _ = capi.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_one);
+                        let _ = set_codec_api_checked(capi, &CODECAPI_AVEncVideoForceKeyFrame, &v_one);
                     }
                 }
                 match mft.ProcessInput(0, &sample, 0) {
@@ -1045,7 +1089,11 @@ unsafe fn run_async_hw_encoder_loop(
                     if force_keyframe.swap(false, Ordering::AcqRel) {
                         if let Some(ref capi) = codec_api_opt {
                             let v_one = VARIANT::from(1u32);
-                            let _ = capi.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_one);
+                            let _ = set_codec_api_checked(
+                                capi,
+                                &CODECAPI_AVEncVideoForceKeyFrame,
+                                &v_one,
+                            );
                         }
                     }
                     if let Ok(sample) =
@@ -1213,7 +1261,7 @@ unsafe fn run_sync_sw_encoder_loop(
         if force_keyframe.swap(false, Ordering::AcqRel) {
             if let Some(ref capi) = codec_api_opt {
                 let v_one = VARIANT::from(1u32);
-                let _ = capi.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_one);
+                let _ = set_codec_api_checked(capi, &CODECAPI_AVEncVideoForceKeyFrame, &v_one);
             }
         }
 

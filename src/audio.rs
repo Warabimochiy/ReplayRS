@@ -2,8 +2,8 @@ use crate::config::{AppConfig, AudioTrackMode};
 use crate::diag;
 use crate::ring_buffer::{EncodedAudioPacket, ReplayRingBuffer};
 use crate::telemetry::SharedTelemetry;
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -52,15 +52,139 @@ pub const AUDIO_CHANNELS: u16 = 2;
 /// halving timer/COM/mutex overhead vs 20ms chunks while staying aligned with AAC 1024-frame blocks!)
 const CHUNK_FRAMES: usize = 2048;
 const CHUNK_SAMPLES: usize = CHUNK_FRAMES * (AUDIO_CHANNELS as usize);
-// Even stereo-aligned 320ms queue safety cap
-const MAX_QUEUE_SAMPLES: usize =
-    ((AUDIO_SAMPLE_RATE as usize) * 320 / 1000) * (AUDIO_CHANNELS as usize);
+/// Lock-free power-of-two SPSC audio sample ring capacity (16,384 stereo frames = 341.3ms @ 48kHz).
+const SPSC_CAP: usize = 32_768;
+const SPSC_MASK: usize = SPSC_CAP - 1;
+
+#[repr(align(64))]
+struct CachePaddedAtomic(AtomicUsize);
+
+/// Zero-dependency, cache-line-aligned lock-free Single-Producer Single-Consumer ring buffer
+/// for interleaved stereo `i16` PCM samples (eliminates mutex contention between WASAPI and AAC threads).
+struct SpscAudioRing {
+    head: CachePaddedAtomic,
+    tail: CachePaddedAtomic,
+    buf: UnsafeCell<Box<[i16]>>,
+}
+
+unsafe impl Send for SpscAudioRing {}
+unsafe impl Sync for SpscAudioRing {}
+
+impl SpscAudioRing {
+    fn new() -> Self {
+        Self {
+            head: CachePaddedAtomic(AtomicUsize::new(0)),
+            tail: CachePaddedAtomic(AtomicUsize::new(0)),
+            buf: UnsafeCell::new(vec![0i16; SPSC_CAP].into_boxed_slice()),
+        }
+    }
+
+    #[inline]
+    fn available(&self) -> usize {
+        let t = self.tail.0.load(Ordering::Acquire);
+        let h = self.head.0.load(Ordering::Relaxed);
+        t.wrapping_sub(h)
+    }
+
+    /// Producer-only: push as many even stereo-aligned samples from `src` as fit without blocking.
+    #[inline]
+    fn push_slice(&self, src: &[i16]) -> usize {
+        let even_len = src.len() & !1;
+        if even_len == 0 {
+            return 0;
+        }
+        let t = self.tail.0.load(Ordering::Relaxed);
+        let h = self.head.0.load(Ordering::Acquire);
+        let free = (SPSC_CAP.saturating_sub(t.wrapping_sub(h))) & !1;
+        let to_write = even_len.min(free);
+        if to_write == 0 {
+            return 0;
+        }
+        let idx = t & SPSC_MASK;
+        let first = (SPSC_CAP - idx).min(to_write);
+        let second = to_write - first;
+        unsafe {
+            let ptr = (*self.buf.get()).as_mut_ptr();
+            std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.add(idx), first);
+            if second > 0 {
+                std::ptr::copy_nonoverlapping(src.as_ptr().add(first), ptr, second);
+            }
+        }
+        self.tail.0.store(t.wrapping_add(to_write), Ordering::Release);
+        to_write
+    }
+
+    /// Producer-only: push `count` (rounded down to stereo pair) silent zero samples without blocking.
+    #[inline]
+    fn push_zeros(&self, count: usize) -> usize {
+        let even_len = count & !1;
+        if even_len == 0 {
+            return 0;
+        }
+        let t = self.tail.0.load(Ordering::Relaxed);
+        let h = self.head.0.load(Ordering::Acquire);
+        let free = (SPSC_CAP.saturating_sub(t.wrapping_sub(h))) & !1;
+        let to_write = even_len.min(free);
+        if to_write == 0 {
+            return 0;
+        }
+        let idx = t & SPSC_MASK;
+        let first = (SPSC_CAP - idx).min(to_write);
+        let second = to_write - first;
+        unsafe {
+            let slice = &mut *self.buf.get();
+            slice[idx..idx + first].fill(0);
+            if second > 0 {
+                slice[..second].fill(0);
+            }
+        }
+        self.tail.0.store(t.wrapping_add(to_write), Ordering::Release);
+        to_write
+    }
+
+    /// Consumer-only: pop up to `dst.len()` (stereo-even) samples into `dst`.
+    #[inline]
+    fn pop_into(&self, dst: &mut [i16]) -> usize {
+        let want = dst.len() & !1;
+        if want == 0 {
+            return 0;
+        }
+        let h = self.head.0.load(Ordering::Relaxed);
+        let t = self.tail.0.load(Ordering::Acquire);
+        let avail = t.wrapping_sub(h) & !1;
+        let to_read = want.min(avail);
+        if to_read == 0 {
+            return 0;
+        }
+        let idx = h & SPSC_MASK;
+        let first = (SPSC_CAP - idx).min(to_read);
+        let second = to_read - first;
+        unsafe {
+            let ptr = (*self.buf.get()).as_ptr();
+            std::ptr::copy_nonoverlapping(ptr.add(idx), dst.as_mut_ptr(), first);
+            if second > 0 {
+                std::ptr::copy_nonoverlapping(ptr, dst.as_mut_ptr().add(first), second);
+            }
+        }
+        self.head.0.store(h.wrapping_add(to_read), Ordering::Release);
+        to_read
+    }
+
+    /// Consumer-only: discard all buffered samples cleanly (safe against concurrent producer).
+    #[inline]
+    fn clear_consumer(&self) {
+        let t = self.tail.0.load(Ordering::Acquire);
+        self.head.0.store(t, Ordering::Release);
+    }
+}
 
 /// Shared audio runtime state exposed to Engine / Telemetry / UI
 pub struct AudioSharedState {
     pub sys_device_name: Mutex<String>,
     pub mic_device_name: Mutex<String>,
     pub switch_count: AtomicU32,
+    pub discontinuity_count_sys: AtomicU32,
+    pub discontinuity_count_mic: AtomicU32,
     pub reopen_sys: AtomicBool,
     pub reopen_mic: AtomicBool,
     pub wake_sys_handle: Mutex<usize>,
@@ -73,6 +197,8 @@ impl Default for AudioSharedState {
             sys_device_name: Mutex::new(String::new()),
             mic_device_name: Mutex::new(String::new()),
             switch_count: AtomicU32::new(0),
+            discontinuity_count_sys: AtomicU32::new(0),
+            discontinuity_count_mic: AtomicU32::new(0),
             reopen_sys: AtomicBool::new(false),
             reopen_mic: AtomicBool::new(false),
             wake_sys_handle: Mutex::new(0),
@@ -282,20 +408,8 @@ impl AudioPipeline {
             });
         }
 
-        let sys_buf = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(
-            if cfg.capture_system_audio {
-                MAX_QUEUE_SAMPLES
-            } else {
-                0
-            },
-        )));
-        let mic_buf = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(
-            if cfg.capture_mic_audio {
-                MAX_QUEUE_SAMPLES
-            } else {
-                0
-            },
-        )));
+        let sys_buf = Arc::new(SpscAudioRing::new());
+        let mic_buf = Arc::new(SpscAudioRing::new());
 
         if cfg.capture_system_audio {
             let stop_c = stop_flag.clone();
@@ -416,7 +530,7 @@ unsafe fn parse_waveformat(ptr: *const WAVEFORMATEX) -> NativeAudioFormat {
 fn run_wasapi_capture(
     is_loopback: bool,
     device_id: &str,
-    queue: Arc<Mutex<VecDeque<i16>>>,
+    queue: Arc<SpscAudioRing>,
     paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     shared: Arc<AudioSharedState>,
@@ -677,24 +791,32 @@ fn run_wasapi_capture(
                     if num_frames > 0 && !paused.load(Ordering::Relaxed) {
                         if (buf_flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32)) != 0 {
                             resampler_state.has_prev = false;
+                            let counter = if is_loopback {
+                                &shared.discontinuity_count_sys
+                            } else {
+                                &shared.discontinuity_count_mic
+                            };
+                            let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n == 1 || n % 50 == 0 {
+                                diag::log_warn(
+                                    tag,
+                                    &format!("WASAPI DATA_DISCONTINUITY observed (count={})", n),
+                                );
+                            }
                         }
                         let is_silent = (buf_flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
                             || data_ptr.is_null();
 
                         if active_fmt.passthrough_48k_s16_stereo {
                             let sample_count = (num_frames as usize) * (AUDIO_CHANNELS as usize);
-                            if let Ok(mut q) = queue.lock() {
-                                if is_silent {
-                                    let new_len = q.len() + sample_count;
-                                    q.resize(new_len, 0);
-                                } else {
-                                    let slice = std::slice::from_raw_parts(
-                                        data_ptr as *const i16,
-                                        sample_count,
-                                    );
-                                    q.extend(slice.iter().copied());
-                                }
-                                trim_audio_deque(&mut q);
+                            if is_silent {
+                                queue.push_zeros(sample_count);
+                            } else {
+                                let slice = std::slice::from_raw_parts(
+                                    data_ptr as *const i16,
+                                    sample_count,
+                                );
+                                queue.push_slice(slice);
                             }
                         } else {
                             // Native format fallback: phase-continuous downmix/resample to 48kHz stereo i16
@@ -702,11 +824,7 @@ fn run_wasapi_capture(
                                 let out_frames =
                                     resampler_state.advance_silent(num_frames as usize, active_fmt);
                                 if out_frames > 0 {
-                                    if let Ok(mut q) = queue.lock() {
-                                        let new_len = q.len() + out_frames * 2;
-                                        q.resize(new_len, 0);
-                                        trim_audio_deque(&mut q);
-                                    }
+                                    queue.push_zeros(out_frames * 2);
                                 }
                             } else {
                                 let frame_bytes = (active_fmt.channels as usize)
@@ -722,10 +840,7 @@ fn run_wasapi_capture(
                                     &mut resampler_state,
                                     &mut resample_scratch,
                                 );
-                                if let Ok(mut q) = queue.lock() {
-                                    q.extend(resample_scratch.iter().copied());
-                                    trim_audio_deque(&mut q);
-                                }
+                                queue.push_slice(&resample_scratch);
                             }
                         }
                     }
@@ -756,15 +871,6 @@ fn run_wasapi_capture(
         if com_ok {
             CoUninitialize();
         }
-    }
-}
-
-#[inline]
-fn trim_audio_deque(q: &mut VecDeque<i16>) {
-    if q.len() > MAX_QUEUE_SAMPLES {
-        let excess = q.len() - MAX_QUEUE_SAMPLES;
-        let drop_even = ((excess + 1) & !1).min(q.len() & !1);
-        q.drain(..drop_even);
     }
 }
 
@@ -982,12 +1088,28 @@ unsafe fn open_mm_device(
     Ok((dev, actual_id, name))
 }
 
+/// Exact rational AAC-LC packet timing (1024 samples @ 48 kHz = 21.3333... ms).
+/// Eliminates cumulative 5.625 ms/hour integer truncation drift caused by fixed `213_333` ticks.
+#[inline]
+pub(crate) fn rational_aac_packet_timing(base_pts_100ns: i64, frame_idx: u64) -> (i64, i64) {
+    let start_off =
+        ((frame_idx as u128 * 1024u128 * 10_000_000u128) / AUDIO_SAMPLE_RATE as u128) as i64;
+    let end_off =
+        (((frame_idx + 1) as u128 * 1024u128 * 10_000_000u128) / AUDIO_SAMPLE_RATE as u128) as i64;
+    (
+        base_pts_100ns.saturating_add(start_off),
+        (end_off - start_off).max(1),
+    )
+}
+
 struct AacEncoder {
     mft: IMFTransform,
     in_sample: windows::Win32::Media::MediaFoundation::IMFSample,
     in_buf: windows::Win32::Media::MediaFoundation::IMFMediaBuffer,
     out_sample: Option<windows::Win32::Media::MediaFoundation::IMFSample>,
     provides_samples: bool,
+    stream_base_pts_100ns: Option<i64>,
+    emitted_frames: u64,
     pub user_data: Vec<u8>,
 }
 
@@ -1087,23 +1209,30 @@ impl AacEncoder {
             in_buf,
             out_sample,
             provides_samples,
+            stream_base_pts_100ns: None,
+            emitted_frames: 0,
             user_data,
         })
     }
 
-    unsafe fn flush(&self) {
+    unsafe fn flush(&mut self) {
+        self.stream_base_pts_100ns = None;
+        self.emitted_frames = 0;
         let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     }
 
     unsafe fn encode_pcm_into(
-        &self,
+        &mut self,
         pcm: &[i16],
         pts_100ns: i64,
         dur_100ns: i64,
         out_packets: &mut Vec<EncodedAudioPacket>,
     ) {
         out_packets.clear();
+        if self.stream_base_pts_100ns.is_none() {
+            self.stream_base_pts_100ns = Some(pts_100ns);
+        }
         let byte_len = (pcm.len() * 2) as u32;
         let mut ptr = std::ptr::null_mut();
         if self.in_buf.Lock(&mut ptr, None, None).is_ok() {
@@ -1158,8 +1287,10 @@ impl AacEncoder {
                                 if !p.is_null() && clen > 0 {
                                     let bytes: Arc<[u8]> =
                                         Arc::from(std::slice::from_raw_parts(p, clen as usize));
-                                    let out_pts = s.GetSampleTime().unwrap_or(pts_100ns);
-                                    let out_dur = s.GetSampleDuration().unwrap_or(213_333);
+                                    let base = self.stream_base_pts_100ns.unwrap_or(pts_100ns);
+                                    let (out_pts, out_dur) =
+                                        rational_aac_packet_timing(base, self.emitted_frames);
+                                    self.emitted_frames += 1;
                                     out_packets.push(EncodedAudioPacket {
                                         data: bytes,
                                         pts_100ns: out_pts,
@@ -1189,8 +1320,8 @@ fn run_audio_clock_and_encode(
     mic_vol: f32,
     track_mode: AudioTrackMode,
     bitrate_bps: u32,
-    sys_buf: Arc<Mutex<VecDeque<i16>>>,
-    mic_buf: Arc<Mutex<VecDeque<i16>>>,
+    sys_buf: Arc<SpscAudioRing>,
+    mic_buf: Arc<SpscAudioRing>,
     ring: Arc<Mutex<ReplayRingBuffer>>,
     last_error: Arc<Mutex<Option<String>>>,
     telemetry: Option<Arc<SharedTelemetry>>,
@@ -1203,7 +1334,7 @@ fn run_audio_clock_and_encode(
         let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
 
         let mut separate = cap_sys && cap_mic && track_mode == AudioTrackMode::SeparateTwoTracks;
-        let enc1 = match AacEncoder::new(bitrate_bps) {
+        let mut enc1 = match AacEncoder::new(bitrate_bps) {
             Ok(e) => e,
             Err(err) => {
                 diag::log_error("aac_enc", &format!("Failed to initialize AAC encoder: {}", err));
@@ -1217,7 +1348,7 @@ fn run_audio_clock_and_encode(
                 return;
             }
         };
-        let enc2 = if separate {
+        let mut enc2 = if separate {
             match AacEncoder::new(bitrate_bps) {
                 Ok(e) => Some(e),
                 Err(err) => {
@@ -1278,7 +1409,6 @@ fn run_audio_clock_and_encode(
         // Drift-free rational sample clock (2048 frames @ 48kHz = 42.666...ms)
         let sr = AUDIO_SAMPLE_RATE as u64;
         let cf = CHUNK_FRAMES as u64;
-        let chunk_dur_100ns: i64 = (cf * 10_000_000 / sr) as i64;
         let mut tick_idx: u64 = 0;
         let mut was_paused = paused.load(Ordering::Relaxed);
         let mut seen_resume_gen = resume_gen.load(Ordering::Acquire);
@@ -1295,12 +1425,8 @@ fn run_audio_clock_and_encode(
                     was_paused = true;
                     sys_state.reset();
                     mic_state.reset();
-                    if let Ok(mut q) = sys_buf.lock() {
-                        q.clear();
-                    }
-                    if let Ok(mut q) = mic_buf.lock() {
-                        q.clear();
-                    }
+                    sys_buf.clear_consumer();
+                    mic_buf.clear_consumer();
                     if let Some(ref shm) = telemetry {
                         if shm.is_ui_meter_active() {
                             shm.update_audio_peaks(0.0, 0.0, 0.0, 0.0);
@@ -1314,14 +1440,10 @@ fn run_audio_clock_and_encode(
                 sys_state.reset();
                 mic_state.reset();
                 seen_resume_gen = cur_resume_gen;
-                if let Ok(mut q) = sys_buf.lock() {
-                    q.clear();
-                }
-                if let Ok(mut q) = mic_buf.lock() {
-                    q.clear();
-                }
+                sys_buf.clear_consumer();
+                mic_buf.clear_consumer();
                 enc1.flush();
-                if let Some(ref e2) = enc2 {
+                if let Some(ref mut e2) = enc2 {
                     e2.flush();
                 }
                 let p_ns = paused_accum_ns.load(Ordering::Acquire);
@@ -1358,6 +1480,9 @@ fn run_audio_clock_and_encode(
             }
 
             let pts_100ns = ((tick_idx as u128 * cf as u128 * 10_000_000u128) / sr as u128) as i64;
+            let next_pts_100ns =
+                (((tick_idx + 1) as u128 * cf as u128 * 10_000_000u128) / sr as u128) as i64;
+            let chunk_dur_100ns = (next_pts_100ns - pts_100ns).max(1);
             // Poll UI meter heartbeat at ~5Hz (every 5th tick) to avoid per-tick SystemTime syscalls
             if tick_idx % 5 == 0 {
                 meter_on = telemetry
@@ -1418,7 +1543,7 @@ fn run_audio_clock_and_encode(
                 mic_r = ml_mr.1;
 
                 enc1.encode_pcm_into(&pcm_out1, pts_100ns, chunk_dur_100ns, &mut pkts1);
-                if let Some(ref e2) = enc2 {
+                if let Some(ref mut e2) = enc2 {
                     e2.encode_pcm_into(&pcm_out2, pts_100ns, chunk_dur_100ns, &mut pkts2);
                 } else {
                     pkts2.clear();
@@ -1568,6 +1693,7 @@ const INITIAL_PRIME_CUSHION_SAMPLES: usize = TARGET_BUFFER_FRAMES * (AUDIO_CHANN
 const REPRIME_CUSHION_SAMPLES: usize = 960 * (AUDIO_CHANNELS as usize); // 20ms quick resume after true silence
 const LOW_DRIFT_FRAMES: f32 = 1152.0; // 24ms
 const HIGH_DRIFT_FRAMES: f32 = 3120.0; // 65ms
+const DRIFT_WINDOW_TICKS: u32 = 24; // ~1.024s minimum-queue-depth measurement window
 const TINY_UNDERRUN_STRETCH_MAX: usize = 12; // <=0.25ms shortfall: micro-stretch seamlessly instead of fading to silence
 const FADE_FRAMES: usize = 32; // ~0.67ms de-click ramp
 
@@ -1576,6 +1702,9 @@ struct AudioPopState {
     primed: bool,
     ever_primed: bool,
     ema_frames: f32,
+    min_window_frames: usize,
+    window_ticks: u32,
+    last_adj: isize,
     need_fade_in: bool,
     last_l: i16,
     last_r: i16,
@@ -1587,6 +1716,9 @@ impl AudioPopState {
             primed: false,
             ever_primed: false,
             ema_frames: TARGET_BUFFER_FRAMES as f32,
+            min_window_frames: usize::MAX,
+            window_ticks: 0,
+            last_adj: 0,
             need_fade_in: true,
             last_l: 0,
             last_r: 0,
@@ -1597,7 +1729,9 @@ impl AudioPopState {
         *self = Self::new();
     }
 
-    /// Decide how many input stereo frames to pull from `q` to synthesize `out_frames` output frames.
+    /// Decide how many input stereo frames to pull from the lock-free ring to synthesize `out_frames`.
+    /// Uses a 1-second rolling minimum queue depth + low-bandwidth EMA to prevent pitch wobble under
+    /// normal WASAPI packet sawtooth jitter while tracking USB crystal clock drift smoothly.
     /// Returns `None` if waiting for initial/post-silence priming (caller should output silence).
     fn plan_consume_frames(&mut self, avail_samples: usize, out_frames: usize) -> Option<usize> {
         let out_samples = out_frames * (AUDIO_CHANNELS as usize);
@@ -1612,6 +1746,9 @@ impl AudioPopState {
                 self.ever_primed = true;
                 self.need_fade_in = true;
                 self.ema_frames = ((avail_samples - out_samples) / 2) as f32;
+                self.min_window_frames = usize::MAX;
+                self.window_ticks = 0;
+                self.last_adj = 0;
             } else {
                 return None;
             }
@@ -1623,12 +1760,18 @@ impl AudioPopState {
             // wait immediately so the next sound onset does NOT get chopped into a tiny burst + silence!
             self.primed = false;
             self.ema_frames = 0.0;
+            self.min_window_frames = usize::MAX;
+            self.window_ticks = 0;
+            self.last_adj = 0;
             self.need_fade_in = true;
             return Some(0);
         }
 
         if avail_frames < out_frames {
             self.ema_frames = 0.0;
+            self.min_window_frames = 0;
+            self.window_ticks = 0;
+            self.last_adj = 0;
             if avail_frames + TINY_UNDERRUN_STRETCH_MAX >= out_frames {
                 // Micro-shortfall (<=12 frames = 0.25ms): seamlessly stretch to out_frames with
                 // zero silence gap and zero fade-out click!
@@ -1640,48 +1783,46 @@ impl AudioPopState {
             return Some(avail_frames);
         }
 
-        let rem_frames = (avail_frames - out_frames) as f32;
-        self.ema_frames = self.ema_frames * 0.88 + rem_frames * 0.12;
+        let rem_frames = avail_frames - out_frames;
+        let rem_f = rem_frames as f32;
+        self.min_window_frames = self.min_window_frames.min(rem_frames);
+        self.window_ticks += 1;
 
-        // Gentle PLL-like rate trim: ±1 frame per 2048 = ±488ppm (<0.01 semitone, inaudible),
-        // escalating smoothly to -6/+4 frames only when recovering from a low cushion or extreme drift.
+        // Low-bandwidth minimum-queue-depth update: react once per ~1s window during healthy jitter,
+        // or immediately damp toward danger thresholds so sudden spikes/drains never underrun/overflow.
+        if rem_f < 576.0 || rem_f > 6400.0 {
+            self.ema_frames = self.ema_frames * 0.70 + rem_f * 0.30;
+            self.min_window_frames = usize::MAX;
+            self.window_ticks = 0;
+        } else if self.window_ticks >= DRIFT_WINDOW_TICKS {
+            let win_min = self.min_window_frames as f32;
+            self.ema_frames = self.ema_frames * 0.70 + win_min * 0.30;
+            self.min_window_frames = usize::MAX;
+            self.window_ticks = 0;
+        }
+
+        // Gentle PLL-like rate trim: ±1 frame per 2048 = ±488ppm (<0.008 semitone, inaudible)
+        // across [576..1152] / [3120..4800], escalating only during severe recovery or extreme drift.
         let adj: isize = if self.ema_frames < 384.0 {
-            -6
-        } else if self.ema_frames < 576.0 {
             -4
-        } else if self.ema_frames < 864.0 {
+        } else if self.ema_frames < 576.0 {
             -2
         } else if self.ema_frames < LOW_DRIFT_FRAMES {
             -1
-        } else if self.ema_frames > 5760.0 {
+        } else if self.ema_frames > 6400.0 {
             4
-        } else if self.ema_frames > 4320.0 {
+        } else if self.ema_frames > 4800.0 {
             2
         } else if self.ema_frames > HIGH_DRIFT_FRAMES {
             1
         } else {
             0
         };
+        self.last_adj = adj;
 
         let target = (out_frames as isize + adj).max(1) as usize;
         Some(target.min(avail_frames))
     }
-}
-
-#[inline]
-fn drain_samples_into(q: &mut VecDeque<i16>, dst: &mut [i16]) {
-    let count = dst.len();
-    if count == 0 {
-        return;
-    }
-    let (s1, s2) = q.as_slices();
-    let n1 = s1.len().min(count);
-    dst[..n1].copy_from_slice(&s1[..n1]);
-    let rem = count - n1;
-    if rem > 0 {
-        dst[n1..count].copy_from_slice(&s2[..rem]);
-    }
-    q.drain(..count);
 }
 
 #[inline]
@@ -1752,10 +1893,10 @@ fn apply_fade_out_i16(out: &mut [i16], valid_frames: usize) {
     }
 }
 
-/// Zero-float fast path for steady-state unity gain, with automatic micro-resampling
-/// drift compensation and click-free fade edges on genuine silence/underruns.
+/// Zero-float fast path for steady-state unity gain, with lock-free SPSC consumption,
+/// adaptive minimum-depth drift compensation, and click-free fade edges on silence/underruns.
 fn pop_chunk_i16_direct(
-    queue: &Arc<Mutex<VecDeque<i16>>>,
+    queue: &Arc<SpscAudioRing>,
     out: &mut [i16],
     scratch: &mut Vec<i16>,
     compute_peaks: bool,
@@ -1771,30 +1912,29 @@ fn pop_chunk_i16_direct(
     let mut priming_wait = false;
     let mut is_partial_underrun = false;
 
-    if let Ok(mut q) = queue.lock() {
-        let avail_before = q.len() / 2;
-        match state.plan_consume_frames(q.len(), out_frames) {
-            None => {
-                priming_wait = true;
+    let avail_samples = queue.available();
+    let avail_before = avail_samples / 2;
+    match state.plan_consume_frames(avail_samples, out_frames) {
+        None => {
+            priming_wait = true;
+        }
+        Some(0) => {
+            consumed_frames = 0;
+        }
+        Some(n) if n == out_frames => {
+            let got = queue.pop_into(out);
+            consumed_frames = got / 2;
+            is_fast_exact = consumed_frames == out_frames;
+        }
+        Some(n) => {
+            is_partial_underrun =
+                avail_before < out_frames && avail_before + TINY_UNDERRUN_STRETCH_MAX < out_frames;
+            let need_samples = n * 2;
+            if scratch.len() < need_samples {
+                scratch.resize(need_samples, 0);
             }
-            Some(0) => {
-                consumed_frames = 0;
-            }
-            Some(n) if n == out_frames => {
-                drain_samples_into(&mut q, out);
-                consumed_frames = n;
-                is_fast_exact = true;
-            }
-            Some(n) => {
-                is_partial_underrun =
-                    avail_before < out_frames && avail_before + TINY_UNDERRUN_STRETCH_MAX < out_frames;
-                let need_samples = n * 2;
-                if scratch.len() < need_samples {
-                    scratch.resize(need_samples, 0);
-                }
-                drain_samples_into(&mut q, &mut scratch[..need_samples]);
-                consumed_frames = n;
-            }
+            let got = queue.pop_into(&mut scratch[..need_samples]);
+            consumed_frames = got / 2;
         }
     }
 
@@ -1867,7 +2007,7 @@ fn pop_chunk_i16_direct(
 /// Pop stereo-aligned samples with adaptive drift compensation into normalized `f32` (`gain`-scaled),
 /// using caller-provided `tmp_i16` to avoid per-tick heap allocations.
 fn pop_chunk_f32(
-    queue: &Arc<Mutex<VecDeque<i16>>>,
+    queue: &Arc<SpscAudioRing>,
     out: &mut [f32],
     tmp_i16: &mut [i16],
     scratch: &mut Vec<i16>,
@@ -2011,27 +2151,94 @@ mod tests {
     }
 
     #[test]
+    fn spsc_audio_ring_wraparound_and_concurrent_integrity() {
+        let ring = Arc::new(SpscAudioRing::new());
+        // Single-thread wraparound check
+        let chunk_a: Vec<i16> = (0..10_000i16).collect();
+        assert_eq!(ring.push_slice(&chunk_a), 10_000);
+        let mut read_a = vec![0i16; 10_000];
+        assert_eq!(ring.pop_into(&mut read_a), 10_000);
+        assert_eq!(read_a, chunk_a);
+        assert_eq!(ring.available(), 0);
+
+        // Concurrent SPSC transfer of 100,000 stereo frames across wraparound boundaries
+        let total_frames = 100_000usize;
+        let producer_ring = ring.clone();
+        let prod = thread::spawn(move || {
+            let mut sent = 0usize;
+            let mut buf = [0i16; 480 * 2];
+            while sent < total_frames {
+                let n = 480.min(total_frames - sent);
+                for i in 0..n {
+                    let seq = ((sent + i) % 30_000) as i16;
+                    buf[i * 2] = seq;
+                    buf[i * 2 + 1] = -seq;
+                }
+                let pushed = producer_ring.push_slice(&buf[..n * 2]);
+                if pushed == 0 {
+                    thread::yield_now();
+                } else {
+                    sent += pushed / 2;
+                }
+            }
+        });
+
+        let mut got_frames = 0usize;
+        let mut dst = [0i16; 256 * 2];
+        while got_frames < total_frames {
+            let popped = ring.pop_into(&mut dst);
+            if popped == 0 {
+                thread::yield_now();
+                continue;
+            }
+            for i in 0..(popped / 2) {
+                let exp = ((got_frames + i) % 30_000) as i16;
+                assert_eq!(dst[i * 2], exp);
+                assert_eq!(dst[i * 2 + 1], -exp);
+            }
+            got_frames += popped / 2;
+        }
+        prod.join().unwrap();
+        assert_eq!(got_frames, total_frames);
+    }
+
+    #[test]
+    fn rational_aac_pts_zero_drift_over_one_hour() {
+        // 1 hour @ 48 kHz = 172,800,000 samples = 168,750 AAC-LC frames (1024 samples each)
+        let frames_1hr: u64 = 168_750;
+        let (end_pts, _) = rational_aac_packet_timing(0, frames_1hr);
+        let expected_1hr: i64 = 36_000_000_000; // exact 3600.0000000s in 100ns ticks
+        assert_eq!(
+            end_pts, expected_1hr,
+            "Rational AAC PTS must have ZERO drift after 1 hour (got {} vs {})",
+            end_pts, expected_1hr
+        );
+        // Confirm old fixed 213_333 tick duration would drift by 5.625ms (56,250 ticks)
+        assert_eq!(expected_1hr - (frames_1hr as i64 * 213_333), 56_250);
+    }
+
+    #[test]
     fn adaptive_drift_eliminates_periodic_silence_dropouts_on_slow_and_fast_dacs() {
         // 1. Slow DAC (-1000 ppm: 47,952 Hz vs 48,000 Hz QPC clock) over 700 chunks (~30s).
-        //    Previously, this caused a 42.67ms dead-silence dropout every ~20-23 seconds!
-        let q = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(MAX_QUEUE_SAMPLES)));
+        let q = Arc::new(SpscAudioRing::new());
         let mut st = AudioPopState::new();
         let mut out = vec![0i16; CHUNK_SAMPLES];
         let mut scratch = vec![0i16; (CHUNK_FRAMES + 8) * 2];
 
-        // Pre-fill initial cushion (~45ms) + 1 chunk
         let mut phase = 0.0f64;
-        let mut push_sine = |frames: usize| {
-            let mut guard = q.lock().unwrap();
+        let mut push_buf = Vec::<i16>::with_capacity(CHUNK_SAMPLES * 2);
+        let mut push_sine = |ring: &SpscAudioRing, frames: usize| {
+            push_buf.clear();
             for _ in 0..frames {
                 let s = ((phase * std::f64::consts::TAU).sin() * 18000.0) as i16;
                 phase += 440.0 / 48_000.0;
-                guard.push_back(s);
-                guard.push_back(s);
+                push_buf.push(s);
+                push_buf.push(s);
             }
-            trim_audio_deque(&mut guard);
+            let written = ring.push_slice(&push_buf);
+            assert_eq!(written, push_buf.len(), "SPSC ring should never overflow in slow DAC test");
         };
-        push_sine(CHUNK_FRAMES + TARGET_BUFFER_FRAMES + 256);
+        push_sine(&q, CHUNK_FRAMES + TARGET_BUFFER_FRAMES + 256);
 
         let mut frac_acc = 0.0f64;
         let mut silent_chunks = 0usize;
@@ -2042,81 +2249,70 @@ mod tests {
             if pk.0 < 0.1 {
                 silent_chunks += 1;
             }
-            // Feed -1000ppm slower audio (2045.952 frames per 2048-frame QPC tick)
             frac_acc += CHUNK_FRAMES as f64 * 0.999;
             let feed = frac_acc.floor() as usize;
             frac_acc -= feed as f64;
-            push_sine(feed);
-            let qf = q.lock().unwrap().len() / 2;
-            min_q_frames = min_q_frames.min(qf);
+            push_sine(&q, feed);
+            min_q_frames = min_q_frames.min(q.available() / 2);
         }
         assert_eq!(silent_chunks, 0, "Expected ZERO silent dropout chunks under -1000ppm drift");
         assert!(min_q_frames > 240, "Queue should maintain healthy cushion, min={}", min_q_frames);
 
-        // 2. Fast DAC (+1000 ppm: 48,048 Hz) over 700 chunks (~30s): must never hit MAX_QUEUE_SAMPLES
-        let q_fast = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(MAX_QUEUE_SAMPLES)));
+        // 2. Fast DAC (+1000 ppm: 48,048 Hz) over 700 chunks (~30s): must never hit SPSC_CAP
+        let q_fast = Arc::new(SpscAudioRing::new());
         let mut st_fast = AudioPopState::new();
-        {
-            let mut g = q_fast.lock().unwrap();
-            for _ in 0..(CHUNK_FRAMES + TARGET_BUFFER_FRAMES) {
-                g.push_back(12000);
-                g.push_back(12000);
-            }
-        }
+        let init_fast = vec![12000i16; (CHUNK_FRAMES + TARGET_BUFFER_FRAMES) * 2];
+        q_fast.push_slice(&init_fast);
         let mut frac_fast = 0.0f64;
         let mut max_q_samples = 0usize;
+        let ones = vec![12000i16; (CHUNK_FRAMES + 512) * 2];
         for _ in 0..700 {
             let _ = pop_chunk_i16_direct(&q_fast, &mut out, &mut scratch, false, &mut st_fast);
             frac_fast += CHUNK_FRAMES as f64 * 1.001;
             let feed = frac_fast.floor() as usize;
             frac_fast -= feed as f64;
-            let mut g = q_fast.lock().unwrap();
-            for _ in 0..feed {
-                g.push_back(12000);
-                g.push_back(12000);
-            }
-            max_q_samples = max_q_samples.max(g.len());
-            trim_audio_deque(&mut g);
+            q_fast.push_slice(&ones[..feed * 2]);
+            max_q_samples = max_q_samples.max(q_fast.available());
         }
         assert!(
-            max_q_samples < MAX_QUEUE_SAMPLES,
-            "Fast DAC (+1000ppm) should stay well below overflow trim cap, peaked at {}",
+            max_q_samples < SPSC_CAP - 1024,
+            "Fast DAC (+1000ppm) should stay well below overflow cap, peaked at {}",
             max_q_samples
         );
 
-        // 3. Single transient partial underrun must NOT cause a 42.67ms dead-silence next chunk!
-        let q_jit = Arc::new(Mutex::new(VecDeque::<i16>::new()));
-        let mut st_jit = AudioPopState::new();
-        {
-            let mut g = q_jit.lock().unwrap();
-            for _ in 0..(CHUNK_FRAMES + TARGET_BUFFER_FRAMES) {
-                g.push_back(15000);
-                g.push_back(15000);
-            }
+        // 3. Sustained ±10ms sawtooth jitter centered at 40ms must keep adj == 0 (zero pitch wobble!)
+        let q_saw = Arc::new(SpscAudioRing::new());
+        let mut st_saw = AudioPopState::new();
+        let init_saw = vec![10000i16; (CHUNK_FRAMES + TARGET_BUFFER_FRAMES) * 2];
+        q_saw.push_slice(&init_saw);
+        for tick in 0..240usize {
+            let _ = pop_chunk_i16_direct(&q_saw, &mut out, &mut scratch, false, &mut st_saw);
+            assert_eq!(
+                st_saw.last_adj, 0,
+                "Normal ±10ms jitter around 40ms must stay in deadband (adj=0) at tick {}",
+                tick
+            );
+            let jitter_feed = if tick % 2 == 0 {
+                CHUNK_FRAMES - 480
+            } else {
+                CHUNK_FRAMES + 480
+            };
+            q_saw.push_slice(&ones[..jitter_feed * 2]);
         }
-        // Prime cleanly
+
+        // 4. Single transient partial underrun must NOT cause a 42.67ms dead-silence next chunk!
+        let q_jit = Arc::new(SpscAudioRing::new());
+        let mut st_jit = AudioPopState::new();
+        let init_jit = vec![15000i16; (CHUNK_FRAMES + TARGET_BUFFER_FRAMES) * 2];
+        q_jit.push_slice(&init_jit);
         let _ = pop_chunk_i16_direct(&q_jit, &mut out, &mut scratch, true, &mut st_jit);
         assert!(st_jit.primed);
-        // Simulate sudden jitter leaving only 1900 frames (< 2048)
-        {
-            let mut g = q_jit.lock().unwrap();
-            g.clear();
-            for _ in 0..1900 {
-                g.push_back(15000);
-                g.push_back(15000);
-            }
-        }
+        q_jit.clear_consumer();
+        q_jit.push_slice(&vec![15000i16; 1900 * 2]);
         let pk_partial = pop_chunk_i16_direct(&q_jit, &mut out, &mut scratch, true, &mut st_jit);
         assert!(pk_partial.0 > 0.3);
         assert!(st_jit.primed, "Single partial underrun must NOT drop primed flag!");
-        // Next tick receives normal 2048 frames -> must output audio immediately (NOT 43ms silence!)
-        {
-            let mut g = q_jit.lock().unwrap();
-            for _ in 0..CHUNK_FRAMES {
-                g.push_back(15000);
-                g.push_back(15000);
-            }
-        }
+        q_jit.push_slice(&vec![15000i16; CHUNK_FRAMES * 2]);
         let pk_next = pop_chunk_i16_direct(&q_jit, &mut out, &mut scratch, true, &mut st_jit);
         assert!(
             pk_next.0 > 0.3,
@@ -2124,15 +2320,9 @@ mod tests {
             pk_next.0
         );
 
-        // 4. Tiny shortfall (<= 12 frames = 0.25ms): stretches seamlessly with ZERO trailing silence
-        {
-            let mut g = q_jit.lock().unwrap();
-            g.clear();
-            for _ in 0..(CHUNK_FRAMES - 8) {
-                g.push_back(14000);
-                g.push_back(14000);
-            }
-        }
+        // 5. Tiny shortfall (<= 12 frames = 0.25ms): stretches seamlessly with ZERO trailing silence
+        q_jit.clear_consumer();
+        q_jit.push_slice(&vec![14000i16; (CHUNK_FRAMES - 8) * 2]);
         let _ = pop_chunk_i16_direct(&q_jit, &mut out, &mut scratch, true, &mut st_jit);
         assert!(
             out[out.len() - 2].abs() > 10_000,
@@ -2140,27 +2330,19 @@ mod tests {
             out[out.len() - 2]
         );
 
-        // 5. Complete silence (0 frames) unprimes cleanly so a 480-frame sound onset does NOT chop
-        {
-            q_jit.lock().unwrap().clear();
-        }
+        // 6. Complete silence (0 frames) unprimes cleanly so a 480-frame sound onset does NOT chop
+        q_jit.clear_consumer();
         let pk_empty = pop_chunk_i16_direct(&q_jit, &mut out, &mut scratch, true, &mut st_jit);
         assert_eq!(pk_empty.0, 0.0);
         assert!(!st_jit.primed, "Completely empty queue must enter clean re-prime wait");
-        {
-            let mut g = q_jit.lock().unwrap();
-            for _ in 0..480 {
-                g.push_back(16000);
-                g.push_back(16000);
-            }
-        }
+        q_jit.push_slice(&vec![16000i16; 480 * 2]);
         let pk_onset_wait = pop_chunk_i16_direct(&q_jit, &mut out, &mut scratch, true, &mut st_jit);
         assert_eq!(
             pk_onset_wait.0, 0.0,
             "480-frame onset after silence should wait for re-prime cushion instead of chopping!"
         );
         assert_eq!(
-            q_jit.lock().unwrap().len(),
+            q_jit.available(),
             480 * 2,
             "480 onset frames must remain intact in queue for smooth unchopped playback"
         );

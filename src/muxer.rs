@@ -696,6 +696,19 @@ unsafe fn stream_live_packets_to_mp4(
         final_end_pts = (prev_rel + dur).max(tail_end);
     }
 
+    // Guard against IMFSinkWriter::Finalize() stall/error if an audio stream was added
+    // (e.g. a very short clip) before any audio packet arrived on that stream.
+    if let Some(idx) = audio1_idx {
+        if last_a1_pts < 0 {
+            let _ = writer.SendStreamTick(idx, final_end_pts.max(0));
+        }
+    }
+    if let Some(idx) = audio2_idx {
+        if last_a2_pts < 0 {
+            let _ = writer.SendStreamTick(idx, final_end_pts.max(0));
+        }
+    }
+
     writer.Finalize().map_err(|e| format!("Finalize: {e}"))?;
     Ok(final_end_pts as f64 / 10_000_000.0)
 }

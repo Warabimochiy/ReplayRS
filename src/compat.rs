@@ -14,11 +14,14 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
     MFT_FRIENDLY_NAME_Attribute, MFT_REGISTER_TYPE_INFO, MF_TRANSFORM_FLAGS_Attribute, MF_VERSION,
 };
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuVendor {
@@ -397,6 +400,29 @@ pub fn enumerate_video_encoders() -> Vec<VideoEncoderInfo> {
     out
 }
 
+/// Returns true if the current process runs with an elevated (Administrator) token.
+/// Used for UIPI diagnostics (elevated games may block non-elevated RegisterHotKey/WGC).
+pub fn is_current_process_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    }
+}
+
 pub fn query_free_disk_gb(dir: &str) -> Option<f64> {
     let mut check = Path::new(dir).to_path_buf();
     while !check.exists() {
@@ -503,6 +529,16 @@ impl CompatReport {
                 "Portable"
             } else {
                 "Standard (%APPDATA%\\ReplayRS)"
+            }
+        ));
+        let elevated = is_current_process_elevated();
+        s.push_str(&format!(
+            "Elevation (UIPI): {} ({})\n",
+            if elevated { "Administrator" } else { "Standard User" },
+            if elevated {
+                "can capture & receive hotkeys over elevated games"
+            } else {
+                "elevated games may require running ReplayRS as Administrator for hotkeys/WGC"
             }
         ));
         if !active_backend.is_empty() || !active_encoder.is_empty() {

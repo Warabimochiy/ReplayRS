@@ -1,6 +1,6 @@
 # ReplayRS Architecture & Module Reference
 
-This document details the internal architecture, zero-copy synchronization mechanisms, IPC design, and responsibilities of all 24 Rust source modules in `ReplayRS v2.2.0`.
+This document details the internal architecture, zero-copy synchronization mechanisms, IPC design, and responsibilities of all 24 Rust source modules in `ReplayRS v2.3.0`.
 
 ---
 
@@ -9,7 +9,9 @@ This document details the internal architecture, zero-copy synchronization mecha
 ReplayRS splits responsibilities across two separate OS processes compiled into the single `ReplayRS.exe` binary:
 
 1. **Background Daemon (`ReplayRS.exe`)**
-   - Owns the Win32 message-only / hidden daemon window (`ReplayRS_DaemonWindowClass`), DPI-aware 3-state system tray icon, global hotkeys (`RegisterHotKey`), and `ReplayEngine`.
+   - Owns the Win32 message-only / hidden daemon window (`ReplayRS_DaemonWindowClass`), DPI-aware 3-state system tray icon, `ReplayEngine`, and a **dedicated `hotkey_listener` thread** (`HWND_MESSAGE` window `ReplayRS_HotkeyWindowClass`) that dispatches global hotkeys (`RegisterHotKey`) without blocking on the tray UI loop.
+   - Calls `ensure_process_power_throttling_disabled()` (EcoQoS opt-out, `StateMask = 0`) at startup and logs UIPI elevation status (`elevated=...`).
+   - Built with static CRT (`+crt-static` on Windows MSVC) for zero external `VCRUNTIME140.dll` / `MSVCP140.dll` dependency.
    - When the settings UI is closed, **zero `egui` / OpenGL / font-atlas resources exist in memory**, keeping daemon CPU at ~`0.214%` total (`3.42%` of 1 core) and idle disk writes at `0 ops / 0 B`.
 2. **Settings UI Child Process (`ReplayRS.exe --settings`)**
    - Single-instance guarded via `Local\ReplayRS_SettingsUI_SingleInstance`.
@@ -27,10 +29,10 @@ DXGI OutputDuplication / WGC FramePool
   │ (GPU Texture: BGRA8 / HDR scRGB fp16 / 10-bit PQ)
   ▼
 D3D11 VideoProcessor (GPU-side crop, aspect-fit scale, AutoProcessing=false, HDR→SDR BT.709 Studio NV12)
-  │ Writes into adaptive NV12 GPU Pool (12 slots @ <=60fps, 16 slots @ >60fps)
+  │ Writes into minimized adaptive NV12 GPU Pool (5 slots @ <=60fps, 7 slots @ >60fps)
   │ Acquires `SlotLease` (Arc<AtomicU32> active-reader count)
   ▼
-HardwareVideoEncoder Worker Thread (`video_enc`, MMCSS `Capture` + GPU Priority)
+HardwareVideoEncoder Worker Thread (`video_enc`, queue 4/6, MMCSS `Capture` + opt-in +1 GPU Priority)
   │ Wraps GPU surface via `MFCreateDXGISurfaceBuffer` + `MFCreateTrackedSample`
   │ Registers lock-free `TrackedSlotReleaser` (`IMFAsyncCallback`)
   ▼
@@ -44,8 +46,8 @@ ReplayRingBuffer (`Arc<[u8]>`)
 ### Key Safety & Performance Invariants
 - **No GPU Surface Overwrite Races**: Every NV12 pool texture has an atomic reader counter (`Arc<AtomicU32>`). `VideoProcessorBlt` only writes to slots with `0` active readers, and Media Foundation's `IMFTrackedSample` invokes `TrackedSlotReleaser` lock-free as soon as the hardware MFT finishes reading a frame.
 - **RAII Frame Guards**: `DxgiFrameGuard` guarantees `IDXGIOutputDuplication::ReleaseFrame()` and `WgcFrameGuard` guarantees `Direct3D11CaptureFrame::Close()` on every return or error path.
-- **Exact Rational Frame-Grid Pacing & Safe True-Idle VFR**: `engine.rs` uses `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` with rational grid PTS (`(frame_idx * 10_000_000) / fps`) locked to the pause-compensated WASAPI epoch, immediate `AcquireNextFrame(0)` retry on cursor-only DXGI presents, `AcquireNextFrame(2)` during active capture to prevent VSync near-miss duplicates, and optional Smart Idle VFR (default ON) that throttles to 2 fps keepalive only after 5.0 continuous seconds of a 100% static screen.
-- **MMCSS Real-Time Scheduling & Bitstream Resilience**: `rt_prio.rs` raises capture, encode, and audio threads via MMCSS (`Capture` / `Pro Audio`) plus `IDXGIDevice::SetGPUThreadPriority`. `video_enc.rs` configures `CODECAPI_AVEncCommonQualityVsSpeed = 33`, `CODECAPI_AVEncMPVDefaultBPictureCount = 0`, `CODECAPI_AVLowLatencyMode = true`, 1.5× VBR peak headroom, a 1.0 s VBV buffer, explicit BT.709 transfer metadata, cached SPS/PPS/VPS/AV1 parameter-set re-injection on wraparound keyframes, monotonic PTS protection, and bounded `MF_E_NOTACCEPTING` fault recovery, paired with `D3D11_VIDEO_USAGE_OPTIMAL_SPEED` and `VideoProcessorSetStreamAutoProcessingMode(false)` in `capture.rs`.
+- **Exact Rational Frame-Grid Pacing & Safe True-Idle VFR**: `engine.rs` uses `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` (zero `timeBeginPeriod(1)` calls) with rational grid PTS (`(frame_idx * 10_000_000) / fps`) locked to the pause-compensated WASAPI epoch, strict `LastPresentTime == 0` gating based on `capture_cursor`, zero-clone `CapturePoll::Unchanged`, `reuse_last_nv12()` on keepalives, `IDXGIDevice3::Trim()` on pause and 5 s+ static idle, `AcquireNextFrame(2)` during active capture, and optional Smart Idle VFR (default ON) that throttles to 2 fps keepalive after 5.0 continuous seconds of a 100% static screen.
+- **EcoQoS Opt-Out, MMCSS & Cross-Vendor `ICodecAPI` Hygiene**: `rt_prio.rs` disables Windows 11 `ProcessPowerThrottling` (`EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION`, `StateMask = 0`, Win10 fallback), raises capture/encode/audio threads via MMCSS (`Capture` / `Pro Audio`), and applies mild `+1` `IDXGIDevice::SetGPUThreadPriority` only when opted in (`gpu_priority_boost`). `video_enc.rs` verifies `ICodecAPI::IsModifiable` before every `SetValue`, caps AMD CBR at `100 Mbps` without `MaxBitRate`, exposes `EncoderQualityPreset` (`Speed` `33` / `Balanced` `66`) and optional `low_vram_dpb` (`MaxNumRefFrame = 1`), keeps `BPictureCount = 0`, `LowLatencyMode = true`, 1.5× VBR peak headroom, 1.0 s VBV buffer, explicit BT.709 transfer metadata, cached parameter-set re-injection on wraparound keyframes, monotonic PTS protection, and bounded `MF_E_NOTACCEPTING` fault recovery, paired with `D3D11_VIDEO_USAGE_OPTIMAL_SPEED` and `VideoProcessorSetStreamAutoProcessingMode(false)` in `capture.rs`.
 - **Automatic Recovery & Exclusive Fullscreen WGC Lifecycle**: Handles `DXGI_ERROR_ACCESS_LOST`, `DXGI_ERROR_DEVICE_REMOVED`/`RESET`, `WM_DISPLAYCHANGE`, `WM_POWERBROADCAST` (sleep/resume), WGC target window resize, minimized fullscreen deferral with exponential backoff (`250 ms → 2000 ms`), 700 ms post-restore auto-reattach, and recycled-HWND executable verification.
 - **Multi-Stage Fallbacks**:
   - **Capture Backend**: `Auto` tries DXGI Desktop Duplication first, transparently falling back to `WGC Monitor` if DXGI fails (e.g., hybrid GPU laptops / Optimus / access denied).
@@ -67,7 +69,7 @@ ReplayRingBuffer (`Arc<[u8]>`)
 ## 4. Audio Pipeline (`src/audio.rs`)
 
 - **Event-Driven WASAPI + MMCSS `Pro Audio`**: System loopback (`AUDCLNT_STREAMFLAGS_LOOPBACK`) and microphone capture run in dedicated `Pro Audio` MMCSS threads synchronized with Win32 events + high-res timers.
-- **AAC-Aligned Chunking & Adaptive Clock-Drift PLL**: Processes `2048` stereo frames (`42.667 ms` @ 48 kHz = exact `2×` AAC-LC 1024-frame blocks) using a 40 ms target cushion with a `[24 ms .. 65 ms]` zero-float deadband. Outside the deadband, a gentle ±1–6 frame linear micro-resampler tracks ±1,000–2,930 ppm USB DAC / headset clock drift continuously without dropping `primed`, paired with ≤12-frame seamless micro-stretch, 32-frame de-click fade, and synchronous `AacEncoder` startup.
+- **Lock-Free SPSC Ring, AAC-Aligned Chunking & Min-Queue-Depth Drift PLL**: Transfers PCM samples between capture and encoder through a zero-dependency cache-line-aligned `SpscAudioRing` (`32,768` samples = `341.3 ms`), logs per-stream `DATA_DISCONTINUITY` counts (`AtomicU32`), processes `2048` stereo frames (`42.667 ms` @ 48 kHz = exact `2×` AAC-LC 1024-frame blocks) via a 24-tick (`~1.024 s`) rolling minimum-queue-depth EMA drift controller (`[1152..3120]` deadband, gentle `±1` micro-resampling outside), and assigns exact rational AAC packet timestamps (`rational_aac_packet_timing`, `0.000 ms/hr` drift).
 - **Hot-Switching**: `EndpointChangeNotifier` (`IMMNotificationClient`) listens for `OnDefaultDeviceChanged`, `OnDeviceRemoved`, and `OnDeviceStateChanged` to reopen streams automatically when the user switches headphones/speakers.
 - **3-Tier Format Negotiation**:
   1. Event-driven WASAPI with `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | SRC_DEFAULT_QUALITY` (48 kHz stereo PCM16).
@@ -78,8 +80,8 @@ ReplayRingBuffer (`Arc<[u8]>`)
 
 ## 5. 1-Pass Native FastStart MP4 Muxer (`src/mp4_fast.rs`, `src/muxer.rs`)
 
-- **Replay Snapshot Primary Path (`src/mp4_fast.rs`)**: Pure-Rust single-pass ISO BMFF muxer that indexes H.264 / HEVC Annex-B NALs via SSE2/SWAR scanning (or AV1 OBU bitstreams), builds exact `avcC` / `hvcC` / `av1C` + `edts`/`elst` + `stts` + `co64` tables in memory, pre-allocates the output file via `file.set_len`, and streams `ftyp` + `moov` (Web/SNS FastStart) + 1-second interleaved `mdat` through a 4 MiB `BufWriter` in a single sequential pass (`~414 ms` for a `1.35 GiB` 360 s clip, ~10× faster than two-pass muxing).
-- **Live Recording & Seamless Fallback (`src/muxer.rs`)**: Uses Media Foundation `IMFSinkWriter` (`MF_READWRITE_DISABLE_CONVERTERS`) for zero-reencode streaming live recording (with post-close FastStart `moov`/`stco`/`co64` relocation) and as an automatic fallback if a snapshot ever contains an unsupported bitstream layout.
+- **Replay Snapshot Primary Path (`src/mp4_fast.rs`)**: Pure-Rust single-pass ISO BMFF muxer that indexes H.264 / HEVC Annex-B NALs via SSE2/SWAR scanning (or AV1 OBU bitstreams), builds exact `avcC` / `hvcC` / `av1C` + `colr` + `pasp` (`1:1`) + guarded `esds` + `edts`/`elst` + `stts` (preserving pure CFR `stts_entries = 1` across normal trailing AAC overshoot) + `co64` tables in memory, pre-allocates the output file via `file.set_len`, and streams `ftyp` + `moov` (Web/SNS FastStart) + 1-second interleaved `mdat` through a 4 MiB `BufWriter` in a single sequential pass (`408.7 ms` for a `1.35 GiB` 360 s clip, ~10× faster than two-pass muxing).
+- **Live Recording & Seamless Fallback (`src/muxer.rs`)**: Uses Media Foundation `IMFSinkWriter` (`MF_SINK_WRITER_DISABLE_THROTTLING=1`, `MF_READWRITE_DISABLE_CONVERTERS=1`) for zero-reencode streaming live recording with `SendStreamTick` before `Finalize()` on empty audio streams, post-close FastStart relocation, and automatic fallback for snapshots if needed.
 
 ---
 
@@ -121,27 +123,27 @@ All icons (`.ico`, titlebar, sidebar, and DPI-aware 3-state tray icons) are gene
 
 | Module | Responsibility |
 | --- | --- |
-| `src/main.rs` | Entry point, Per-Monitor V2 DPI setup, CLI flags (`--settings`, `--compat-report`, `--test-*`, `--gen-icons`), and 9 `#[ignore]` HW E2E tests |
-| `src/engine.rs` | Top-level `ReplayEngine`, frame pacing loop, pause/resume clock compensation, auto-recovery, and `LiveRecordingHandle` |
-| `src/rt_prio.rs` | RAII MMCSS (`AvSetMmThreadCharacteristicsW` `Pro Audio` / `Capture`) real-time thread priority guards & `IDXGIDevice::SetGPUThreadPriority` |
-| `src/capture.rs` | DXGI Desktop Duplication (cursor-only fast retry), HDR `DuplicateOutput1`, D3D11 VideoProcessor NV12 conversion (12–16 pool), `SlotLease`, and `CaptureSource` abstraction |
-| `src/wgc_capture.rs` | Windows Graphics Capture (Window & Monitor fallback), 3-slot frame pool, HDR fp16, minimized deferral, exponential backoff, dynamic resize & post-restore re-attach |
-| `src/video_enc.rs` | Async HW & Sync SW Media Foundation MFT encoder lifecycle, vendor scoring, codec fallback, `TrackedSlotReleaser`, cached parameter-set re-injection, monotonic PTS & fault recovery |
+| `src/main.rs` | Entry point, Per-Monitor V2 DPI setup, CLI flags (`--settings`, `--compat-report`, `--test-*`, `--gen-icons`), and 10 `#[ignore]` E2E tests (9 HW + 1 WinHTTP) |
+| `src/engine.rs` | Top-level `ReplayEngine`, frame pacing loop, pause/resume clock compensation, `IDXGIDevice3::Trim()` idle management, auto-recovery, and `LiveRecordingHandle` |
+| `src/rt_prio.rs` | Windows 11 EcoQoS opt-out (`ProcessPowerThrottling StateMask=0`), RAII MMCSS (`Pro Audio` / `Capture`) thread priority guards, and opt-in mild `+1` `IDXGIDevice::SetGPUThreadPriority` |
+| `src/capture.rs` | DXGI Desktop Duplication (strict `capture_cursor` `LastPresentTime==0` gating), HDR `DuplicateOutput1`, D3D11 VideoProcessor NV12 conversion (5–7 pool), `reuse_last_nv12()`, `Trim()`, `SlotLease` |
+| `src/wgc_capture.rs` | Windows Graphics Capture (Window & Monitor fallback), 2-slot frame pool, HDR fp16, `Trim()`, minimized deferral, exponential backoff, dynamic resize & post-restore re-attach |
+| `src/video_enc.rs` | Async HW & Sync SW Media Foundation MFT encoder (4–6 queue), `ICodecAPI::IsModifiable` hygiene, AMD CBR cap, `Speed`/`Balanced` preset, optional `DPB=1`, `TrackedSlotReleaser`, parameter-set re-injection, fault recovery |
 | `src/ring_buffer.rs` | `Arc<[u8]>` zero-copy RAM ring buffer, O(1) GOP trimming, O(log N) snapshots, live recording tap, 32-bit 768 MB ceiling |
-| `src/audio.rs` | Event-driven WASAPI loopback & mic capture, adaptive 40 ms clock-drift PLL, `IMMNotificationClient` switching, stateful resampler & surround downmix, AAC-LC MFT encoder |
-| `src/mp4_fast.rs` | Pure-Rust 1-pass Native FastStart ISO BMFF MP4 muxer (SSE2/SWAR Annex-B scanner, `avcC`/`hvcC`/`av1C`, `co64`, `edts`/`elst`, 4 MiB `BufWriter`, `set_len` pre-sizing) |
-| `src/muxer.rs` | Replay snapshot dispatcher (`mp4_fast` primary + `IMFSinkWriter` fallback), zero-reencode live streaming MP4 muxer, free disk check, and FastStart relocator |
+| `src/audio.rs` | Event-driven WASAPI loopback & mic capture, lock-free `SpscAudioRing`, 24-tick min-queue-depth PLL, discontinuity counter, rational AAC PTS, `IMMNotificationClient` switching, resampler & downmix |
+| `src/mp4_fast.rs` | Pure-Rust 1-pass Native FastStart ISO BMFF MP4 muxer (SSE2/SWAR Annex-B scanner, `avcC`/`hvcC`/`av1C`, `colr`, `pasp`, guarded `esds`, CFR `stts=1`, `co64`, `edts`/`elst`, 4 MiB `BufWriter`, `set_len`) |
+| `src/muxer.rs` | Replay snapshot dispatcher (`mp4_fast` primary + `IMFSinkWriter` fallback), zero-reencode live streaming MP4 muxer (`SendStreamTick` Finalize guard), free disk check, FastStart relocator |
 | `src/app_detect.rs` | Foreground/target app friendly-name detection with handle-less `NtQuerySystemInformation(88)` fallback and safe Windows folder/filename sanitization |
 | `src/devices.rs` | Enumeration of DXGI monitors, capturable windows (including minimized fullscreen & virtual desktops), unified target matching, and WASAPI audio endpoints |
 | `src/region_select.rs` | Multi-monitor virtual-screen interactive drag-to-select overlay for Region capture |
-| `src/config.rs` | `AppConfig` schema, defaults, sanitization, `requires_engine_restart`, atomic TOML persistence, portable mode, autostart registry, legacy `AmdReplayRS` migration |
-| `src/compat.rs` | `RtlGetVersion` OS probe, DXGI GPU & HDR enumeration, Media Foundation MFT encoder matrix, disk free check, formatted compatibility reports |
+| `src/config.rs` | `AppConfig` schema (`EncoderQualityPreset`, `low_vram_dpb`, `gpu_priority_boost`), defaults, sanitization, `requires_engine_restart`, atomic TOML persistence, portable mode, autostart, legacy migration |
+| `src/compat.rs` | `RtlGetVersion` OS probe, `is_current_process_elevated()` UIPI check, DXGI GPU & HDR enumeration, Media Foundation MFT encoder matrix, disk free check, formatted compatibility reports |
 | `src/telemetry.rs` | Lock-free sequence-locked Windows Shared Memory (`Local\ReplayRS_Telemetry_V3`) for live metrics & stereo VU peaks |
 | `src/diag.rs` | Panic hook and UTF-8 char-boundary-safe rotating `diagnostic.log` (512 KB cap) |
-| `src/tray.rs` | Background daemon window, DPI-aware 3-state tray icon, `TaskbarCreated` recovery, self-heal, global hotkeys, context menu, IPC dispatch |
-| `src/ui.rs` | Isolated `eframe`/`egui` 7-page settings UI (Overview Bento Grid + Basic/Advanced), `Ctrl+K`/`Ctrl+F` search, VU meters, recent clips, log viewer, version & update controls |
+| `src/tray.rs` | Background daemon window, EcoQoS opt-out, dedicated `hotkey_listener` thread (`HWND_MESSAGE`) with fast direct `Arc<[u8]>` snapshot trigger, DPI-aware 3-state tray icon, context menu, IPC dispatch |
+| `src/ui.rs` | Isolated `eframe`/`egui` 7-page settings UI (Overview Bento Grid + Basic/Advanced), `Speed`/`Balanced`, `DPB=1`, opt-in GPU priority, `Ctrl+K` search, VU meters, recent clips, logs, updater |
 | `src/updater.rs` | Zero-dependency native Windows WinHTTP TLS 1.3 GitHub Releases updater with O(N) JSON parser (UTF-16 surrogates), path-traversal guards, and fail-closed streaming FIPS-180-4 SHA-256 verification |
-| `src/overlay.rs` | Direct2D/DirectWrite Acrylic glassmorphism HUD toast and `● REC` live pill with Per-Monitor DPI, `rcWork` clamp, and `WDA_EXCLUDEFROMCAPTURE` |
+| `src/overlay.rs` | Software Direct2D/DirectWrite (`D2D1_RENDER_TARGET_TYPE_SOFTWARE`) Acrylic glassmorphism HUD toast and `● REC` live pill with explicit COM drop cleanup, Per-Monitor DPI, `rcWork` clamp, and `WDA_EXCLUDEFROMCAPTURE` |
 | `src/brand_icon.rs` | Procedural supersampled (4×4 `<= 32px` / 3×3 `> 32px`) SDF squircle brand & 3-state tray icon renderer (`.ico` / PNG / `HICON` generation) |
 | `src/sound.rs` | Procedural 48 kHz stereo PCM audio feedback ("Velvet Double Tap", live-rec tap, error tone) via `PlaySoundW` |
 | `src/i18n.rs` | 4-language (`JA` / `EN` / `ZH-CN` / `KO`) localization tables, OS language auto-detection, and per-locale DirectWrite/GDI font mapping |

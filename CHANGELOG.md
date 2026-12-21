@@ -2,6 +2,45 @@
 
 All notable changes to **ReplayRS** are documented in this file.
 
+## [2.3.0] - 2026-12-22
+
+Comprehensive 8-item optimization audit & hardening release: **`-31.1%` dedicated VRAM** (`127.88 MB → 88.14 MB` on WQHD), dedicated hotkey thread, lock-free SPSC audio ring with min-queue-depth PLL & exact rational AAC PTS (`0.000 ms/hr` drift), Windows 11 EcoQoS opt-out, cross-vendor `ICodecAPI::IsModifiable` hygiene, zero `VCRUNTIME140.dll` standalone distribution (`+crt-static`), software Direct2D HUD (`0.00 MB` VRAM leak), and **NVIDIA GeForce RTX 5070 Ti** tester verification.
+
+### Performance, VRAM & Scheduling
+- **VRAM Pool Minimization & Safe Idle Optimization (`src/capture.rs`, `src/wgc_capture.rs`, `src/video_enc.rs`, `src/engine.rs`)**:
+  - Reduced the NV12 GPU surface pool (`12/16 → 5/7`), WGC `Direct3D11CaptureFramePool` count (`3 → 2`), and encoder input queue (`8 → 4` at `≤60 fps`, `6` at `>60 fps`). Measured on Radeon RX 9070 XT (`2560×1440@60fps HEVC 30 Mbps`): dedicated VRAM dropped from **`127.88 MB` → `88.14 MB`** (**`-39.74 MB` / `-31.1%`**).
+  - Strictly gated `LastPresentTime == 0` skips on `capture_cursor` (when cursor capture is OFF, skip unconditionally; when ON, skip only when `AccumulatedFrames == 0`), avoided cloning on idle (`CapturePoll::Unchanged`), reused the last NV12 frame on 500 ms keepalives, and added `IDXGIDevice3::Trim()` on pause and 5 s+ static idle.
+  - Added optional **Low-VRAM Reference Pool (`DPB=1`, `low_vram_dpb`, default OFF)** (`CODECAPI_AVEncVideoMaxNumRefFrame = 1`). Verified applied on AMD RX 9070 XT (`dpb1=true(true)`); VRAM stayed `88.14 MB` on AMD where the driver keeps minimal DPB within its existing slab when `BPictureCount=0`.
+- **Windows 11 EcoQoS Opt-Out & High-Res Timer Hygiene (`src/rt_prio.rs`, `src/tray.rs`, `src/engine.rs`)**:
+  - Opts out of Windows 11 `ProcessPowerThrottling` (`EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION`, `StateMask = 0`, Win10 fallback to `EXECUTION_SPEED` only) at daemon startup and engine start. Verified `EcoQoS opt-out active: ProcessPowerThrottling ControlMask=0x5 StateMask=0x0`.
+  - Audited timer usage: zero `timeBeginPeriod(1)` calls anywhere; uses `CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` only while actively waiting.
+
+### Instant Save, Hotkeys & MP4 Spec Compliance
+- **Dedicated Hotkey Thread & Finalize Deadlock Guard (`src/tray.rs`, `src/muxer.rs`, `src/compat.rs`)**:
+  - Separated global hotkeys onto a dedicated `hotkey_listener` thread owning `HWND_MESSAGE` (`ReplayRS_HotkeyWindowClass`). `trigger_fast_snapshot_save()` claims `is_saving`, captures `capture_foreground_hwnd()`, takes a zero-copy `Arc<[u8]>` snapshot directly, and spawns `mp4_saver` (joined cleanly on completion and shutdown).
+  - Preserved `MF_SINK_WRITER_DISABLE_THROTTLING=1` and `MF_READWRITE_DISABLE_CONVERTERS=1`, and added `writer.SendStreamTick(idx, final_end_pts.max(0))` before `Finalize()` in `stream_live_packets_to_mp4` for any audio stream with no packets written.
+  - Added `is_current_process_elevated()` UIPI elevation detection logged at daemon startup and included in `--compat-report`.
+- **1-Pass FastStart MP4 Spec Audit (`src/mp4_fast.rs`)**:
+  - Added `pasp` (`1:1` pixel aspect ratio) box after `colr`, guarded `build_esds()` against oversized `ASC` (`> 64` bytes fallback), and preserved pure CFR `stts_entries = 1` when trailing AAC tail overshoot stays within normal packet bounds.
+  - Release 1.35 GiB (`1379.5 MiB`) save benchmark improved slightly from `414.3 ms` → **`408.7 ms` (`3,375.3 MiB/s`)**; live HEVC capture verified `ftyp` + `moov` + `mdat` + `hvcC` + `colr` + `pasp` + `esds` + `stts` (`entry_count=1`, `0.016667 s`).
+
+### Audio Pipeline (`src/audio.rs`)
+- **Lock-Free SPSC Ring Buffer**: Replaced `Arc<Mutex<VecDeque<i16>>>` with a zero-dependency cache-line-aligned `SpscAudioRing` (`32,768` samples = `16,384` stereo frames = `341.3 ms`).
+- **Low-Bandwidth Min-Queue-Depth Drift Controller & Rational AAC PTS**: Upgraded `AudioPopState` to a 24-tick (`~1.024 s`) rolling minimum-queue-depth EMA controller (`[1152..3120]` deadband `adj = 0`, gentle `±1` outside, escalating only on severe skew), tracked `DATA_DISCONTINUITY` counts per stream (`AtomicU32`), and added exact `rational_aac_packet_timing` (`0.000 ms/hr` drift vs `5.625 ms/hr` truncation).
+
+### Cross-Vendor `ICodecAPI` Hygiene & Controls (`src/video_enc.rs`, `src/config.rs`, `src/ui.rs`, `src/i18n.rs`)
+- Added `set_codec_api_checked()` calling `ICodecAPI::IsModifiable` before every `SetValue`, AMD CBR `100 Mbps` cap omitting `CODECAPI_AVEncCommonMaxBitRate`, **`EncoderQualityPreset` (`Speed` `33` default / `Balanced` `66`)**, optional **`low_vram_dpb`**, and opt-in mild `+1` **`gpu_priority_boost`** (default OFF) across all 4 UI languages (`JA` / `EN` / `ZH-CN` / `KO`) and `Ctrl+K` search.
+
+### Zero-Dependency Distribution & Software HUD (`src/overlay.rs`, `.github/workflows/*.yml`, `.cargo/config.toml.example`)
+- Enabled static CRT linking (`-C target-feature=+crt-static`) on Windows MSVC builds with an automated CI/Release **`dumpbin /dependents`** check guaranteeing zero `VCRUNTIME140.dll` / `MSVCP140.dll` imports (also verified on local `llvm-mingw` x64 & x86 builds via `llvm-objdump -p`).
+- Switched Direct2D HUD toast and `● REC` live pill to `D2D1_RENDER_TARGET_TYPE_SOFTWARE` with explicit `drop(pill_renderer)` cleanup before window destruction (`0.00 MB` VRAM leak after toast/pill + idle/Trim).
+- Audited `Cargo.toml` (`panic = "abort"` retained cleanly across x64/x86).
+
+### Verification & Tests
+- **Unit tests**: `40` → **`45` passing** on both x64 and x86 (0 warnings).
+- **Live E2E (AMD RX 9070 XT)**: **`10/10` passing** (`9` HW + `1` WinHTTP) in `41.11s` (`dropped=0`, `max_gap=16.7 ms`, `gaps>25 ms=0`, `faststart=true`, `mp4_fast=true`).
+- **Tester Hardware Verification**: **NVIDIA GeForce RTX 5070 Ti** tester verification completed.
+
 ## [2.2.0] - 2026-12-19
 
 Major latency, audio-continuity, exclusive-fullscreen window capture, and real-time encoding reliability release (~**10× faster** clip saving, zero USB DAC audio skips, PUBG / anti-cheat fullscreen window discovery, and MMCSS real-time scheduling).

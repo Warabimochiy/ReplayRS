@@ -1,6 +1,6 @@
 # ReplayRS Benchmarks & Optimization Log
 
-This document records all live hardware measurements collected during the development of **ReplayRS v2.0.0 – v2.2.0**, including direct head-to-head comparisons against conventional instant replay (`AMDRSServ`) and the version-by-version CPU, GPU/VCN, frame-pacing, audio-continuity, and save-latency optimization progression.
+This document records all live hardware measurements collected during the development of **ReplayRS v2.0.0 – v2.3.0**, including direct head-to-head comparisons against conventional instant replay (`AMDRSServ`) and the version-by-version CPU, GPU/VCN, VRAM, frame-pacing, audio-continuity, and save-latency optimization progression.
 
 ---
 
@@ -88,13 +88,34 @@ Measured on the same `2560×1440 @ 60 fps` / RX 9070 XT testbed (1.35 GiB / 360 
 | **Frame Drops / Max Inter-Frame Gap (HW E2E)** | `0` drops (`max_gap 17.1–17.3 ms`) | **`0` drops (`max_gap 16.7 ms`, `gaps > 25 ms = 0`)** | MMCSS `Capture`/`Pro Audio` + 12/16 NV12 pool |
 | **Muxer Fallback Rate (HW E2E)** | `100%` `IMFSinkWriter` | **`0%` fallbacks** (`100%` native `mp4_fast`) | Verified via `IMFSourceReader` & `ffmpeg -v error` |
 
+### E. `v2.2.0` → `v2.3.0` VRAM, Scheduling, Audio & Zero-Dependency Audit
+
+Measured on the same `2560×1440 @ 60 fps` HEVC `30 Mbps` / RX 9070 XT testbed (10/10 HW+WinHTTP E2E, release 1.35 GiB save benchmark, live daemon VRAM/EcoQoS/GPU engine sampling, and PE import audit), plus tester verification on **NVIDIA GeForce RTX 5070 Ti**:
+
+| Metric | `v2.2.0` | `v2.3.0` | Improvement / Notes |
+| --- | :---: | :---: | --- |
+| **Dedicated VRAM (WQHD 1440p60 HEVC)** | `127.88 MB` | **`88.14 MB`** | **`-39.74 MB` (`-31.1%`)** (NV12 `5/7`, WGC `2`, queue `4/6`) |
+| **Dedicated VRAM w/ `low_vram_dpb = true`** | — | **`88.14 MB`** (`dpb1=true(true)`) | AMD driver keeps minimal DPB inside existing slab when B-frames=0 |
+| **HUD Toast / Pill VRAM Leak (Post-Idle + Trim)** | — | **`0.00 MB`** (`88.14 MB` unchanged) | `D2D1_RENDER_TARGET_TYPE_SOFTWARE` + explicit COM drop |
+| **360 s / 1.35 GiB FastStart Save Time** | `414.3 ms` (`3,329.8 MiB/s`) | **`408.7 ms` (`3,375.3 MiB/s`)** | `20.7 ms` index · `0.7 ms` `moov` · `0.1 ms` `set_len` · `386.8 ms` write+flush |
+| **Active GPU Engines (3 s Avg, Desktop Sample)** | VCN `12.9–13.2%` | VCN **`13.031%`** (`13.193%` after 7 s active desktop) · 3D **`0.515–0.518%`** | VCN parity maintained; `realtime=false` (`IsModifiable == S_FALSE` on AMD) |
+| **MP4 Spec & CFR Pacing (Live HEVC Capture)** | `stts=1` | **`stts=1` (`242 × 1500` / `0.016667 s`)** | `ftyp`, `moov`, `mdat`, `hvcC`, `colr`, `pasp`, `esds`, `stts` verified |
+| **AAC PTS Rounding Drift (1 Hour)** | `5.625 ms/hr` truncation | **`0.000 ms/hr`** | Exact `rational_aac_packet_timing` |
+| **Win11 EcoQoS (`ProcessPowerThrottling`)** | Default OS policy | **`ControlMask=0x5 StateMask=0x0`** | Opt-out verified in `diagnostic.log`; zero `timeBeginPeriod(1)` |
+| **Audio Ring & Drift Controller** | `Mutex<VecDeque<i16>>` | **Lock-free `SpscAudioRing` (`32,768` samples)** | 24-tick (~1.024 s) min-queue-depth EMA PLL + discontinuity counter |
+| **External CRT DLL Dependency (`VCRUNTIME140.dll`)** | Dynamically linked (MSVC) | **None (`+crt-static`)** | Zero `VCRUNTIME140`/`MSVCP140` (`llvm-objdump -p`; CI `dumpbin` gate) |
+| **x64 / x86 Release Binary Size (`llvm-mingw`)** | — | x64 `5,663,232 B` / x86 `5,585,920 B` | Measured prior to `2.3.0` version string bump |
+| **Test Suite** | `40` unit / `9` HW E2E | **`45` unit (x64 & x86) / `10/10` E2E (`41.11s`)** | `0` warnings; `0` drops; `max_gap=16.7 ms`; `gaps>25 ms=0` |
+
+> **Honest measurement note**: During the `v2.3.0` 3 s desktop sampling window, the display was receiving live updates, so `eng_0_engtype_3d` measured `0.515–0.518%` and post-7 s `Video Codec Engine` measured `13.193%` (compared with the `v2.1.1` completely untouched static screen test of `0.72–1.34%` VCN and `0.01%` 3D). `WASAPI DATA_DISCONTINUITY observed (count=1)` appeared once immediately upon stream open and did not increment during continuous capture.
+
 ---
 
 ## 4. Key Architectural Levers Behind These Numbers
 
-1. **Zero-Copy VRAM Pipeline + MMCSS Real-Time Scheduling**: Frames travel `DXGI / WGC → D3D11 VideoProcessor (OPTIMAL_SPEED, AutoProcessing=false, 12–16 slot NV12 Pool) → Async HW MFT` without touching CPU RAM, synchronized by lock-free `IMFTrackedSample` / `SlotLease` callbacks and protected by MMCSS (`Capture` / `Pro Audio`) + `IDXGIDevice::SetGPUThreadPriority`.
-2. **1-Pass Native FastStart MP4 Muxer (`mp4_fast.rs`)**: Computes exact ISO BMFF box sizes in memory using SSE2/SWAR Annex-B scanning, pre-allocates the file with `set_len`, and streams `ftyp` + `moov` + 1 s interleaved `mdat` through a 4 MiB `BufWriter` in a single sequential pass (`414.3 ms` for `1.35 GiB`, **~10× faster** than `IMFSinkWriter` + FastStart rewrite).
-3. **Low-Overhead HW Encoder Presets, VBV Smoothing & Bitstream Safety**: Sets `CODECAPI_AVEncCommonQualityVsSpeed = 33`, `CODECAPI_AVEncMPVDefaultBPictureCount = 0` (IPPP), `CODECAPI_AVLowLatencyMode = true`, 1.5× VBR peak headroom, and a 1.0 s VBV buffer (`CODECAPI_AVEncCommonBufferSize`), plus cached SPS/PPS/VPS/AV1 parameter-set re-injection on wraparound keyframes and automatic `MF_E_NOTACCEPTING` fault recovery.
-4. **Exact Rational Frame-Grid PTS + `AcquireNextFrame(2)` + Safe 5 s Idle VFR**: Anchors video PTS to `(frame_idx * 10_000_000) / fps` locked to the WASAPI audio epoch (collapsing thousands of jittery `stts` entries to `1` uniform `16.667 ms` entry), retries cursor-only DXGI presents immediately with `AcquireNextFrame(0)`, uses a 2 ms active timeout to avoid VSync near-miss duplicates, and drops to 2 fps keepalive only after 5 continuous seconds of a 100% static screen (`~0.7–1.3%` idle GPU).
-5. **AAC-Aligned WASAPI Chunking + Adaptive Clock-Drift PLL**: Capturing `2048` stereo frames (`42.67 ms` @ 48 kHz = exact `2×` AAC-LC 1024-frame blocks) with a 40 ms target cushion, `[24 ms .. 65 ms]` zero-float deadband, and ±1–6 frame linear micro-resampling eliminates periodic USB DAC underrun dropouts with zero audible pitch shift.
-6. **`Arc<[u8]>` Zero-Copy Ring Snapshots & Process Isolation**: Saving a 360 s / 30 Mbps clip clones only reference-counted slice handles (`< 1 ms` mutex hold, `~0 MB` transient RAM spike). The `--settings` child process uses zero-copy mmap Windows fonts (`-32%` to `-57%` Working Set), skips redraws when silent (`0.000%` idle CPU), releases `0 MB` when closed, and manual live recording taps the active replay encoder via `SyncSender<LivePacket>`.
+1. **Zero-Copy VRAM Pipeline + EcoQoS Opt-Out + MMCSS**: Frames travel `DXGI / WGC → D3D11 VideoProcessor (OPTIMAL_SPEED, AutoProcessing=false, 5–7 slot NV12 Pool) → Async HW MFT (4–6 queue)` without touching CPU RAM, synchronized by lock-free `IMFTrackedSample` / `SlotLease` callbacks, guarded by `ProcessPowerThrottling StateMask=0` (EcoQoS opt-out), MMCSS (`Capture` / `Pro Audio`), and opt-in mild `+1` `IDXGIDevice::SetGPUThreadPriority`. Cutting pool depth and WGC frame count (`3 → 2`) cut WQHD dedicated VRAM by **`-39.74 MB` (`-31.1%`)**.
+2. **1-Pass Native FastStart MP4 Muxer (`mp4_fast.rs`)**: Computes exact ISO BMFF box sizes in memory using SSE2/SWAR Annex-B scanning, emits `pasp` (`1:1`), `colr`, `avcC`/`hvcC`/`av1C`, guarded `esds`, and pure CFR `stts=1`, pre-allocates with `set_len`, and streams `ftyp` + `moov` + 1 s interleaved `mdat` through a 4 MiB `BufWriter` (`408.7 ms` for `1.35 GiB`, **~10× faster** than two-pass `IMFSinkWriter` + FastStart rewrite).
+3. **Cross-Vendor `ICodecAPI` Hygiene, VBV Smoothing & Bitstream Safety**: Checks `IsModifiable` before every `ICodecAPI::SetValue`, caps AMD CBR at `100 Mbps` without `MaxBitRate`, exposes `Speed` (`33`) / `Balanced` (`66`) and optional `DPB=1`, sets `BPictureCount=0`, `LowLatencyMode=true`, 1.5× VBR peak headroom, and a 1.0 s VBV buffer, plus cached parameter-set re-injection on wraparound keyframes and automatic `MF_E_NOTACCEPTING` fault recovery.
+4. **Exact Rational Frame-Grid Pacing + Safe 5 s Idle VFR + `Trim()`**: Anchors video PTS to `(frame_idx * 10_000_000) / fps`, strictly gates `LastPresentTime == 0` skips on `capture_cursor`, reuses the last NV12 frame on 500 ms keepalives, calls `IDXGIDevice3::Trim()` on pause and 5 s+ static idle, uses a 2 ms active timeout to avoid VSync near-miss duplicates, and drops to 2 fps keepalive only after 5 continuous seconds of a 100% static screen.
+5. **Lock-Free SPSC Audio Ring + Min-Queue-Depth PLL + Rational AAC PTS**: Replaces the mutex queue with a cache-line-aligned `SpscAudioRing` (`32,768` samples), tracks per-stream `DATA_DISCONTINUITY`, runs a 24-tick (`~1.024 s`) rolling minimum-queue-depth EMA drift controller (`[1152..3120]` deadband), and computes exact rational AAC packet PTS (`0.000 ms/hr` drift).
+6. **Dedicated Hotkey Thread, Software D2D HUD & Zero-CRT Binary**: Separates global hotkeys onto a dedicated `HWND_MESSAGE` thread claiming `is_saving` and slicing `Arc<[u8]>` zero-copy directly; renders HUD toast / `● REC` pill in software Direct2D (`0.00 MB` VRAM leak); links static CRT (`+crt-static`) on Windows MSVC so clean installs run with zero `VCRUNTIME140.dll` dependency.

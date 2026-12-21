@@ -1,16 +1,19 @@
 use crate::app_detect;
 use crate::brand_icon::{self, IconState};
-use crate::config::{self, AppConfig, CaptureTargetMode, ProcessPriority};
+use crate::config::{self, AppConfig, CaptureTargetMode, HotkeyConfig, ProcessPriority};
 use crate::devices::{
     enumerate_capturable_windows, enumerate_monitors, matches_target_window, MonitorInfo,
     WindowInfo,
 };
 use crate::diag;
-use crate::engine::{LiveRecordingHandle, ReplayEngine};
+use crate::engine::{
+    compute_snapshot_duration_sec, ActivePipelineInfo, LiveRecordingHandle, ReplayEngine,
+};
 use crate::i18n::{self, ResolvedLang};
 use crate::muxer::save_snapshot_to_mp4;
 use crate::overlay::{self, LiveRecPillHandle, OverlayTone};
 use crate::region_select::{self, SelectedRegion};
+use crate::ring_buffer::ReplayRingBuffer;
 use crate::sound;
 use crate::telemetry::{SharedTelemetry, TelemetrySnapshot};
 use std::cell::RefCell;
@@ -18,6 +21,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -42,16 +46,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
     GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowTextW, IsIconic, KillTimer,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, HICON, MF_CHECKED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-    SM_CXSMICON, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY,
-    WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
+    SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, HICON,
+    HWND_MESSAGE, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXSMICON, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WM_APP, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_NULL,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 pub const DAEMON_CLASS_NAME: &str = "ReplayRS_DaemonWindowClass";
+const HOTKEY_CLASS_NAME: &str = "ReplayRS_HotkeyWindowClass";
+const WM_HOTKEY_RECONFIG: u32 = WM_APP + 1;
 pub const SETTINGS_UI_MUTEX_NAME: &str = "Local\\ReplayRS_SettingsUI_SingleInstance";
 
 pub const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -105,6 +111,386 @@ struct EngineReloadOutcome {
     finalized_live_rec: Option<(PathBuf, f64)>,
 }
 
+#[derive(Clone)]
+struct HotSaveTarget {
+    ring: Arc<Mutex<ReplayRingBuffer>>,
+    replay_duration_sec: u32,
+    output_dir: String,
+    filename_prefix: String,
+    organize_by_app: bool,
+    mp4_faststart: bool,
+    lang: ResolvedLang,
+    capture_target: CaptureTargetMode,
+    fixed_window_app_slot: Arc<Mutex<Option<String>>>,
+    pipeline_info: Arc<Mutex<ActivePipelineInfo>>,
+    codec_fallback_name: String,
+}
+
+struct HotkeyShared {
+    daemon_hwnd: usize,
+    save_hotkey_ok: AtomicBool,
+    record_hotkey_ok: AtomicBool,
+    is_saving: Arc<AtomicBool>,
+    is_reloading: Arc<AtomicBool>,
+    hotkey_cfg: Mutex<(HotkeyConfig, bool, HotkeyConfig)>,
+    save_target: Mutex<Option<HotSaveTarget>>,
+    save_mailbox: Arc<Mutex<Option<SaveOutcome>>>,
+    save_worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct HotkeyThread {
+    hwnd_raw: usize,
+    handle: Option<JoinHandle<()>>,
+}
+
+thread_local! {
+    static HK_SHARED: RefCell<Option<Arc<HotkeyShared>>> = const { RefCell::new(None) };
+}
+
+impl HotkeyThread {
+    fn start(shared: Arc<HotkeyShared>) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<usize>(1);
+        let shared_c = shared.clone();
+        let handle = thread::Builder::new()
+            .name("hotkey_listener".to_string())
+            .spawn(move || unsafe {
+                let hinstance = GetModuleHandleW(None).unwrap_or_default();
+                let cls = to_wide(HOTKEY_CLASS_NAME);
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(hotkey_wnd_proc),
+                    hInstance: hinstance.into(),
+                    lpszClassName: PCWSTR(cls.as_ptr()),
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+
+                let hwnd = match CreateWindowExW(
+                    Default::default(),
+                    PCWSTR(cls.as_ptr()),
+                    PCWSTR(to_wide("ReplayRS_Hotkeys").as_ptr()),
+                    Default::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    None,
+                    hinstance,
+                    None,
+                ) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        diag::log_error("hotkey", &format!("CreateWindowExW(HWND_MESSAGE) failed: {}", e));
+                        let _ = tx.send(0);
+                        return;
+                    }
+                };
+
+                HK_SHARED.with(|cell| *cell.borrow_mut() = Some(shared_c.clone()));
+                apply_hotkeys_on_listener(hwnd, &shared_c);
+                let _ = tx.send(hwnd.0 as usize);
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
+                let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RECORD);
+                let _ = DestroyWindow(hwnd);
+                HK_SHARED.with(|cell| {
+                    let _ = cell.borrow_mut().take();
+                });
+            })
+            .ok()?;
+
+        let hwnd_raw = rx.recv().unwrap_or(0);
+        if hwnd_raw == 0 {
+            let _ = handle.join();
+            return None;
+        }
+        Some(Self {
+            hwnd_raw,
+            handle: Some(handle),
+        })
+    }
+
+    fn reconfigure(&self) {
+        if self.hwnd_raw != 0 {
+            unsafe {
+                let _ = SendMessageW(
+                    HWND(self.hwnd_raw as *mut _),
+                    WM_HOTKEY_RECONFIG,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
+    fn clear_hotkeys(&self) {
+        if self.hwnd_raw != 0 {
+            unsafe {
+                let _ = SendMessageW(
+                    HWND(self.hwnd_raw as *mut _),
+                    WM_HOTKEY_RECONFIG,
+                    WPARAM(1),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
+    fn stop(mut self) {
+        if self.hwnd_raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(self.hwnd_raw as *mut _),
+                    WM_QUIT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+unsafe fn apply_hotkeys_on_listener(hwnd: HWND, shared: &HotkeyShared) {
+    let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
+    let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RECORD);
+    let cfg_opt = shared.hotkey_cfg.lock().ok().map(|g| g.clone());
+    let Some((save_hk, enable_rec, rec_hk)) = cfg_opt else {
+        return;
+    };
+
+    let save_ok =
+        RegisterHotKey(hwnd, HOTKEY_ID_SAVE, HOT_KEY_MODIFIERS(save_hk.modifiers_win32()), save_hk.vk_code)
+            .is_ok();
+    shared.save_hotkey_ok.store(save_ok, Ordering::Release);
+    if !save_ok {
+        diag::log_warn(
+            "hotkey",
+            &format!(
+                "Save hotkey conflict: {} could not be registered",
+                save_hk.display_string()
+            ),
+        );
+    }
+
+    if enable_rec {
+        let rec_ok =
+            RegisterHotKey(hwnd, HOTKEY_ID_RECORD, HOT_KEY_MODIFIERS(rec_hk.modifiers_win32()), rec_hk.vk_code)
+                .is_ok();
+        shared.record_hotkey_ok.store(rec_ok, Ordering::Release);
+        if !rec_ok {
+            diag::log_warn(
+                "hotkey",
+                &format!(
+                    "Record hotkey conflict: {} could not be registered",
+                    rec_hk.display_string()
+                ),
+            );
+        }
+    } else {
+        shared.record_hotkey_ok.store(true, Ordering::Release);
+    }
+}
+
+unsafe extern "system" fn hotkey_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_HOTKEY_RECONFIG => {
+            if wparam.0 == 1 {
+                let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
+                let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RECORD);
+            } else {
+                HK_SHARED.with(|cell| {
+                    if let Ok(g) = cell.try_borrow() {
+                        if let Some(ref shared) = *g {
+                            apply_hotkeys_on_listener(hwnd, shared);
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            let id = wparam.0 as i32;
+            let shared_opt = HK_SHARED.with(|cell| cell.try_borrow().ok().and_then(|g| g.clone()));
+            if let Some(shared) = shared_opt {
+                if id == HOTKEY_ID_SAVE {
+                    trigger_fast_snapshot_save(&shared);
+                } else if id == HOTKEY_ID_RECORD && shared.daemon_hwnd != 0 {
+                    let _ = PostMessageW(
+                        HWND(shared.daemon_hwnd as *mut _),
+                        WM_TOGGLE_RECORD_IPC,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Instant snapshot trigger safe to invoke directly from the dedicated hotkey thread
+/// (never blocked by Explorer shell IPC or tray context menus on the daemon UI thread).
+fn trigger_fast_snapshot_save(shared: &Arc<HotkeyShared>) {
+    let save_started = Instant::now();
+    let fg_hwnd = app_detect::capture_foreground_hwnd();
+
+    if shared.is_reloading.load(Ordering::Acquire) {
+        return;
+    }
+    if shared
+        .is_saving
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let target_opt = shared.save_target.lock().ok().and_then(|g| g.clone());
+    let Some(target) = target_opt else {
+        shared.is_saving.store(false, Ordering::Release);
+        return;
+    };
+
+    let snap_res = match target.ring.lock() {
+        Ok(rb) => rb
+            .snapshot(target.replay_duration_sec)
+            .ok_or_else(|| i18n::strings(target.lang).err_no_keyframe.to_string()),
+        Err(_) => Err("Ring buffer lock poisoned".to_string()),
+    };
+
+    let snap = match snap_res {
+        Ok(s) => s,
+        Err(msg) => {
+            if let Ok(mut mb) = shared.save_mailbox.lock() {
+                *mb = Some(SaveOutcome::Err {
+                    msg,
+                    is_manual: false,
+                });
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(shared.daemon_hwnd as *mut _),
+                    WM_SAVE_FINISHED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+            return;
+        }
+    };
+
+    let snap_ms = save_started.elapsed().as_secs_f64() * 1000.0;
+    let frame_cnt = snap.video.len();
+    diag::log_info(
+        "save",
+        &format!(
+            "Hotkey snapshot captured in {:.2}ms ({} video frames)",
+            snap_ms, frame_cnt
+        ),
+    );
+    let dur_sec = compute_snapshot_duration_sec(&snap);
+    let fixed_window_app = if target.capture_target == CaptureTargetMode::Window {
+        target
+            .fixed_window_app_slot
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    } else {
+        None
+    };
+    let active_codec = target
+        .pipeline_info
+        .lock()
+        .ok()
+        .map(|p| p.codec_label.clone())
+        .filter(|c| !c.is_empty())
+        .unwrap_or(target.codec_fallback_name);
+
+    let mailbox = shared.save_mailbox.clone();
+    let daemon_hwnd = shared.daemon_hwnd;
+    let out_dir = target.output_dir;
+    let prefix = target.filename_prefix;
+    let organize_by_app = target.organize_by_app;
+    let faststart = target.mp4_faststart;
+    let lang = target.lang;
+
+    let worker = thread::Builder::new()
+        .name("mp4_saver".to_string())
+        .spawn(move || {
+            let app_name = fixed_window_app
+                .unwrap_or_else(|| app_detect::detect_app_name_for_raw_hwnd(fg_hwnd));
+            let sub = if organize_by_app {
+                Some(app_name.as_str())
+            } else {
+                None
+            };
+            let outcome = match save_snapshot_to_mp4(
+                &snap,
+                &out_dir,
+                &prefix,
+                sub,
+                faststart,
+                lang,
+            ) {
+                Ok(path) => {
+                    let size_mb = fs::metadata(&path)
+                        .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+                        .unwrap_or(0.0);
+                    SaveOutcome::Ok {
+                        path,
+                        app_name,
+                        dur_sec,
+                        size_mb,
+                        elapsed_ms: save_started.elapsed().as_millis() as u64,
+                        codec_name: active_codec,
+                        is_manual: false,
+                    }
+                }
+                Err(msg) => SaveOutcome::Err {
+                    msg,
+                    is_manual: false,
+                },
+            };
+            if let Ok(mut mb) = mailbox.lock() {
+                *mb = Some(outcome);
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(daemon_hwnd as *mut _),
+                    WM_SAVE_FINISHED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        })
+        .ok();
+
+    if let Some(h) = worker {
+        if let Ok(mut sw) = shared.save_worker.lock() {
+            if let Some(prev) = sw.replace(h) {
+                let _ = prev.join();
+            }
+        }
+    } else {
+        shared.is_saving.store(false, Ordering::Release);
+    }
+}
+
 struct DaemonState {
     hwnd: HWND,
     wm_taskbar_created: u32,
@@ -119,11 +505,12 @@ struct DaemonState {
     tray_icon_added: bool,
     save_hotkey_ok: bool,
     record_hotkey_ok: bool,
-    is_saving: bool,
-    is_reloading: bool,
+    is_saving: Arc<AtomicBool>,
+    is_reloading: Arc<AtomicBool>,
     pending_reload: bool,
     is_selecting_region: bool,
-    save_worker: Option<JoinHandle<()>>,
+    hotkey_shared: Arc<HotkeyShared>,
+    hotkey_thread: Option<HotkeyThread>,
     reload_worker: Option<JoinHandle<()>>,
     save_mailbox: Arc<Mutex<Option<SaveOutcome>>>,
     reload_mailbox: Arc<Mutex<Option<EngineReloadOutcome>>>,
@@ -212,6 +599,7 @@ fn post_to_daemon(msg: u32) -> bool {
 
 pub fn run_daemon() {
     diag::install_panic_hook();
+    crate::rt_prio::ensure_process_power_throttling_disabled();
 
     unsafe {
         let mutex_name = to_wide("Local\\ReplayRS_Daemon_SingleInstance");
@@ -226,7 +614,11 @@ pub fn run_daemon() {
         }
         let _mutex = mutex_handle;
 
-        diag::log_info("daemon", "Starting ReplayRS daemon");
+        let elevated = crate::compat::is_current_process_elevated();
+        diag::log_info(
+            "daemon",
+            &format!("Starting ReplayRS daemon (elevated={})", elevated),
+        );
 
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
         let cls = to_wide(DAEMON_CLASS_NAME);
@@ -283,6 +675,25 @@ pub fn run_daemon() {
         config::sync_autostart_migration_if_needed(cfg.auto_start_windows);
         apply_process_priority(cfg.process_priority);
         let start_msg = i18n::strings(cfg.resolved_lang()).status_starting.to_string();
+        let is_saving = Arc::new(AtomicBool::new(false));
+        let is_reloading = Arc::new(AtomicBool::new(false));
+        let save_mailbox = Arc::new(Mutex::new(None));
+        let hotkey_shared = Arc::new(HotkeyShared {
+            daemon_hwnd: hwnd.0 as usize,
+            save_hotkey_ok: AtomicBool::new(true),
+            record_hotkey_ok: AtomicBool::new(true),
+            is_saving: is_saving.clone(),
+            is_reloading: is_reloading.clone(),
+            hotkey_cfg: Mutex::new((
+                cfg.save_hotkey.clone(),
+                cfg.enable_record_hotkey,
+                cfg.record_hotkey.clone(),
+            )),
+            save_target: Mutex::new(None),
+            save_mailbox: save_mailbox.clone(),
+            save_worker: Mutex::new(None),
+        });
+        let hotkey_thread = HotkeyThread::start(hotkey_shared.clone());
         let mut state = DaemonState {
             hwnd,
             wm_taskbar_created,
@@ -297,13 +708,14 @@ pub fn run_daemon() {
             tray_icon_added: false,
             save_hotkey_ok: true,
             record_hotkey_ok: true,
-            is_saving: false,
-            is_reloading: false,
+            is_saving,
+            is_reloading,
             pending_reload: false,
             is_selecting_region: false,
-            save_worker: None,
+            hotkey_shared,
+            hotkey_thread,
             reload_worker: None,
-            save_mailbox: Arc::new(Mutex::new(None)),
+            save_mailbox,
             reload_mailbox: Arc::new(Mutex::new(None)),
             region_mailbox: Arc::new(Mutex::new(None)),
             last_saved: String::new(),
@@ -322,6 +734,7 @@ pub fn run_daemon() {
         }
 
         start_engine_sync(&mut state);
+        sync_hotkey_save_target(&state);
         register_hotkeys(&mut state);
         sync_tray_icon(&mut state);
         publish_telemetry(&state);
@@ -349,6 +762,9 @@ unsafe fn shutdown_daemon_state() {
         if let Ok(mut guard) = s.try_borrow_mut() {
             if let Some(mut st) = guard.take() {
                 diag::log_info("daemon", "Shutting down ReplayRS daemon cleanly");
+                if let Some(ht) = st.hotkey_thread.take() {
+                    ht.stop();
+                }
                 let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_SAVE);
                 let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_RECORD);
                 remove_tray_icon(st.hwnd);
@@ -359,8 +775,10 @@ unsafe fn shutdown_daemon_state() {
                 if let Some(rec) = st.live_rec.take() {
                     let _ = rec.stop();
                 }
-                if let Some(h) = st.save_worker.take() {
-                    let _ = h.join();
+                if let Ok(mut sw) = st.hotkey_shared.save_worker.lock() {
+                    if let Some(h) = sw.take() {
+                        let _ = h.join();
+                    }
                 }
                 if let Some(h) = st.reload_worker.take() {
                     let _ = h.join();
@@ -675,7 +1093,8 @@ unsafe extern "system" fn wnd_proc(
                                 rec_hk,
                                 rec_elapsed,
                                 paused,
-                                st.is_saving || st.is_reloading,
+                                st.is_saving.load(Ordering::Acquire)
+                                    || st.is_reloading.load(Ordering::Acquire),
                                 st.is_selecting_region,
                                 has_last,
                                 st.cfg.clone(),
@@ -1020,7 +1439,7 @@ unsafe fn toggle_pause_state() {
     STATE.with(|s| {
         if let Ok(mut guard) = s.try_borrow_mut() {
             if let Some(st) = guard.as_mut() {
-                if st.live_rec.is_some() || st.is_reloading {
+                if st.live_rec.is_some() || st.is_reloading.load(Ordering::Acquire) {
                     return;
                 }
                 if let Some(ref eng) = st.engine {
@@ -1074,7 +1493,10 @@ unsafe fn handle_reload_config_ipc() {
         let Some(st) = guard.as_mut() else {
             return true;
         };
-        if st.engine.is_none() || st.is_reloading || st.cfg.requires_engine_restart(&new_cfg) {
+        if st.engine.is_none()
+            || st.is_reloading.load(Ordering::Acquire)
+            || st.cfg.requires_engine_restart(&new_cfg)
+        {
             return true;
         }
         let hotkeys_changed = st.cfg.save_hotkey != new_cfg.save_hotkey
@@ -1086,6 +1508,7 @@ unsafe fn handle_reload_config_ipc() {
             || st.cfg.exclude_from_capture != new_cfg.exclude_from_capture
             || st.cfg.monitor_index != new_cfg.monitor_index;
         st.cfg = new_cfg.clone();
+        sync_hotkey_save_target(st);
         if hotkeys_changed {
             register_hotkeys(st);
         }
@@ -1144,17 +1567,21 @@ unsafe fn begin_async_reload(explicit_cfg: Option<AppConfig>, notify_toast: Opti
             return None;
         };
         let st = guard.as_mut()?;
-        if st.is_reloading {
+        if st.is_reloading.load(Ordering::Acquire) {
             st.pending_reload = true;
             return None;
         }
         if let Some(h) = st.reload_worker.take() {
             let _ = h.join();
         }
-        st.is_reloading = true;
+        st.is_reloading.store(true, Ordering::Release);
         st.pending_reload = false;
-        let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_SAVE);
-        let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_RECORD);
+        if let Some(ref ht) = st.hotkey_thread {
+            ht.clear_hotkeys();
+        } else {
+            let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_SAVE);
+            let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_RECORD);
+        }
 
         st.cfg = explicit_cfg.unwrap_or_else(config::load_config);
         apply_process_priority(st.cfg.process_priority);
@@ -1164,6 +1591,7 @@ unsafe fn begin_async_reload(explicit_cfg: Option<AppConfig>, notify_toast: Opti
         let old_pill = st.rec_pill.take();
         let old_rec = st.live_rec.take();
         let old_eng = st.engine.take();
+        sync_hotkey_save_target(st);
         publish_telemetry(st);
         sync_tray_icon(st);
 
@@ -1235,7 +1663,7 @@ unsafe fn begin_async_reload(explicit_cfg: Option<AppConfig>, notify_toast: Opti
                     if handle.is_some() {
                         st.reload_worker = handle;
                     } else {
-                        st.is_reloading = false;
+                        st.is_reloading.store(false, Ordering::Release);
                         st.last_status_msg =
                             i18n::strings(st.cfg.resolved_lang()).err_reload_thread.to_string();
                         publish_telemetry(st);
@@ -1253,7 +1681,7 @@ unsafe fn handle_engine_ready() {
             return None;
         };
         let st = guard.as_mut()?;
-        st.is_reloading = false;
+        st.is_reloading.store(false, Ordering::Release);
         if let Some(h) = st.reload_worker.take() {
             let _ = h.join();
         }
@@ -1311,6 +1739,7 @@ unsafe fn handle_engine_ready() {
             }
         };
 
+        sync_hotkey_save_target(st);
         publish_telemetry(st);
         sync_tray_icon(st);
         res_toast
@@ -1377,7 +1806,7 @@ fn toggle_live_recording() {
             if let Some(pill) = st.rec_pill.take() {
                 pill.stop();
             }
-            st.is_saving = true;
+            st.is_saving.store(true, Ordering::Release);
             st.last_status_msg = tr.tray_busy.to_string();
             publish_telemetry(st);
             unsafe {
@@ -1397,7 +1826,7 @@ fn toggle_live_recording() {
             };
         }
 
-        if st.is_saving || st.is_reloading {
+        if st.is_saving.load(Ordering::Acquire) || st.is_reloading.load(Ordering::Acquire) {
             return RecAction::None;
         }
 
@@ -1550,12 +1979,14 @@ fn toggle_live_recording() {
             STATE.with(|s| {
                 if let Ok(mut g) = s.try_borrow_mut() {
                     if let Some(st) = g.as_mut() {
-                        if worker.is_some() {
-                            if let Some(prev) = st.save_worker.replace_if_some(worker) {
-                                let _ = prev.join();
+                        if let Some(h) = worker {
+                            if let Ok(mut sw) = st.hotkey_shared.save_worker.lock() {
+                                if let Some(prev) = sw.replace(h) {
+                                    let _ = prev.join();
+                                }
                             }
                         } else {
-                            st.is_saving = false;
+                            st.is_saving.store(false, Ordering::Release);
                         }
                     }
                 }
@@ -1592,87 +2023,13 @@ fn toggle_live_recording() {
     }
 }
 
-trait OptionReplaceExt<T> {
-    fn replace_if_some(&mut self, val: Option<T>) -> Option<T>;
-}
-impl<T> OptionReplaceExt<T> for Option<T> {
-    fn replace_if_some(&mut self, val: Option<T>) -> Option<T> {
-        match val {
-            Some(v) => self.replace(v),
-            None => None,
-        }
-    }
-}
-
 fn begin_async_save_replay() {
-    // Capture foreground HWND in <5us (zero disk/PE I/O on the hotkey thread!) and
-    // defer PE metadata lookup to the async saver worker so snapshot latency is sub-millisecond.
-    let save_started = Instant::now();
-    let fg_hwnd = app_detect::capture_foreground_hwnd();
-
-    let job = STATE.with(|s| {
-        let Ok(mut guard) = s.try_borrow_mut() else {
-            return Err(None);
-        };
-        let Some(st) = guard.as_mut() else {
-            return Err(None);
-        };
-        if st.is_saving || st.is_reloading {
-            return Err(None);
-        }
-        let lang = st.cfg.resolved_lang();
-        let tr = i18n::strings(lang);
-        let Some(ref eng) = st.engine else {
-            return Err(Some((
-                st.cfg.monitor_index,
-                st.cfg.overlay_corner,
-                st.cfg.overlay_duration_ms,
-                st.cfg.exclude_from_capture,
-                st.cfg.show_save_overlay,
-                st.cfg.play_save_sound,
-                st.cfg.save_sound_volume,
-                lang,
-                tr.err_engine_not_running.to_string(),
-            )));
-        };
-
-        let fixed_window_app = if st.cfg.capture_target == CaptureTargetMode::Window {
-            eng.target_app_name()
-        } else {
-            None
-        };
-
-        match eng.take_snapshot(lang) {
-            Ok((snapshot, dur_sec)) => {
-                st.is_saving = true;
-                st.last_status_msg = format!("{}...", tr.tray_busy);
-                publish_telemetry(st);
-                let active_codec = eng.pipeline_info().codec_label;
-                let codec_name = if active_codec.is_empty() {
-                    st.cfg.codec.short_name().to_string()
-                } else {
-                    active_codec
-                };
-                Ok((
-                    st.hwnd.0 as usize,
-                    snapshot,
-                    dur_sec,
-                    st.cfg.output_dir.clone(),
-                    st.cfg.filename_prefix.clone(),
-                    st.cfg.organize_by_app,
-                    st.cfg.mp4_faststart,
-                    lang,
-                    fixed_window_app,
-                    fg_hwnd,
-                    save_started,
-                    codec_name,
-                    st.save_mailbox.clone(),
-                ))
-            }
-            Err(e) => {
-                st.last_status_msg = format!("Save error: {}", e);
-                publish_telemetry(st);
-                Err(Some((
+    let shared_opt = STATE.with(|s| {
+        s.try_borrow().ok().and_then(|g| {
+            g.as_ref().map(|st| {
+                (
+                    st.hotkey_shared.clone(),
+                    st.engine.is_some(),
                     st.cfg.monitor_index,
                     st.cfg.overlay_corner,
                     st.cfg.overlay_duration_ms,
@@ -1680,112 +2037,36 @@ fn begin_async_save_replay() {
                     st.cfg.show_save_overlay,
                     st.cfg.play_save_sound,
                     st.cfg.save_sound_volume,
-                    lang,
-                    e,
-                )))
-            }
-        }
+                    st.cfg.resolved_lang(),
+                )
+            })
+        })
     });
-
-    match job {
-        Ok((
-            hwnd_raw,
-            snapshot,
-            dur_sec,
-            out_dir,
-            prefix,
-            organize_by_app,
-            faststart,
-            lang,
-            fixed_window_app,
-            fg_hwnd_raw,
-            started_at,
-            codec_name,
-            mailbox,
-        )) => {
-            let worker = thread::Builder::new()
-                .name("mp4_saver".to_string())
-                .spawn(move || {
-                    let app_name = fixed_window_app
-                        .unwrap_or_else(|| app_detect::detect_app_name_for_raw_hwnd(fg_hwnd_raw));
-                    let sub = if organize_by_app {
-                        Some(app_name.as_str())
-                    } else {
-                        None
-                    };
-                    let outcome = match save_snapshot_to_mp4(
-                        &snapshot,
-                        &out_dir,
-                        &prefix,
-                        sub,
-                        faststart,
-                        lang,
-                    ) {
-                        Ok(path) => {
-                            let size_mb = fs::metadata(&path)
-                                .map(|m| m.len() as f64 / (1024.0 * 1024.0))
-                                .unwrap_or(0.0);
-                            SaveOutcome::Ok {
-                                path,
-                                app_name,
-                                dur_sec,
-                                size_mb,
-                                elapsed_ms: started_at.elapsed().as_millis() as u64,
-                                codec_name,
-                                is_manual: false,
-                            }
-                        }
-                        Err(msg) => SaveOutcome::Err {
-                            msg,
-                            is_manual: false,
-                        },
-                    };
-                    if let Ok(mut mb) = mailbox.lock() {
-                        *mb = Some(outcome);
-                    }
-                    unsafe {
-                        let _ = PostMessageW(
-                            HWND(hwnd_raw as *mut _),
-                            WM_SAVE_FINISHED,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                })
-                .ok();
-            STATE.with(|s| {
-                if let Ok(mut g) = s.try_borrow_mut() {
-                    if let Some(st) = g.as_mut() {
-                        if worker.is_some() {
-                            if let Some(prev) = st.save_worker.replace_if_some(worker) {
-                                let _ = prev.join();
-                            }
-                        } else {
-                            st.is_saving = false;
-                        }
-                    }
-                }
-            });
+    let Some((shared, has_engine, mon, corner, dur_ms, exclude, show_ov, play_sound, sound_vol, lang)) =
+        shared_opt
+    else {
+        return;
+    };
+    if !has_engine {
+        let err_msg = i18n::strings(lang).err_engine_not_running.to_string();
+        if play_sound {
+            sound::play_error_chime(sound_vol);
         }
-        Err(Some((mon, corner, dur_ms, exclude, show_ov, play_sound, sound_vol, lang, err_msg))) => {
-            if play_sound {
-                sound::play_error_chime(sound_vol);
-            }
-            if show_ov {
-                overlay::show_overlay_notification(
-                    mon,
-                    corner,
-                    dur_ms,
-                    exclude,
-                    lang,
-                    OverlayTone::Error,
-                    i18n::strings(lang).ov_title_replay_failed.to_string(),
-                    err_msg,
-                );
-            }
+        if show_ov {
+            overlay::show_overlay_notification(
+                mon,
+                corner,
+                dur_ms,
+                exclude,
+                lang,
+                OverlayTone::Error,
+                i18n::strings(lang).ov_title_replay_failed.to_string(),
+                err_msg,
+            );
         }
-        Err(None) => {}
+        return;
     }
+    trigger_fast_snapshot_save(&shared);
 }
 
 unsafe fn handle_save_finished() {
@@ -1794,9 +2075,11 @@ unsafe fn handle_save_finished() {
             return None;
         };
         let st = guard.as_mut()?;
-        st.is_saving = false;
-        if let Some(h) = st.save_worker.take() {
-            let _ = h.join();
+        st.is_saving.store(false, Ordering::Release);
+        if let Ok(mut sw) = st.hotkey_shared.save_worker.lock() {
+            if let Some(h) = sw.take() {
+                let _ = h.join();
+            }
         }
         let outcome = st.save_mailbox.lock().ok()?.take()?;
 
@@ -1954,7 +2237,40 @@ fn start_engine_sync(st: &mut DaemonState) {
     }
 }
 
+fn sync_hotkey_save_target(st: &DaemonState) {
+    let target = st.engine.as_ref().map(|eng| HotSaveTarget {
+        ring: eng.ring_arc(),
+        replay_duration_sec: st.cfg.replay_duration_sec,
+        output_dir: st.cfg.output_dir.clone(),
+        filename_prefix: st.cfg.filename_prefix.clone(),
+        organize_by_app: st.cfg.organize_by_app,
+        mp4_faststart: st.cfg.mp4_faststart,
+        lang: st.cfg.resolved_lang(),
+        capture_target: st.cfg.capture_target,
+        fixed_window_app_slot: eng.target_app_arc(),
+        pipeline_info: eng.pipeline_info_arc(),
+        codec_fallback_name: st.cfg.codec.short_name().to_string(),
+    });
+    if let Ok(mut g) = st.hotkey_shared.save_target.lock() {
+        *g = target;
+    }
+}
+
 fn register_hotkeys(st: &mut DaemonState) {
+    if let Some(ref ht) = st.hotkey_thread {
+        if let Ok(mut cfg) = st.hotkey_shared.hotkey_cfg.lock() {
+            *cfg = (
+                st.cfg.save_hotkey.clone(),
+                st.cfg.enable_record_hotkey,
+                st.cfg.record_hotkey.clone(),
+            );
+        }
+        ht.reconfigure();
+        st.save_hotkey_ok = st.hotkey_shared.save_hotkey_ok.load(Ordering::Acquire);
+        st.record_hotkey_ok = st.hotkey_shared.record_hotkey_ok.load(Ordering::Acquire);
+        return;
+    }
+
     unsafe {
         let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_SAVE);
         let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_RECORD);
@@ -2122,7 +2438,7 @@ fn make_nid_and_meta(st: &DaemonState) -> (NOTIFYICONDATAW, String, isize) {
     let tip = if let Some(ref rec) = st.live_rec {
         let secs = rec.started_at.elapsed().as_secs();
         i18n::fmt_tray_tip_rec(lang, secs, &rec.app_name)
-    } else if st.is_reloading {
+    } else if st.is_reloading.load(Ordering::Acquire) {
         tr.tray_tip_applying.to_string()
     } else if paused {
         tr.tray_tip_paused.to_string()
@@ -2178,7 +2494,10 @@ fn begin_async_region_select() {
             return None;
         };
         let st = guard.as_mut()?;
-        if st.is_selecting_region || st.is_saving || st.is_reloading {
+        if st.is_selecting_region
+            || st.is_saving.load(Ordering::Acquire)
+            || st.is_reloading.load(Ordering::Acquire)
+        {
             return None;
         }
         st.is_selecting_region = true;

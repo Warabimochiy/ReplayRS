@@ -1,5 +1,5 @@
 use crate::audio::{AudioPipeline, AudioSharedState};
-use crate::capture::{CaptureError, CaptureSource, GpuCapture};
+use crate::capture::{CaptureError, CapturePoll, CaptureSource, GpuCapture};
 use crate::config::{
     AppConfig, AudioTrackMode, CaptureBackend, CaptureTargetMode, ResolutionPreset,
 };
@@ -77,6 +77,7 @@ pub struct ReplayEngine {
 
 impl ReplayEngine {
     pub fn start(cfg: AppConfig, telemetry: Option<Arc<SharedTelemetry>>) -> Result<Self, String> {
+        crate::rt_prio::ensure_process_power_throttling_disabled();
         let lang = cfg.resolved_lang();
         let monitors = enumerate_monitors();
         if monitors.is_empty() {
@@ -222,7 +223,7 @@ impl ReplayEngine {
                         let frame_dur_100ns: i64 = (10_000_000u128 / fps_u128) as i64;
                         let idle_vfr = cfg_clone.idle_vfr_power_save;
                         let gop_100ns: i64 =
-                            (cfg_clone.keyframe_interval_sec.max(2) as i64) * 10_000_000;
+                            (cfg_clone.keyframe_interval_sec.max(1) as i64) * 10_000_000;
                         let idle_grace_100ns: i64 = 50_000_000; // 5.0s full-rate grace (keeps game loading screens 100% pure CFR!)
                         let idle_keepalive_100ns: i64 = 5_000_000; // 2 fps keepalive ONLY when screen is 100% static for >=5s
                         let mut frame_idx: u64 = 0;
@@ -231,6 +232,7 @@ impl ReplayEngine {
                         let mut last_submitted_pts_100ns: i64 = -1;
                         let mut last_idle_kf_pts_100ns: i64 = -1;
                         let mut force_submit_once: bool = true;
+                        let mut trimmed_for_idle: bool = false;
                         let mut consecutive_transient_errs: u32 = 0;
                         let mut was_paused = paused_clone.load(Ordering::Relaxed);
 
@@ -286,12 +288,17 @@ impl ReplayEngine {
                             }
 
                             if paused_clone.load(Ordering::Relaxed) {
-                                was_paused = true;
+                                if !was_paused {
+                                    was_paused = true;
+                                    cap.trim_gpu_memory();
+                                    trimmed_for_idle = true;
+                                }
                                 thread::sleep(Duration::from_millis(40));
                                 continue;
                             } else if was_paused || resume_flush_clone.swap(false, Ordering::AcqRel)
                             {
                                 was_paused = false;
+                                trimmed_for_idle = false;
                                 enc.request_flush_and_keyframe();
                                 force_submit_once = true;
                                 last_idle_kf_pts_100ns = -1;
@@ -358,8 +365,9 @@ impl ReplayEngine {
                             let cap_timeout_ms = if !idle_vfr || in_grace_pre { 2 } else { 0 };
 
                             match cap.capture_nv12(cap_timeout_ms) {
-                                Ok(Some(tracked)) => {
+                                Ok(CapturePoll::Fresh(tracked)) => {
                                     consecutive_transient_errs = 0;
+                                    trimmed_for_idle = false;
 
                                     if cfg_clone.capture_target == CaptureTargetMode::Window
                                         && cfg_clone.resolution_preset == ResolutionPreset::Native
@@ -418,54 +426,65 @@ impl ReplayEngine {
                                             }
                                         }
                                     }
+
+                                    // EVERY real screen present (`Fresh`) is ALWAYS encoded at full target FPS.
+                                    last_fresh_pts_100ns = pts_100ns;
+                                    force_submit_once = false;
+                                    last_submitted_pts_100ns = pts_100ns;
+                                    let submitted = enc.submit_frame(GpuVideoFrame {
+                                        tracked,
+                                        pts_100ns,
+                                        duration_100ns: frame_dur_100ns,
+                                    });
+                                    if !submitted {
+                                        if let Ok(mut rb) = ring_clone.lock() {
+                                            rb.dropped_frames_total += 1;
+                                        }
+                                    }
+                                }
+                                Ok(CapturePoll::Unchanged) => {
                                     let in_grace = last_fresh_pts_100ns >= 0
                                         && pts_100ns.saturating_sub(last_fresh_pts_100ns)
                                             < idle_grace_100ns;
-
-                                    // EVERY real screen update (`is_fresh == true`) is ALWAYS encoded at full target FPS.
-                                    // Smart Idle VFR ONLY throttles when ZERO pixels have changed for >= 2.0 continuous seconds.
-                                    let should_submit = if tracked.is_fresh {
-                                        last_fresh_pts_100ns = pts_100ns;
-                                        true
-                                    } else if !idle_vfr
+                                    let reuse_for_cfr = !idle_vfr
                                         || force_submit_once
                                         || last_submitted_pts_100ns < 0
-                                        || in_grace
-                                    {
-                                        true
-                                    } else if pts_100ns.saturating_sub(last_submitted_pts_100ns)
-                                        >= idle_keepalive_100ns
-                                    {
-                                        if last_idle_kf_pts_100ns < 0
-                                            || pts_100ns.saturating_sub(last_idle_kf_pts_100ns)
-                                                >= gop_100ns
-                                        {
-                                            enc.request_keyframe();
-                                            last_idle_kf_pts_100ns = pts_100ns;
-                                        }
-                                        true
-                                    } else {
-                                        false
-                                    };
+                                        || in_grace;
+                                    let need_keepalive = !reuse_for_cfr
+                                        && pts_100ns.saturating_sub(last_submitted_pts_100ns)
+                                            >= idle_keepalive_100ns;
 
-                                    if should_submit {
-                                        force_submit_once = false;
-                                        last_submitted_pts_100ns = pts_100ns;
-                                        let submitted = enc.submit_frame(GpuVideoFrame {
-                                            tracked,
-                                            pts_100ns,
-                                            duration_100ns: frame_dur_100ns,
-                                        });
-                                        if !submitted {
-                                            if let Ok(mut rb) = ring_clone.lock() {
-                                                rb.dropped_frames_total += 1;
+                                    if !reuse_for_cfr && !trimmed_for_idle {
+                                        cap.trim_gpu_memory();
+                                        trimmed_for_idle = true;
+                                    }
+
+                                    if reuse_for_cfr || need_keepalive {
+                                        if let Some(tracked) = cap.reuse_last_nv12() {
+                                            if need_keepalive
+                                                && (last_idle_kf_pts_100ns < 0
+                                                    || pts_100ns
+                                                        .saturating_sub(last_idle_kf_pts_100ns)
+                                                        >= gop_100ns)
+                                            {
+                                                enc.request_keyframe();
+                                                last_idle_kf_pts_100ns = pts_100ns;
+                                            }
+                                            force_submit_once = false;
+                                            last_submitted_pts_100ns = pts_100ns;
+                                            let submitted = enc.submit_frame(GpuVideoFrame {
+                                                tracked,
+                                                pts_100ns,
+                                                duration_100ns: frame_dur_100ns,
+                                            });
+                                            if !submitted {
+                                                if let Ok(mut rb) = ring_clone.lock() {
+                                                    rb.dropped_frames_total += 1;
+                                                }
                                             }
                                         }
-                                    } else {
-                                        drop(tracked);
                                     }
                                 }
-                                Ok(None) => {}
                                 Err(CaptureError::DeviceLost(reason)) => {
                                     diag::log_warn(
                                         "engine",
@@ -677,6 +696,18 @@ impl ReplayEngine {
             .unwrap_or_default()
     }
 
+    pub fn ring_arc(&self) -> Arc<Mutex<ReplayRingBuffer>> {
+        self.ring.clone()
+    }
+
+    pub fn target_app_arc(&self) -> Arc<Mutex<Option<String>>> {
+        self.target_app_name.clone()
+    }
+
+    pub fn pipeline_info_arc(&self) -> Arc<Mutex<ActivePipelineInfo>> {
+        self.pipeline_info.clone()
+    }
+
     pub fn last_error(&self) -> Option<String> {
         self.last_error.lock().ok().and_then(|g| g.clone())
     }
@@ -727,24 +758,7 @@ impl ReplayEngine {
             .snapshot(self.cfg.replay_duration_sec)
             .ok_or_else(|| i18n::strings(lang).err_no_keyframe.to_string())?;
 
-        let dur_sec = match (snapshot.video.first(), snapshot.video.last()) {
-            (Some(f), Some(l)) => {
-                let v_end = l.pts_100ns + l.duration_100ns.max(1);
-                let a1_end = snapshot
-                    .audio_track1
-                    .last()
-                    .map(|p| p.pts_100ns + p.duration_100ns.max(1))
-                    .unwrap_or(0);
-                let a2_end = snapshot
-                    .audio_track2
-                    .last()
-                    .map(|p| p.pts_100ns + p.duration_100ns.max(1))
-                    .unwrap_or(0);
-                let max_end = v_end.max(a1_end).max(a2_end);
-                (max_end - f.pts_100ns).max(0) as f64 / 10_000_000.0
-            }
-            _ => 0.0,
-        };
+        let dur_sec = compute_snapshot_duration_sec(&snapshot);
         Ok((snapshot, dur_sec))
     }
 
@@ -823,6 +837,27 @@ impl ReplayEngine {
     }
 }
 
+pub fn compute_snapshot_duration_sec(snapshot: &ReplaySnapshot) -> f64 {
+    match (snapshot.video.first(), snapshot.video.last()) {
+        (Some(f), Some(l)) => {
+            let v_end = l.pts_100ns + l.duration_100ns.max(1);
+            let a1_end = snapshot
+                .audio_track1
+                .last()
+                .map(|p| p.pts_100ns + p.duration_100ns.max(1))
+                .unwrap_or(0);
+            let a2_end = snapshot
+                .audio_track2
+                .last()
+                .map(|p| p.pts_100ns + p.duration_100ns.max(1))
+                .unwrap_or(0);
+            let max_end = v_end.max(a1_end).max(a2_end);
+            (max_end - f.pts_100ns).max(0) as f64 / 10_000_000.0
+        }
+        _ => 0.0,
+    }
+}
+
 fn update_pipeline_info(
     slot: &Arc<Mutex<ActivePipelineInfo>>,
     cap: &CaptureSource,
@@ -863,6 +898,8 @@ fn start_encoder_for_capture(
         encoder_preference: cfg.encoder_preference,
         auto_codec_fallback: cfg.auto_codec_fallback,
         allow_software_fallback: cfg.allow_software_fallback,
+        quality_preset: cfg.encoder_quality_preset,
+        low_vram_dpb: cfg.low_vram_dpb,
         rate_control: cfg.rate_control,
         adapter_vendor: cap.adapter_vendor(),
         width: dst_w,
@@ -947,6 +984,8 @@ fn create_capture_source(
                 dst_h,
                 cfg.fps,
                 cfg.hdr_tonemap,
+                cfg.capture_cursor,
+                cfg.gpu_priority_boost,
             )?)),
             CaptureBackend::Wgc => Ok(CaptureSource::Wgc(WgcCapture::new_monitor(
                 mon.adapter_index,
@@ -957,6 +996,7 @@ fn create_capture_source(
                 cfg.fps,
                 cfg.hdr_tonemap,
                 cfg.capture_cursor,
+                cfg.gpu_priority_boost,
             )?)),
             CaptureBackend::Auto => {
                 match GpuCapture::new(
@@ -967,6 +1007,8 @@ fn create_capture_source(
                     dst_h,
                     cfg.fps,
                     cfg.hdr_tonemap,
+                    cfg.capture_cursor,
+                    cfg.gpu_priority_boost,
                 ) {
                     Ok(dxgi) => Ok(CaptureSource::Dxgi(dxgi)),
                     Err(dxgi_err) => {
@@ -986,6 +1028,7 @@ fn create_capture_source(
                             cfg.fps,
                             cfg.hdr_tonemap,
                             cfg.capture_cursor,
+                            cfg.gpu_priority_boost,
                         )
                         .map(CaptureSource::Wgc)
                         .map_err(|wgc_err| {
@@ -1007,6 +1050,7 @@ fn create_capture_source(
                 cfg.fps,
                 cfg.hdr_tonemap,
                 cfg.capture_cursor,
+                cfg.gpu_priority_boost,
             )?))
         }
     }

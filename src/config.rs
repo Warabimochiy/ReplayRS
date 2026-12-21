@@ -52,6 +52,13 @@ pub enum RateControlMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EncoderQualityPreset {
+    #[default]
+    Speed,
+    Balanced,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ProcessPriority {
     #[default]
     AboveNormal,
@@ -255,6 +262,9 @@ pub struct AppConfig {
     pub encoder_preference: EncoderPreference,
     pub auto_codec_fallback: bool,
     pub allow_software_fallback: bool,
+    pub encoder_quality_preset: EncoderQualityPreset,
+    pub low_vram_dpb: bool,
+    pub gpu_priority_boost: bool,
     pub rate_control: RateControlMode,
     pub video_bitrate_mbps: u32,
     pub keyframe_interval_sec: u32,
@@ -321,6 +331,9 @@ impl Default for AppConfig {
             encoder_preference: EncoderPreference::Auto,
             auto_codec_fallback: true,
             allow_software_fallback: true,
+            encoder_quality_preset: EncoderQualityPreset::Speed,
+            low_vram_dpb: false,
+            gpu_priority_boost: false,
             rate_control: RateControlMode::Vbr,
             video_bitrate_mbps: 25,
             keyframe_interval_sec: 2,
@@ -367,6 +380,9 @@ impl AppConfig {
             || self.encoder_preference != other.encoder_preference
             || self.auto_codec_fallback != other.auto_codec_fallback
             || self.allow_software_fallback != other.allow_software_fallback
+            || self.encoder_quality_preset != other.encoder_quality_preset
+            || self.low_vram_dpb != other.low_vram_dpb
+            || self.gpu_priority_boost != other.gpu_priority_boost
             || self.idle_vfr_power_save != other.idle_vfr_power_save
             || self.rate_control != other.rate_control
             || self.video_bitrate_mbps != other.video_bitrate_mbps
@@ -915,5 +931,28 @@ vk_code = 191
         let tmp = target.with_extension(format!("toml.tmp.{}", std::process::id()));
         assert!(!tmp.exists(), "temp file must not remain after rename");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_toml_defaults_new_v230_encoder_fields() {
+        let minimal = r#"
+fps = 60
+codec = "Hevc"
+video_bitrate_mbps = 25
+"#;
+        let cfg: AppConfig = toml::from_str(minimal).expect("deserialize legacy toml");
+        assert_eq!(cfg.encoder_quality_preset, EncoderQualityPreset::Speed);
+        assert!(!cfg.low_vram_dpb);
+        assert!(!cfg.gpu_priority_boost);
+
+        let mut changed = cfg.clone();
+        changed.encoder_quality_preset = EncoderQualityPreset::Balanced;
+        assert!(cfg.requires_engine_restart(&changed));
+        changed = cfg.clone();
+        changed.low_vram_dpb = true;
+        assert!(cfg.requires_engine_restart(&changed));
+        changed = cfg.clone();
+        changed.gpu_priority_boost = true;
+        assert!(cfg.requires_engine_restart(&changed));
     }
 }

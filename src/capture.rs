@@ -32,18 +32,26 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutput6,
-    IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
-    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice3, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
+    IDXGIOutput6, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
 
 pub fn nv12_pool_size_for_fps(fps: u32) -> usize {
     if fps > 60 {
-        16
+        7
     } else {
-        12
+        5
     }
+}
+
+/// Zero-overhead capture poll result: avoids cloning `ID3D11Texture2D` or bumping `SlotLease`
+/// atomics during static-idle frames when the encoder will not submit a keepalive.
+pub enum CapturePoll {
+    Fresh(TrackedNv12Frame),
+    Unchanged,
 }
 
 /// Lease tracking an active reader (async HW MFT sample) on a GPU NV12 pool texture.
@@ -73,9 +81,6 @@ impl Drop for SlotLease {
 pub struct TrackedNv12Frame {
     pub texture: ID3D11Texture2D,
     pub lease: SlotLease,
-    /// True whenever the capture source presented a new frame (`LastPresentTime != 0` or WGC frame);
-    /// false ONLY when no pixels changed at all (DXGI timeout / cursor-only metadata / WGC static).
-    pub is_fresh: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -221,10 +226,24 @@ impl CaptureSource {
         }
     }
 
-    pub fn capture_nv12(&mut self, timeout_ms: u32) -> Result<Option<TrackedNv12Frame>, CaptureError> {
+    pub fn capture_nv12(&mut self, timeout_ms: u32) -> Result<CapturePoll, CaptureError> {
         match self {
             CaptureSource::Dxgi(c) => c.capture_nv12(timeout_ms),
             CaptureSource::Wgc(c) => c.capture_nv12(),
+        }
+    }
+
+    pub fn reuse_last_nv12(&self) -> Option<TrackedNv12Frame> {
+        match self {
+            CaptureSource::Dxgi(c) => c.last_nv12_texture(),
+            CaptureSource::Wgc(c) => c.last_nv12_texture(),
+        }
+    }
+
+    pub fn trim_gpu_memory(&self) {
+        match self {
+            CaptureSource::Dxgi(c) => c.trim_gpu_memory(),
+            CaptureSource::Wgc(c) => c.trim_gpu_memory(),
         }
     }
 
@@ -254,6 +273,7 @@ pub struct GpuCapture {
     pub dst_height: u32,
     fps: u32,
     hdr_tonemap: bool,
+    capture_cursor: bool,
     vp_max_in_w: u32,
     vp_max_in_h: u32,
     crop_rect: Option<RECT>,
@@ -290,6 +310,8 @@ impl GpuCapture {
         dst_height: u32,
         fps: u32,
         hdr_tonemap: bool,
+        capture_cursor: bool,
+        gpu_priority_boost: bool,
     ) -> Result<Self, String> {
         unsafe {
             let factory: IDXGIFactory1 =
@@ -358,7 +380,9 @@ impl GpuCapture {
                 .cast()
                 .map_err(|e| format!("Cast ID3D11Multithread: {}", e))?;
             let _ = mt.SetMultithreadProtected(true);
-            let _ = crate::rt_prio::try_boost_gpu_thread_priority(&device);
+            if gpu_priority_boost {
+                let _ = crate::rt_prio::try_boost_gpu_thread_priority(&device);
+            }
 
             let mut reset_token = 0u32;
             let mut dxgi_manager = None;
@@ -433,6 +457,7 @@ impl GpuCapture {
                 dst_height,
                 fps,
                 hdr_tonemap,
+                capture_cursor,
                 vp_max_in_w: src_width,
                 vp_max_in_h: src_height,
                 crop_rect,
@@ -549,11 +574,12 @@ impl GpuCapture {
         None
     }
 
-    /// Acquire a desktop frame (or reuse last GPU NV12 texture if screen is completely static).
-    pub fn capture_nv12(&mut self, timeout_ms: u32) -> Result<Option<TrackedNv12Frame>, CaptureError> {
+    /// Acquire a desktop frame, or return `CapturePoll::Unchanged` with zero texture clone / blit
+    /// when no new pixels were presented.
+    pub fn capture_nv12(&mut self, timeout_ms: u32) -> Result<CapturePoll, CaptureError> {
         if self.duplication.is_none() {
             if self.last_dup_retry.elapsed() < Duration::from_millis(250) {
-                return Ok(self.last_nv12_texture());
+                return Ok(CapturePoll::Unchanged);
             }
             self.last_dup_retry = Instant::now();
             if let Err(e) = self.ensure_duplication() {
@@ -563,7 +589,7 @@ impl GpuCapture {
                         e
                     )));
                 }
-                return Ok(self.last_nv12_texture());
+                return Ok(CapturePoll::Unchanged);
             }
         }
 
@@ -571,18 +597,22 @@ impl GpuCapture {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut desktop_res: Option<IDXGIResource> = None;
 
+            let is_non_pixel_update = |fi: &DXGI_OUTDUPL_FRAME_INFO| -> bool {
+                if self.capture_cursor {
+                    fi.LastPresentTime == 0 && fi.AccumulatedFrames == 0
+                } else {
+                    fi.LastPresentTime == 0
+                }
+            };
+
             // Borrow `duplication` directly without COM clone (AddRef/Release) on every 60Hz tick.
-            // If the first acquire is a cursor-only metadata update, release it immediately and
+            // If the first acquire is a cursor-only / non-present update, release it immediately and
             // perform one non-blocking AcquireNextFrame(0) so an already-queued real game present
             // is never delayed by a frame during fast mouse movement!
             let acquire_res = {
                 let dup = self.duplication.as_ref().unwrap();
                 let r = dup.AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res);
-                if r.is_ok()
-                    && frame_info.LastPresentTime == 0
-                    && frame_info.AccumulatedFrames == 0
-                    && self.has_valid_frame
-                {
+                if r.is_ok() && is_non_pixel_update(&frame_info) && self.has_valid_frame {
                     desktop_res = None;
                     let _ = dup.ReleaseFrame();
                     frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -597,14 +627,11 @@ impl GpuCapture {
                     let dup_ref = self.duplication.as_ref().unwrap();
                     let frame_guard = DxgiFrameGuard { dup: dup_ref };
 
-                    // Skip GPU CopyResource + VideoProcessorBlt ONLY on cursor-only metadata updates
-                    // (zero desktop pixels changed). Every real present is ALWAYS captured at full FPS!
-                    if frame_info.LastPresentTime == 0
-                        && frame_info.AccumulatedFrames == 0
-                        && self.has_valid_frame
-                    {
+                    // Skip GPU CopyResource + VideoProcessorBlt on non-pixel updates
+                    // (strictly gated on `capture_cursor`). Every real present is ALWAYS captured at full FPS!
+                    if is_non_pixel_update(&frame_info) && self.has_valid_frame {
                         drop(frame_guard);
-                        return Ok(self.last_nv12_texture());
+                        return Ok(CapturePoll::Unchanged);
                     }
 
                     let acquired_tex: ID3D11Texture2D = desktop_res
@@ -702,7 +729,7 @@ impl GpuCapture {
 
                     // Pick an NV12 pool texture that is NOT currently being read by the async HW MFT
                     let Some(idx) = self.select_free_pool_slot() else {
-                        return Ok(self.last_nv12_texture());
+                        return Ok(CapturePoll::Unchanged);
                     };
 
                     let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
@@ -743,18 +770,17 @@ impl GpuCapture {
                     self.last_valid_idx = idx;
                     self.has_valid_frame = true;
 
-                    Ok(Some(TrackedNv12Frame {
+                    Ok(CapturePoll::Fresh(TrackedNv12Frame {
                         texture: self.nv12_pool[idx].clone(),
                         lease: SlotLease::acquire(&self.nv12_readers[idx]),
-                        is_fresh: true,
                     }))
                 }
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(self.last_nv12_texture()),
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(CapturePoll::Unchanged),
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST || e.code() == E_ACCESSDENIED => {
                     self.duplication = None;
                     self.last_dup_retry = Instant::now();
                     let _ = self.ensure_duplication();
-                    Ok(self.last_nv12_texture())
+                    Ok(CapturePoll::Unchanged)
                 }
                 Err(e)
                     if e.code() == DXGI_ERROR_DEVICE_REMOVED
@@ -777,7 +803,7 @@ impl GpuCapture {
         }
     }
 
-    fn last_nv12_texture(&self) -> Option<TrackedNv12Frame> {
+    pub fn last_nv12_texture(&self) -> Option<TrackedNv12Frame> {
         if !self.has_valid_frame {
             return None;
         }
@@ -785,8 +811,15 @@ impl GpuCapture {
         Some(TrackedNv12Frame {
             texture: self.nv12_pool[idx].clone(),
             lease: SlotLease::acquire(&self.nv12_readers[idx]),
-            is_fresh: false,
         })
+    }
+
+    pub fn trim_gpu_memory(&self) {
+        unsafe {
+            if let Ok(dxgi3) = self.device.cast::<IDXGIDevice3>() {
+                dxgi3.Trim();
+            }
+        }
     }
 }
 
