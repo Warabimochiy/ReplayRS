@@ -29,10 +29,10 @@ DXGI OutputDuplication / WGC FramePool
   │ (GPU Texture: BGRA8 / HDR scRGB fp16 / 10-bit PQ)
   ▼
 D3D11 VideoProcessor (GPU-side crop, aspect-fit scale, AutoProcessing=false, HDR→SDR BT.709 Studio NV12)
-  │ Writes into minimized adaptive NV12 GPU Pool (5 slots @ <=60fps, 7 slots @ >60fps)
-  │ Acquires `SlotLease` (Arc<AtomicU32> active-reader count)
+  │ Writes into compact adaptive NV12 GPU Pool (6 slots @ <=60fps, 8 slots @ >60fps)
+  │ Acquires `SlotLease` (Arc<AtomicU32> active-reader count; checks before CopyResource)
   ▼
-HardwareVideoEncoder Worker Thread (`video_enc`, queue 4/6, MMCSS `Capture` + opt-in +1 GPU Priority)
+HardwareVideoEncoder Worker Thread (`video_enc`, queue 3/5, MMCSS `Capture` + opt-in +1 GPU Priority)
   │ Wraps GPU surface via `MFCreateDXGISurfaceBuffer` + `MFCreateTrackedSample`
   │ Registers lock-free `TrackedSlotReleaser` (`IMFAsyncCallback`)
   ▼
@@ -69,7 +69,7 @@ ReplayRingBuffer (`Arc<[u8]>`)
 ## 4. Audio Pipeline (`src/audio.rs`)
 
 - **Event-Driven WASAPI + MMCSS `Pro Audio`**: System loopback (`AUDCLNT_STREAMFLAGS_LOOPBACK`) and microphone capture run in dedicated `Pro Audio` MMCSS threads synchronized with Win32 events + high-res timers.
-- **Lock-Free SPSC Ring, AAC-Aligned Chunking & Min-Queue-Depth Drift PLL**: Transfers PCM samples between capture and encoder through a zero-dependency cache-line-aligned `SpscAudioRing` (`32,768` samples = `341.3 ms`), logs per-stream `DATA_DISCONTINUITY` counts (`AtomicU32`), processes `2048` stereo frames (`42.667 ms` @ 48 kHz = exact `2×` AAC-LC 1024-frame blocks) via a 24-tick (`~1.024 s`) rolling minimum-queue-depth EMA drift controller (`[1152..3120]` deadband, gentle `±1` micro-resampling outside), and assigns exact rational AAC packet timestamps (`rational_aac_packet_timing`, `0.000 ms/hr` drift).
+- **Lock-Free SPSC Ring, AAC-Aligned Chunking & Min-Queue-Depth Drift PLL**: Transfers PCM samples between capture and encoder through a zero-dependency, alias-free (`NonNull<i16>`) cache-line-aligned `SpscAudioRing` (`32,768` samples = `341.3 ms`), logs per-stream `DATA_DISCONTINUITY` counts (`AtomicU32`), processes `2048` stereo frames (`42.667 ms` @ 48 kHz = exact `2×` AAC-LC 1024-frame blocks) via an offset-compensated `22 ms` (`1056`-frame) target cushion and 24-tick (`~1.024 s`) rolling minimum-queue-depth EMA drift controller (`[528..1536]` = `[11..32 ms]` deadband, gentle `±1` micro-resampling outside), and assigns exact rational AAC packet timestamps (`rational_aac_packet_timing`, `0.000 ms/hr` drift) with automatic MFT flush & `AacPtsClock` re-anchoring on `>250 ms` timeline jumps.
 - **Hot-Switching**: `EndpointChangeNotifier` (`IMMNotificationClient`) listens for `OnDefaultDeviceChanged`, `OnDeviceRemoved`, and `OnDeviceStateChanged` to reopen streams automatically when the user switches headphones/speakers.
 - **3-Tier Format Negotiation**:
   1. Event-driven WASAPI with `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | SRC_DEFAULT_QUALITY` (48 kHz stereo PCM16).

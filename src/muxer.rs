@@ -252,18 +252,9 @@ unsafe fn write_mp4_passthrough(snapshot: &ReplaySnapshot, out_path: &Path) -> R
     let mut audio1_stream_idx: Option<u32> = None;
     let mut audio2_stream_idx: Option<u32> = None;
 
-    // Add Audio Track 2 (Mic) BEFORE Track 1 (System/Game) to counter MF MP4 Sink's reverse track ordering
-    if !snapshot.audio_track2.is_empty() {
-        let atype = build_aac_media_type(meta.audio_bitrate_bps, &meta.audio_user_data)?;
-        let idx = writer
-            .AddStream(&atype)
-            .map_err(|e| format!("SinkWriter AddStream(audio2): {}", e))?;
-        writer
-            .SetInputMediaType(idx, &atype, None)
-            .map_err(|e| format!("SinkWriter SetInputMediaType(audio2): {}", e))?;
-        audio2_stream_idx = Some(idx);
-    }
-
+    // Standard ISO/IEC 14496-12 & FFmpeg/OBS order: add Audio Track 1 (System/Game) BEFORE
+    // Track 2 (Mic) so VLC, FFmpeg, Discord, Chrome, Premiere, and DaVinci Resolve all select
+    // System/Game audio as default stream 0:a:0.
     if !snapshot.audio_track1.is_empty() {
         let atype = build_aac_media_type(meta.audio_bitrate_bps, &meta.audio_user_data)?;
         let idx = writer
@@ -273,6 +264,17 @@ unsafe fn write_mp4_passthrough(snapshot: &ReplaySnapshot, out_path: &Path) -> R
             .SetInputMediaType(idx, &atype, None)
             .map_err(|e| format!("SinkWriter SetInputMediaType(audio1): {}", e))?;
         audio1_stream_idx = Some(idx);
+    }
+
+    if !snapshot.audio_track2.is_empty() {
+        let atype = build_aac_media_type(meta.audio_bitrate_bps, &meta.audio_user_data)?;
+        let idx = writer
+            .AddStream(&atype)
+            .map_err(|e| format!("SinkWriter AddStream(audio2): {}", e))?;
+        writer
+            .SetInputMediaType(idx, &atype, None)
+            .map_err(|e| format!("SinkWriter SetInputMediaType(audio2): {}", e))?;
+        audio2_stream_idx = Some(idx);
     }
 
     writer
@@ -585,16 +587,7 @@ unsafe fn stream_live_packets_to_mp4(
     let mut audio1_idx: Option<u32> = None;
     let mut audio2_idx: Option<u32> = None;
     let audio_ready = !meta.audio_user_data.is_empty();
-    if meta.audio_tracks >= 2 && audio_ready {
-        let atype = build_aac_media_type(meta.audio_bitrate_bps, &meta.audio_user_data)?;
-        let idx = writer
-            .AddStream(&atype)
-            .map_err(|e| format!("AddStream(a2): {e}"))?;
-        writer
-            .SetInputMediaType(idx, &atype, None)
-            .map_err(|e| format!("SetInputMediaType(a2): {e}"))?;
-        audio2_idx = Some(idx);
-    }
+    // Standard ISO/IEC 14496-12 & FFmpeg/OBS order: Track 1 (System/Game) before Track 2 (Mic).
     if meta.audio_tracks >= 1 && audio_ready {
         let atype = build_aac_media_type(meta.audio_bitrate_bps, &meta.audio_user_data)?;
         let idx = writer
@@ -604,6 +597,16 @@ unsafe fn stream_live_packets_to_mp4(
             .SetInputMediaType(idx, &atype, None)
             .map_err(|e| format!("SetInputMediaType(a1): {e}"))?;
         audio1_idx = Some(idx);
+    }
+    if meta.audio_tracks >= 2 && audio_ready {
+        let atype = build_aac_media_type(meta.audio_bitrate_bps, &meta.audio_user_data)?;
+        let idx = writer
+            .AddStream(&atype)
+            .map_err(|e| format!("AddStream(a2): {e}"))?;
+        writer
+            .SetInputMediaType(idx, &atype, None)
+            .map_err(|e| format!("SetInputMediaType(a2): {e}"))?;
+        audio2_idx = Some(idx);
     }
 
     writer

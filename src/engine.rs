@@ -442,6 +442,14 @@ impl ReplayEngine {
                                         }
                                     }
                                 }
+                                Ok(CapturePoll::PoolExhausted) => {
+                                    // All NV12 pool slots are leased by the async HW encoder: count
+                                    // the dropped present accurately without duplicating an old frame.
+                                    consecutive_transient_errs = 0;
+                                    if let Ok(mut rb) = ring_clone.lock() {
+                                        rb.dropped_frames_total += 1;
+                                    }
+                                }
                                 Ok(CapturePoll::Unchanged) => {
                                     let in_grace = last_fresh_pts_100ns >= 0
                                         && pts_100ns.saturating_sub(last_fresh_pts_100ns)

@@ -41,17 +41,19 @@ use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGID
 
 pub fn nv12_pool_size_for_fps(fps: u32) -> usize {
     if fps > 60 {
-        7
+        8
     } else {
-        5
+        6
     }
 }
 
 /// Zero-overhead capture poll result: avoids cloning `ID3D11Texture2D` or bumping `SlotLease`
-/// atomics during static-idle frames when the encoder will not submit a keepalive.
+/// atomics during static-idle frames when the encoder will not submit a keepalive, and reports
+/// `PoolExhausted` explicitly so dropped frames are counted without a wasted GPU `CopyResource`.
 pub enum CapturePoll {
     Fresh(TrackedNv12Frame),
     Unchanged,
+    PoolExhausted,
 }
 
 /// Lease tracking an active reader (async HW MFT sample) on a GPU NV12 pool texture.
@@ -562,12 +564,11 @@ impl GpuCapture {
         Ok(())
     }
 
-    fn select_free_pool_slot(&mut self) -> Option<usize> {
+    fn find_free_pool_slot(&self) -> Option<usize> {
         let n = self.nv12_pool.len();
         for offset in 0..n {
             let idx = (self.pool_cursor + offset) % n;
             if self.nv12_readers[idx].load(Ordering::Acquire) == 0 {
-                self.pool_cursor = (idx + 1) % n;
                 return Some(idx);
             }
         }
@@ -633,6 +634,13 @@ impl GpuCapture {
                         drop(frame_guard);
                         return Ok(CapturePoll::Unchanged);
                     }
+
+                    // Verify an NV12 pool texture is free BEFORE doing any GPU CopyResource so
+                    // backpressure never wastes GPU bandwidth or hides a dropped frame as Unchanged.
+                    let Some(idx) = self.find_free_pool_slot() else {
+                        drop(frame_guard);
+                        return Ok(CapturePoll::PoolExhausted);
+                    };
 
                     let acquired_tex: ID3D11Texture2D = desktop_res
                         .ok_or_else(|| CaptureError::Transient("AcquireNextFrame null resource".into()))?
@@ -727,10 +735,7 @@ impl GpuCapture {
                         drop(frame_guard);
                     }
 
-                    // Pick an NV12 pool texture that is NOT currently being read by the async HW MFT
-                    let Some(idx) = self.select_free_pool_slot() else {
-                        return Ok(CapturePoll::Unchanged);
-                    };
+                    self.pool_cursor = (idx + 1) % self.nv12_pool.len();
 
                     let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                         Enable: true.into(),

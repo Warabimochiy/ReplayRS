@@ -641,12 +641,11 @@ impl WgcCapture {
         Ok(())
     }
 
-    fn select_free_pool_slot(&mut self) -> Option<usize> {
+    fn find_free_pool_slot(&self) -> Option<usize> {
         let n = self.nv12_pool.len();
         for offset in 0..n {
             let idx = (self.pool_cursor + offset) % n;
             if self.nv12_readers[idx].load(Ordering::Acquire) == 0 {
-                self.pool_cursor = (idx + 1) % n;
                 return Some(idx);
             }
         }
@@ -780,6 +779,13 @@ impl WgcCapture {
         };
         self.needs_restore_check = false;
         self.last_wgc_frame_at = Instant::now();
+
+        // Check NV12 pool slot availability BEFORE GPU CopyResource so backpressure never
+        // wastes GPU bandwidth or hides a real dropped frame as CapturePoll::Unchanged.
+        let Some(idx) = self.find_free_pool_slot() else {
+            drop(frame_guard);
+            return Ok(CapturePoll::PoolExhausted);
+        };
 
         let content_size = frame_guard.get().ContentSize().unwrap_or(self.pool_size);
         let surface = match frame_guard.get().Surface() {
@@ -918,9 +924,7 @@ impl WgcCapture {
                 }
             }
 
-            let Some(idx) = self.select_free_pool_slot() else {
-                return Ok(CapturePoll::Unchanged);
-            };
+            self.pool_cursor = (idx + 1) % self.nv12_pool.len();
 
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),

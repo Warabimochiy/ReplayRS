@@ -2,7 +2,7 @@ use crate::config::{AppConfig, AudioTrackMode};
 use crate::diag;
 use crate::ring_buffer::{EncodedAudioPacket, ReplayRingBuffer};
 use crate::telemetry::SharedTelemetry;
-use std::cell::UnsafeCell;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -61,21 +61,35 @@ struct CachePaddedAtomic(AtomicUsize);
 
 /// Zero-dependency, cache-line-aligned lock-free Single-Producer Single-Consumer ring buffer
 /// for interleaved stereo `i16` PCM samples (eliminates mutex contention between WASAPI and AAC threads).
+/// Uses a raw heap allocation (`NonNull<i16>`) so producer and consumer never form overlapping
+/// `&[i16]` / `&mut [i16]` slice references across the shared ring buffer.
 struct SpscAudioRing {
     head: CachePaddedAtomic,
     tail: CachePaddedAtomic,
-    buf: UnsafeCell<Box<[i16]>>,
+    ptr: NonNull<i16>,
 }
 
 unsafe impl Send for SpscAudioRing {}
 unsafe impl Sync for SpscAudioRing {}
 
+impl Drop for SpscAudioRing {
+    fn drop(&mut self) {
+        unsafe {
+            let slice_ptr = std::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), SPSC_CAP);
+            drop(Box::from_raw(slice_ptr));
+        }
+    }
+}
+
 impl SpscAudioRing {
     fn new() -> Self {
+        let boxed = vec![0i16; SPSC_CAP].into_boxed_slice();
+        let raw = Box::into_raw(boxed) as *mut i16;
+        let ptr = NonNull::new(raw).expect("non-null SPSC audio ring allocation");
         Self {
             head: CachePaddedAtomic(AtomicUsize::new(0)),
             tail: CachePaddedAtomic(AtomicUsize::new(0)),
-            buf: UnsafeCell::new(vec![0i16; SPSC_CAP].into_boxed_slice()),
+            ptr,
         }
     }
 
@@ -104,10 +118,10 @@ impl SpscAudioRing {
         let first = (SPSC_CAP - idx).min(to_write);
         let second = to_write - first;
         unsafe {
-            let ptr = (*self.buf.get()).as_mut_ptr();
-            std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.add(idx), first);
+            let base = self.ptr.as_ptr();
+            std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(idx), first);
             if second > 0 {
-                std::ptr::copy_nonoverlapping(src.as_ptr().add(first), ptr, second);
+                std::ptr::copy_nonoverlapping(src.as_ptr().add(first), base, second);
             }
         }
         self.tail.0.store(t.wrapping_add(to_write), Ordering::Release);
@@ -132,10 +146,10 @@ impl SpscAudioRing {
         let first = (SPSC_CAP - idx).min(to_write);
         let second = to_write - first;
         unsafe {
-            let slice = &mut *self.buf.get();
-            slice[idx..idx + first].fill(0);
+            let base = self.ptr.as_ptr();
+            std::ptr::write_bytes(base.add(idx), 0, first);
             if second > 0 {
-                slice[..second].fill(0);
+                std::ptr::write_bytes(base, 0, second);
             }
         }
         self.tail.0.store(t.wrapping_add(to_write), Ordering::Release);
@@ -160,10 +174,10 @@ impl SpscAudioRing {
         let first = (SPSC_CAP - idx).min(to_read);
         let second = to_read - first;
         unsafe {
-            let ptr = (*self.buf.get()).as_ptr();
-            std::ptr::copy_nonoverlapping(ptr.add(idx), dst.as_mut_ptr(), first);
+            let base = self.ptr.as_ptr() as *const i16;
+            std::ptr::copy_nonoverlapping(base.add(idx), dst.as_mut_ptr(), first);
             if second > 0 {
-                std::ptr::copy_nonoverlapping(ptr, dst.as_mut_ptr().add(first), second);
+                std::ptr::copy_nonoverlapping(base, dst.as_mut_ptr().add(first), second);
             }
         }
         self.head.0.store(h.wrapping_add(to_read), Ordering::Release);
@@ -1102,14 +1116,68 @@ pub(crate) fn rational_aac_packet_timing(base_pts_100ns: i64, frame_idx: u64) ->
     )
 }
 
+/// Rational AAC output PTS clock: keeps exact 0.000 ms/hr drift across continuous encoding
+/// while re-anchoring cleanly on explicit flush or >250ms input timeline discontinuities.
+#[derive(Debug, Default, Clone, Copy)]
+struct AacPtsClock {
+    stream_base_pts_100ns: Option<i64>,
+    emitted_frames: u64,
+    expected_next_in_pts_100ns: Option<i64>,
+}
+
+impl AacPtsClock {
+    fn reset(&mut self) {
+        self.stream_base_pts_100ns = None;
+        self.emitted_frames = 0;
+        self.expected_next_in_pts_100ns = None;
+    }
+
+    /// Returns `true` if `pts_100ns` jumped by >250ms relative to the prior input chunk
+    /// (caller should flush the MFT before feeding the new discontinuous chunk).
+    fn note_input(&mut self, pts_100ns: i64, dur_100ns: i64) -> bool {
+        let mut jumped = false;
+        if let Some(exp) = self.expected_next_in_pts_100ns {
+            if (pts_100ns - exp).abs() > 2_500_000 {
+                self.stream_base_pts_100ns = Some(pts_100ns);
+                self.emitted_frames = 0;
+                jumped = true;
+            }
+        }
+        if self.stream_base_pts_100ns.is_none() {
+            self.stream_base_pts_100ns = Some(pts_100ns);
+        }
+        self.expected_next_in_pts_100ns = Some(pts_100ns.saturating_add(dur_100ns.max(1)));
+        jumped
+    }
+
+    fn next_packet_timing(&mut self, fallback_pts_100ns: i64) -> (i64, i64) {
+        let base = self.stream_base_pts_100ns.unwrap_or(fallback_pts_100ns);
+        let timing = rational_aac_packet_timing(base, self.emitted_frames);
+        self.emitted_frames += 1;
+        timing
+    }
+}
+
+/// Compute the wall-clock wake time (in active nanoseconds from epoch) for `tick_idx`.
+/// Adds `TARGET_BUFFER_NS` so the oldest `CHUNK_FRAMES` in `SpscAudioRing` at wake time
+/// correspond directly to `[tick_idx * CHUNK_FRAMES .. (tick_idx + 1) * CHUNK_FRAMES]`
+/// (~0 ms A/V offset, priming on tick 0 without an initial 42.67 ms silence shift).
+#[inline]
+fn audio_tick_target_ns(tick_idx: u64) -> u64 {
+    let total_frames = (tick_idx + 1) as u128 * (CHUNK_FRAMES as u128) + (TARGET_BUFFER_FRAMES as u128);
+    let sr = AUDIO_SAMPLE_RATE as u128;
+    // Ceiling division guarantees at least `CHUNK_FRAMES + TARGET_BUFFER_FRAMES` have elapsed
+    // at wake time without sub-nanosecond truncation causing a 1-frame priming miss on tick 0.
+    ((total_frames * 1_000_000_000u128 + (sr - 1)) / sr) as u64
+}
+
 struct AacEncoder {
     mft: IMFTransform,
     in_sample: windows::Win32::Media::MediaFoundation::IMFSample,
     in_buf: windows::Win32::Media::MediaFoundation::IMFMediaBuffer,
     out_sample: Option<windows::Win32::Media::MediaFoundation::IMFSample>,
     provides_samples: bool,
-    stream_base_pts_100ns: Option<i64>,
-    emitted_frames: u64,
+    pts_clock: AacPtsClock,
     pub user_data: Vec<u8>,
 }
 
@@ -1209,15 +1277,13 @@ impl AacEncoder {
             in_buf,
             out_sample,
             provides_samples,
-            stream_base_pts_100ns: None,
-            emitted_frames: 0,
+            pts_clock: AacPtsClock::default(),
             user_data,
         })
     }
 
     unsafe fn flush(&mut self) {
-        self.stream_base_pts_100ns = None;
-        self.emitted_frames = 0;
+        self.pts_clock.reset();
         let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     }
@@ -1230,8 +1296,9 @@ impl AacEncoder {
         out_packets: &mut Vec<EncodedAudioPacket>,
     ) {
         out_packets.clear();
-        if self.stream_base_pts_100ns.is_none() {
-            self.stream_base_pts_100ns = Some(pts_100ns);
+        if self.pts_clock.note_input(pts_100ns, dur_100ns) {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         }
         let byte_len = (pcm.len() * 2) as u32;
         let mut ptr = std::ptr::null_mut();
@@ -1287,10 +1354,8 @@ impl AacEncoder {
                                 if !p.is_null() && clen > 0 {
                                     let bytes: Arc<[u8]> =
                                         Arc::from(std::slice::from_raw_parts(p, clen as usize));
-                                    let base = self.stream_base_pts_100ns.unwrap_or(pts_100ns);
                                     let (out_pts, out_dur) =
-                                        rational_aac_packet_timing(base, self.emitted_frames);
-                                    self.emitted_frames += 1;
+                                        self.pts_clock.next_packet_timing(pts_100ns);
                                     out_packets.push(EncodedAudioPacket {
                                         data: bytes,
                                         pts_100ns: out_pts,
@@ -1453,12 +1518,30 @@ fn run_audio_clock_and_encode(
             }
 
             let p_ns = paused_accum_ns.load(Ordering::Acquire);
-            let target_ns = (((tick_idx + 1) as u128 * cf as u128 * 1_000_000_000u128) / sr as u128) as u64;
+            let target_ns = audio_tick_target_ns(tick_idx);
             let active_now_ns = (Instant::now().duration_since(epoch).as_nanos() as u64)
                 .saturating_sub(p_ns);
 
-            if target_ns > active_now_ns + 250_000_000 {
+            if target_ns > active_now_ns + 250_000_000 || active_now_ns > target_ns + 250_000_000 {
+                // Clock jump (>250ms, e.g., system stall or sleep/wake): flush AAC encoders so
+                // rational PTS re-anchors to the new timeline instead of sticking to the old base.
+                sys_state.reset();
+                mic_state.reset();
+                sys_buf.clear_consumer();
+                mic_buf.clear_consumer();
+                enc1.flush();
+                if let Some(ref mut e2) = enc2 {
+                    e2.flush();
+                }
                 tick_idx = ((active_now_ns as u128 * sr as u128) / (1_000_000_000u128 * cf as u128)) as u64;
+                diag::log_warn(
+                    "audio",
+                    &format!(
+                        "Audio clock resynced after >250ms jump (new tick_idx={})",
+                        tick_idx
+                    ),
+                );
+                continue;
             } else if target_ns > active_now_ns {
                 let wait_ns = (target_ns - active_now_ns).min(120_000_000);
                 if let Some(ht) = htimer {
@@ -1471,8 +1554,6 @@ fn run_audio_clock_and_encode(
                 } else {
                     thread::sleep(Duration::from_nanos(wait_ns));
                 }
-            } else if active_now_ns - target_ns > 250_000_000 {
-                tick_idx = ((active_now_ns as u128 * sr as u128) / (1_000_000_000u128 * cf as u128)) as u64;
             }
 
             if stop.load(Ordering::Relaxed) || paused.load(Ordering::Relaxed) {
@@ -1685,14 +1766,15 @@ fn run_audio_clock_and_encode(
 // cleared `primed = false`, forcing the next tick to output 42.67ms of pure dead silence every
 // ~23-90 seconds (audible periodic skips).
 //
-// Now we maintain a ~40ms target cushion and apply inaudible ±1..4 stereo-frame linear
-// micro-stretching/compression whenever the smoothed buffer depth drifts outside [24ms..65ms].
+// Now we maintain a compact ~22ms target cushion (offset-compensated in `audio_tick_target_ns`
+// for ~0ms A/V sync) and apply inaudible ±1..4 stereo-frame linear micro-stretching/compression
+// whenever the smoothed buffer depth drifts outside [11ms..32ms].
 // Inside the healthy deadband, the zero-float direct slice copy fast path is preserved.
-const TARGET_BUFFER_FRAMES: usize = 1920; // 40ms @ 48kHz
+const TARGET_BUFFER_FRAMES: usize = 1056; // 22ms @ 48kHz
 const INITIAL_PRIME_CUSHION_SAMPLES: usize = TARGET_BUFFER_FRAMES * (AUDIO_CHANNELS as usize);
 const REPRIME_CUSHION_SAMPLES: usize = 960 * (AUDIO_CHANNELS as usize); // 20ms quick resume after true silence
-const LOW_DRIFT_FRAMES: f32 = 1152.0; // 24ms
-const HIGH_DRIFT_FRAMES: f32 = 3120.0; // 65ms
+const LOW_DRIFT_FRAMES: f32 = 528.0; // 11ms
+const HIGH_DRIFT_FRAMES: f32 = 1536.0; // 32ms
 const DRIFT_WINDOW_TICKS: u32 = 24; // ~1.024s minimum-queue-depth measurement window
 const TINY_UNDERRUN_STRETCH_MAX: usize = 12; // <=0.25ms shortfall: micro-stretch seamlessly instead of fading to silence
 const FADE_FRAMES: usize = 32; // ~0.67ms de-click ramp
@@ -1790,7 +1872,7 @@ impl AudioPopState {
 
         // Low-bandwidth minimum-queue-depth update: react once per ~1s window during healthy jitter,
         // or immediately damp toward danger thresholds so sudden spikes/drains never underrun/overflow.
-        if rem_f < 576.0 || rem_f > 6400.0 {
+        if rem_f < 432.0 || rem_f > 3840.0 {
             self.ema_frames = self.ema_frames * 0.70 + rem_f * 0.30;
             self.min_window_frames = usize::MAX;
             self.window_ticks = 0;
@@ -1802,16 +1884,16 @@ impl AudioPopState {
         }
 
         // Gentle PLL-like rate trim: ±1 frame per 2048 = ±488ppm (<0.008 semitone, inaudible)
-        // across [576..1152] / [3120..4800], escalating only during severe recovery or extreme drift.
-        let adj: isize = if self.ema_frames < 384.0 {
+        // across [432..528] / [1536..2400], escalating only during severe recovery or extreme drift.
+        let adj: isize = if self.ema_frames < 312.0 {
             -4
-        } else if self.ema_frames < 576.0 {
+        } else if self.ema_frames < 432.0 {
             -2
         } else if self.ema_frames < LOW_DRIFT_FRAMES {
             -1
-        } else if self.ema_frames > 6400.0 {
+        } else if self.ema_frames > 3840.0 {
             4
-        } else if self.ema_frames > 4800.0 {
+        } else if self.ema_frames > 2400.0 {
             2
         } else if self.ema_frames > HIGH_DRIFT_FRAMES {
             1
@@ -2346,5 +2428,52 @@ mod tests {
             480 * 2,
             "480 onset frames must remain intact in queue for smooth unchopped playback"
         );
+    }
+
+    #[test]
+    fn aac_pts_clock_reanchors_on_discontinuity_and_zero_offset_tick_target() {
+        // 1. Verify tick 0 wake target includes TARGET_BUFFER_NS so a live 48kHz stream primes
+        //    immediately on tick 0 with 0.0ms A/V offset instead of emitting a 42.67ms silence shift.
+        let wake0_ns = audio_tick_target_ns(0);
+        let produced_frames_at_wake0 = ((wake0_ns as u128 * AUDIO_SAMPLE_RATE as u128) / 1_000_000_000u128) as usize;
+        assert_eq!(produced_frames_at_wake0, CHUNK_FRAMES + TARGET_BUFFER_FRAMES);
+        let mut st = AudioPopState::new();
+        let consume = st.plan_consume_frames(produced_frames_at_wake0 * 2, CHUNK_FRAMES);
+        assert_eq!(
+            consume,
+            Some(CHUNK_FRAMES),
+            "Live 48kHz stream must prime on tick 0 with zero initial silence offset"
+        );
+
+        // 2. Verify AacPtsClock stays drift-free on normal ticks and re-anchors cleanly after >250ms jump.
+        let mut clk = AacPtsClock::default();
+        let chunk_dur = ((CHUNK_FRAMES as u128 * 10_000_000) / AUDIO_SAMPLE_RATE as u128) as i64;
+        assert!(!clk.note_input(0, chunk_dur));
+        let (p0, _) = clk.next_packet_timing(0);
+        let (p1, _) = clk.next_packet_timing(0);
+        assert_eq!(p0, 0);
+        assert_eq!(p1, 213_333);
+
+        // Normal consecutive chunk: no discontinuity jump
+        assert!(!clk.note_input(chunk_dur, chunk_dur));
+        let (p2, _) = clk.next_packet_timing(chunk_dur);
+        assert_eq!(p2, 426_666);
+
+        // Simulate a +2.0s stall jump -> must re-anchor immediately
+        let jump_pts = 20_000_000i64;
+        assert!(clk.note_input(jump_pts, chunk_dur));
+        let (pj, _) = clk.next_packet_timing(jump_pts);
+        assert_eq!(pj, jump_pts, "AAC PTS must re-anchor to post-jump timeline");
+
+        // 3. Exercise SpscAudioRing::push_zeros across wraparound boundary
+        let ring = SpscAudioRing::new();
+        let fill = vec![7i16; SPSC_CAP - 1024];
+        assert_eq!(ring.push_slice(&fill), SPSC_CAP - 1024);
+        let mut sink = vec![0i16; SPSC_CAP - 1024];
+        assert_eq!(ring.pop_into(&mut sink), SPSC_CAP - 1024);
+        assert_eq!(ring.push_zeros(2048), 2048);
+        let mut z = vec![99i16; 2048];
+        assert_eq!(ring.pop_into(&mut z), 2048);
+        assert!(z.iter().all(|&v| v == 0), "Wrapped push_zeros must produce exact zeros");
     }
 }

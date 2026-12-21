@@ -1304,18 +1304,21 @@ fn build_moov(
     use_co64: bool,
 ) -> Vec<u8> {
     let mut next_track_id = 2u32;
-    // Match IMFSinkWriter track layout (muxer.rs): place Audio Track 2 (Mic) before Audio Track 1
-    // (System/Game) in `moov` because Windows Media Foundation MP4 Source (`mfmp4srcsnk.dll`,
-    // used by Windows Media Player / Photos / Movies & TV / IMFSourceReader) enumerates `trak`
-    // boxes in reverse order and selects the last `soun` track as FIRST_AUDIO_STREAM.
-    let a2_tid = if has_a2 {
+    // Standard ISO/IEC 14496-12 & FFmpeg/OBS track layout: place Audio Track 1 (System/Game)
+    // FIRST (`track_id=2`, `flags=0x03`, `alternate_group=1`, `hdlr="System Audio"`) and
+    // Audio Track 2 (Microphone) SECOND (`track_id=3`, `flags=0x02`, `alternate_group=1`,
+    // `hdlr="Microphone"`). Every player & NLE (VLC, FFmpeg, Discord, Chrome, Premiere,
+    // DaVinci Resolve, Windows Media Player) selects System/Game audio as default Track 1
+    // while keeping Microphone cleanly separated as Track 2.
+    let two_audio = has_a1 && has_a2;
+    let a1_tid = if has_a1 {
         let id = next_track_id;
         next_track_id += 1;
         Some(id)
     } else {
         None
     };
-    let a1_tid = if has_a1 {
+    let a2_tid = if has_a2 {
         let id = next_track_id;
         next_track_id += 1;
         Some(id)
@@ -1340,24 +1343,30 @@ fn build_moov(
         use_co64,
     ));
 
-    if let Some(tid) = a2_tid {
+    if let Some(tid) = a1_tid {
         body.extend_from_slice(&build_audio_trak(
             tid,
-            a2_timing,
-            a2_pkts,
-            a2_chunks,
+            if two_audio { b"System Audio\0" } else { b"SoundHandler\0" },
+            0x03, // track_enabled | track_in_movie
+            if two_audio { 1 } else { 0 },
+            a1_timing,
+            a1_pkts,
+            a1_chunks,
             asc,
             audio_bitrate_bps,
             base_mdat_offset,
             use_co64,
         ));
     }
-    if let Some(tid) = a1_tid {
+    if let Some(tid) = a2_tid {
         body.extend_from_slice(&build_audio_trak(
             tid,
-            a1_timing,
-            a1_pkts,
-            a1_chunks,
+            if two_audio { b"Microphone\0" } else { b"SoundHandler\0" },
+            if two_audio { 0x02 } else { 0x03 }, // track_in_movie (non-default alternate in 2-track)
+            if two_audio { 1 } else { 0 },
+            a2_timing,
+            a2_pkts,
+            a2_chunks,
             asc,
             audio_bitrate_bps,
             base_mdat_offset,
@@ -1404,7 +1413,15 @@ fn build_mvhd(duration_90k: u64, next_track_id: u32) -> Vec<u8> {
     make_full_box(b"mvhd", u8::from(use_v1), 0, &b)
 }
 
-fn build_tkhd(track_id: u32, duration_90k: u64, is_audio: bool, width: u32, height: u32) -> Vec<u8> {
+fn build_tkhd(
+    track_id: u32,
+    duration_90k: u64,
+    is_audio: bool,
+    width: u32,
+    height: u32,
+    flags: u32,
+    alternate_group: u16,
+) -> Vec<u8> {
     let use_v1 = duration_90k > u32::MAX as u64;
     let mut b = Vec::with_capacity(96);
     if use_v1 {
@@ -1422,7 +1439,7 @@ fn build_tkhd(track_id: u32, duration_90k: u64, is_audio: bool, width: u32, heig
     }
     b.extend_from_slice(&[0u8; 8]); // reserved
     b.extend_from_slice(&0u16.to_be_bytes()); // layer
-    b.extend_from_slice(&0u16.to_be_bytes()); // alternate_group
+    b.extend_from_slice(&alternate_group.to_be_bytes()); // alternate_group
     b.extend_from_slice(&(if is_audio { 0x0100u16 } else { 0u16 }).to_be_bytes()); // volume
     b.extend_from_slice(&0u16.to_be_bytes()); // reserved
     for v in [
@@ -1440,8 +1457,7 @@ fn build_tkhd(track_id: u32, duration_90k: u64, is_audio: bool, width: u32, heig
     }
     b.extend_from_slice(&((width & 0xFFFF) << 16).to_be_bytes());
     b.extend_from_slice(&((height & 0xFFFF) << 16).to_be_bytes());
-    // flags = 0x03 (track_enabled | track_in_movie)
-    make_full_box(b"tkhd", u8::from(use_v1), 0x03, &b)
+    make_full_box(b"tkhd", u8::from(use_v1), flags, &b)
 }
 
 fn build_mdhd(timescale: u32, duration: u64) -> Vec<u8> {
@@ -1631,7 +1647,7 @@ fn build_video_trak(
     let mdia = make_box(b"mdia", &mdia_body);
 
     let mut trak_body = Vec::new();
-    trak_body.extend_from_slice(&build_tkhd(track_id, video_dur_90k, false, width, height));
+    trak_body.extend_from_slice(&build_tkhd(track_id, video_dur_90k, false, width, height, 0x03, 0));
     trak_body.extend_from_slice(&mdia);
     make_box(b"trak", &trak_body)
 }
@@ -1709,6 +1725,9 @@ fn build_edts_delay(start_offset_90k: u64, media_dur_90k: u64) -> Vec<u8> {
 #[allow(clippy::too_many_arguments)]
 fn build_audio_trak(
     track_id: u32,
+    hdlr_name: &[u8],
+    tkhd_flags: u32,
+    alternate_group: u16,
     timing: &AudioTrackTiming,
     pkts: &[EncodedAudioPacket],
     chunks: &[TrackChunk],
@@ -1754,12 +1773,20 @@ fn build_audio_trak(
 
     let mut mdia_body = Vec::new();
     mdia_body.extend_from_slice(&build_mdhd(AUDIO_SAMPLE_RATE, timing.media_dur_48k));
-    mdia_body.extend_from_slice(&build_hdlr(b"soun", b"SoundHandler\0"));
+    mdia_body.extend_from_slice(&build_hdlr(b"soun", hdlr_name));
     mdia_body.extend_from_slice(&minf);
     let mdia = make_box(b"mdia", &mdia_body);
 
     let mut trak_body = Vec::new();
-    trak_body.extend_from_slice(&build_tkhd(track_id, timing.track_dur_90k(), true, 0, 0));
+    trak_body.extend_from_slice(&build_tkhd(
+        track_id,
+        timing.track_dur_90k(),
+        true,
+        0,
+        0,
+        tkhd_flags,
+        alternate_group,
+    ));
     if timing.start_offset_90k > 0 {
         trak_body.extend_from_slice(&build_edts_delay(
             timing.start_offset_90k,
@@ -2353,8 +2380,34 @@ mod tests {
                 }
             })
             .collect();
-        // Audio Track 2 (Mic, +750ms = 67,500) is emitted before Audio Track 1 (System, +250ms = 22,500)
-        assert_eq!(elst_offsets, vec![67_500, 22_500]);
+        // Audio Track 1 (System, +250ms = 22,500) is emitted BEFORE Audio Track 2 (Mic, +750ms = 67,500)
+        // per ISO/IEC 14496-12 & FFmpeg/OBS standard, with distinct hdlr names & tkhd alternate_group=1.
+        assert_eq!(elst_offsets, vec![22_500, 67_500]);
+        assert!(
+            bytes.windows(b"System Audio\0".len()).any(|w| w == b"System Audio\0"),
+            "2-track MP4 must label Track 1 as System Audio"
+        );
+        assert!(
+            bytes.windows(b"Microphone\0".len()).any(|w| w == b"Microphone\0"),
+            "2-track MP4 must label Track 2 as Microphone"
+        );
+        let tkhd_meta: Vec<(u32, u32, u16)> = bytes
+            .windows(4)
+            .enumerate()
+            .filter_map(|(i, w)| {
+                if w == b"tkhd" && i + 40 <= bytes.len() {
+                    let flags = ((bytes[i + 5] as u32) << 16)
+                        | ((bytes[i + 6] as u32) << 8)
+                        | (bytes[i + 7] as u32);
+                    let tid = u32::from_be_bytes(bytes[i + 16..i + 20].try_into().unwrap());
+                    let alt = u16::from_be_bytes(bytes[i + 38..i + 40].try_into().unwrap());
+                    Some((tid, flags, alt))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(tkhd_meta, vec![(1, 0x03, 0), (2, 0x03, 1), (3, 0x02, 1)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

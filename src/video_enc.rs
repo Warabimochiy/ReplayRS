@@ -70,6 +70,32 @@ pub struct EncoderActiveInfo {
     pub encoder_name: String,
     pub is_hardware: bool,
     pub fell_back: bool,
+    pub effective_bitrate_bps: u32,
+}
+
+/// Compute the effective video bitrate passed to both `ICodecAPI` and `SetOutputType`
+/// (`MF_MT_AVG_BITRATE`) as well as `StreamMeta.video_bitrate_bps`.
+pub fn effective_video_bitrate_bps(
+    bitrate_bps: u32,
+    rate_control: RateControlMode,
+    vendor: GpuVendor,
+) -> u32 {
+    if rate_control == RateControlMode::Cbr && vendor == GpuVendor::Amd {
+        // AMD AMF CBR can reject or misbehave above 100 Mbps on some driver branches.
+        bitrate_bps.min(100_000_000)
+    } else {
+        bitrate_bps
+    }
+}
+
+/// Bounded encoder input queue depth paired with `nv12_pool_size_for_fps` so at least 3 GPU
+/// NV12 slots remain free for in-flight async HW MFT samples + the next capture `VideoProcessorBlt`.
+pub fn encoder_queue_depth_for_fps(fps: u32) -> usize {
+    if fps > 60 {
+        5
+    } else {
+        3
+    }
 }
 
 /// Generic RAII wrapper for transferring a COM interface across threads safely.
@@ -165,8 +191,9 @@ impl HardwareVideoEncoder {
         opts: EncoderStartOptions,
         ring: Arc<Mutex<ReplayRingBuffer>>,
     ) -> Result<Self, String> {
-        // Scale bounded encoder queue to match the minimized NV12 pool (5 slots @ <=60fps, 7 @ >60fps).
-        let q_depth = if opts.fps > 60 { 6 } else { 4 };
+        // Scale bounded encoder queue below the NV12 pool (6/8 slots vs 3/5 queue depth = 3 slots
+        // of headroom for in-flight async HW MFT samples + capture VideoProcessorBlt).
+        let q_depth = encoder_queue_depth_for_fps(opts.fps);
         let (tx, rx) = mpsc::sync_channel::<GpuVideoFrame>(q_depth);
         let (init_tx, init_rx) = mpsc::channel::<Result<EncoderActiveInfo, String>>();
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -198,6 +225,7 @@ impl HardwareVideoEncoder {
                             let initial_seq_ok = !inited.seq_hdr.is_empty();
                             if let Ok(mut rb) = ring.lock() {
                                 rb.meta.codec = inited.info.codec;
+                                rb.meta.video_bitrate_bps = inited.info.effective_bitrate_bps;
                                 if initial_seq_ok {
                                     rb.update_video_seq_header(inited.seq_hdr.clone());
                                 }
@@ -483,7 +511,7 @@ unsafe fn try_init_hw_mft_for_codec(
         };
 
         match configure_mft(&mft, Some(dxgi_manager), codec, subtype, opts, GpuVendor::from_name(&friendly_name)) {
-            Ok(seq_hdr) => {
+            Ok((seq_hdr, eff_bitrate_bps)) => {
                 diag::log_info(
                     "video_enc",
                     &format!(
@@ -495,7 +523,7 @@ unsafe fn try_init_hw_mft_for_codec(
                         opts.width,
                         opts.height,
                         opts.fps,
-                        opts.bitrate_bps / 1_000_000,
+                        eff_bitrate_bps / 1_000_000,
                         opts.rate_control
                     ),
                 );
@@ -509,6 +537,7 @@ unsafe fn try_init_hw_mft_for_codec(
                         encoder_name: friendly_name,
                         is_hardware: true,
                         fell_back: false,
+                        effective_bitrate_bps: eff_bitrate_bps,
                     },
                 });
             }
@@ -578,7 +607,7 @@ unsafe fn try_init_sw_mft_for_codec(
         };
 
         match configure_mft(&mft, None, codec, subtype, opts, GpuVendor::Microsoft) {
-            Ok(seq_hdr) => {
+            Ok((seq_hdr, eff_bitrate_bps)) => {
                 diag::log_info(
                     "video_enc",
                     &format!(
@@ -588,7 +617,7 @@ unsafe fn try_init_sw_mft_for_codec(
                         opts.width,
                         opts.height,
                         opts.fps,
-                        opts.bitrate_bps / 1_000_000
+                        eff_bitrate_bps / 1_000_000
                     ),
                 );
                 return Ok(InitializedMft {
@@ -601,6 +630,7 @@ unsafe fn try_init_sw_mft_for_codec(
                         encoder_name: format!("{} (CPU)", friendly_name),
                         is_hardware: false,
                         fell_back: true,
+                        effective_bitrate_bps: eff_bitrate_bps,
                     },
                 });
             }
@@ -646,7 +676,7 @@ unsafe fn configure_mft(
     subtype: GUID,
     opts: &EncoderStartOptions,
     enc_vendor: GpuVendor,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, u32), String> {
     if let Some(mgr) = dxgi_manager {
         if let Ok(attrs) = mft.GetAttributes() {
             let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
@@ -663,12 +693,7 @@ unsafe fn configure_mft(
     } else {
         opts.adapter_vendor
     };
-    let eff_bitrate_bps = if opts.rate_control == RateControlMode::Cbr && eff_vendor == GpuVendor::Amd {
-        // AMD AMF CBR can reject or misbehave above 100 Mbps on some driver branches.
-        opts.bitrate_bps.min(100_000_000)
-    } else {
-        opts.bitrate_bps
-    };
+    let eff_bitrate_bps = effective_video_bitrate_bps(opts.bitrate_bps, opts.rate_control, eff_vendor);
 
     if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
         match opts.rate_control {
@@ -791,7 +816,7 @@ unsafe fn configure_mft(
             .SetGUID(&MF_MT_SUBTYPE, &subtype)
             .map_err(|e| format!("{e}"))?;
         out_type
-            .SetUINT32(&MF_MT_AVG_BITRATE, opts.bitrate_bps)
+            .SetUINT32(&MF_MT_AVG_BITRATE, eff_bitrate_bps)
             .map_err(|e| format!("{e}"))?;
         out_type
             .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
@@ -877,7 +902,7 @@ unsafe fn configure_mft(
     mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
         .map_err(|e| format!("START_OF_STREAM: {}", e))?;
 
-    Ok(seq_hdr)
+    Ok((seq_hdr, eff_bitrate_bps))
 }
 
 unsafe fn extract_seq_header(mft: &IMFTransform) -> Vec<u8> {
@@ -2180,6 +2205,44 @@ mod tests {
                 };
             }
             check_equiv(&buf, &format!("fuzz len={}", case_len));
+        }
+    }
+
+    #[test]
+    fn effective_bitrate_cap_and_pool_headroom_invariants() {
+        // AMD CBR > 100 Mbps caps cleanly to 100 Mbps; AMD VBR/Quality & NVIDIA/Intel CBR stay uncapped
+        assert_eq!(
+            effective_video_bitrate_bps(150_000_000, RateControlMode::Cbr, GpuVendor::Amd),
+            100_000_000
+        );
+        assert_eq!(
+            effective_video_bitrate_bps(80_000_000, RateControlMode::Cbr, GpuVendor::Amd),
+            80_000_000
+        );
+        assert_eq!(
+            effective_video_bitrate_bps(150_000_000, RateControlMode::Vbr, GpuVendor::Amd),
+            150_000_000
+        );
+        assert_eq!(
+            effective_video_bitrate_bps(150_000_000, RateControlMode::Cbr, GpuVendor::Nvidia),
+            150_000_000
+        );
+        assert_eq!(
+            effective_video_bitrate_bps(150_000_000, RateControlMode::Cbr, GpuVendor::Intel),
+            150_000_000
+        );
+
+        // NV12 pool always maintains >=3 slots of headroom beyond the bounded encoder queue
+        for fps in [30u32, 60, 90, 120, 144, 240] {
+            let pool = crate::capture::nv12_pool_size_for_fps(fps);
+            let q = encoder_queue_depth_for_fps(fps);
+            assert!(
+                pool >= q + 3,
+                "fps={}: pool ({}) must exceed encoder queue ({}) by at least 3 slots",
+                fps,
+                pool,
+                q
+            );
         }
     }
 }

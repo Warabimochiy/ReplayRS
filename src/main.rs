@@ -551,6 +551,69 @@ mod hw_e2e_tests {
         Some((first, max_gap))
     }
 
+    /// Verify ISO/FFmpeg stream `0:a:0` (first audio track in `moov`) is non-silent and, when
+    /// `expect_named_tracks` is true, check `"System Audio"` (`default=1`) & `"Microphone"` (`default=0`).
+    fn verify_two_track_iso_order_with_ffmpeg(path: &std::path::Path, expect_named_tracks: bool) {
+        let ffmpeg = std::path::Path::new(r"C:\Program Files\LosslessCut\resources\ffmpeg.exe");
+        let ffprobe = std::path::Path::new(r"C:\Program Files\LosslessCut\resources\ffprobe.exe");
+        if !ffmpeg.exists() || !ffprobe.exists() {
+            return;
+        }
+        let probe = std::process::Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=index,disposition=default:stream_tags=handler_name",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .output()
+            .expect("run ffprobe");
+        assert!(probe.status.success(), "ffprobe failed");
+        let out_str = String::from_utf8_lossy(&probe.stdout);
+        let lines: Vec<&str> = out_str.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), 2, "Expected 2 audio streams in ffprobe: {:?}", lines);
+        if expect_named_tracks {
+            assert!(
+                lines[0].contains("System Audio"),
+                "ISO 0:a:0 must be System Audio, got {:?}",
+                lines
+            );
+            assert!(
+                lines[1].contains("Microphone"),
+                "ISO 0:a:1 must be Microphone, got {:?}",
+                lines
+            );
+        }
+
+        // Decode ISO stream 0:a:0 to s16le PCM and assert System/Game chime peak > 0.01
+        let dec = std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-map", "0:a:0", "-f", "s16le", "-acodec", "pcm_s16le", "-"])
+            .output()
+            .expect("run ffmpeg decode 0:a:0");
+        assert!(dec.status.success(), "ffmpeg 0:a:0 decode failed");
+        let mut peak = 0.0f32;
+        for chunk in dec.stdout.chunks_exact(2) {
+            let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+            let a = (s as f32 / 32768.0).abs();
+            if a > peak {
+                peak = a;
+            }
+        }
+        println!("ffprobe 2-track streams: {:?} | ISO 0:a:0 peak={:.3}", lines, peak);
+        assert!(
+            peak > 0.01,
+            "ISO 0:a:0 (System/Game) must be non-silent in FFmpeg/VLC/Discord/Premiere! peak={}",
+            peak
+        );
+    }
+
     fn inspect_mp4(path: &std::path::Path) -> Result<(u32, u32, u32, f32, f32, f64, u32), String> {
         unsafe {
             let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
@@ -565,15 +628,26 @@ mod hw_e2e_tests {
                     MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None)
                         .map_err(|e| format!("MFCreateSourceReaderFromURL: {e}"))?;
 
-                let mut audio_stream_count = 0u32;
+                let mut audio_stream_indices = Vec::new();
                 let mut stream_idx = 0u32;
                 while let Ok(mt) = reader.GetNativeMediaType(stream_idx, 0) {
                     if let Ok(maj) = mt.GetGUID(&MF_MT_MAJOR_TYPE) {
                         if maj == MFMediaType_Audio {
-                            audio_stream_count += 1;
+                            audio_stream_indices.push(stream_idx);
                         }
                     }
                     stream_idx += 1;
+                }
+                let audio_stream_count = audio_stream_indices.len() as u32;
+                // mfmp4srcsnk.dll enumerates MP4 `trak` boxes in reverse order, so the LAST audio
+                // stream index in IMFSourceReader corresponds to the FIRST `soun` track in `moov`
+                // (Audio Track 1 = System/Game in standard ISO/FFmpeg/OBS layout).
+                let target_audio_stream = audio_stream_indices
+                    .last()
+                    .copied()
+                    .unwrap_or(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32);
+                if audio_stream_count > 1 {
+                    let _ = reader.SetStreamSelection(target_audio_stream, true);
                 }
 
                 let vtype = MFCreateMediaType().map_err(|e| format!("{e}"))?;
@@ -637,7 +711,7 @@ mod hw_e2e_tests {
                     let _ = atype.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
                     reader
                         .SetCurrentMediaType(
-                            MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
+                            target_audio_stream,
                             None,
                             &atype,
                         )
@@ -648,7 +722,7 @@ mod hw_e2e_tests {
                         let mut sample = None;
                         if reader
                             .ReadSample(
-                                MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
+                                target_audio_stream,
                                 0,
                                 None,
                                 Some(&mut flags),
@@ -795,6 +869,7 @@ mod hw_e2e_tests {
 
         let (path, dur) = stop_res.expect("live recording failed");
         let (vf, acnt, apkt, peak, rms, max_gap, gaps25) = inspect_mp4(&path).expect("inspect live mp4");
+        verify_two_track_iso_order_with_ffmpeg(&path, false);
         println!(
             "Live 2-Track MP4: dur={:.2}s vf={} max_gap={:.1}ms gaps>25ms={} acnt={} apkt={} tr1_peak={:.3} rms={:.4}",
             dur, vf, max_gap, gaps25, acnt, apkt, peak, rms
@@ -836,6 +911,7 @@ mod hw_e2e_tests {
         let (path, dur) = save_res.expect("snapshot 2-track save failed");
         let (vf, acnt, apkt, peak, rms, max_gap, gaps25) = inspect_mp4(&path).expect("inspect snap 2-track mp4");
         verify_mp4_with_ffmpeg(&path);
+        verify_two_track_iso_order_with_ffmpeg(&path, true);
         println!(
             "Snapshot 2-Track MP4: dur={:.2}s vf={} max_gap={:.1}ms gaps>25ms={} acnt={} apkt={} tr1_peak={:.3} rms={:.4}",
             dur, vf, max_gap, gaps25, acnt, apkt, peak, rms

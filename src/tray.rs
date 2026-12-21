@@ -45,19 +45,20 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
-    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowTextW, IsIconic, KillTimer,
+    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowTextW, IsIconic, IsWindow, KillTimer,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
     SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, HICON,
     HWND_MESSAGE, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXSMICON, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WM_APP, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_NULL,
-    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 pub const DAEMON_CLASS_NAME: &str = "ReplayRS_DaemonWindowClass";
 const HOTKEY_CLASS_NAME: &str = "ReplayRS_HotkeyWindowClass";
 const WM_HOTKEY_RECONFIG: u32 = WM_APP + 1;
+const WM_HOTKEY_STOP: u32 = WM_APP + 2;
 pub const SETTINGS_UI_MUTEX_NAME: &str = "Local\\ReplayRS_SettingsUI_SingleInstance";
 
 pub const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -198,7 +199,9 @@ impl HotkeyThread {
 
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RECORD);
-                let _ = DestroyWindow(hwnd);
+                if IsWindow(hwnd).as_bool() {
+                    let _ = DestroyWindow(hwnd);
+                }
                 HK_SHARED.with(|cell| {
                     let _ = cell.borrow_mut().take();
                 });
@@ -247,7 +250,7 @@ impl HotkeyThread {
             unsafe {
                 let _ = PostMessageW(
                     HWND(self.hwnd_raw as *mut _),
-                    WM_QUIT,
+                    WM_HOTKEY_STOP,
                     WPARAM(0),
                     LPARAM(0),
                 );
@@ -320,6 +323,16 @@ unsafe extern "system" fn hotkey_wnd_proc(
                     }
                 });
             }
+            LRESULT(0)
+        }
+        WM_HOTKEY_STOP => {
+            let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RECORD);
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
             LRESULT(0)
         }
         WM_HOTKEY => {
@@ -396,13 +409,6 @@ fn trigger_fast_snapshot_save(shared: &Arc<HotkeyShared>) {
 
     let snap_ms = save_started.elapsed().as_secs_f64() * 1000.0;
     let frame_cnt = snap.video.len();
-    diag::log_info(
-        "save",
-        &format!(
-            "Hotkey snapshot captured in {:.2}ms ({} video frames)",
-            snap_ms, frame_cnt
-        ),
-    );
     let dur_sec = compute_snapshot_duration_sec(&snap);
     let fixed_window_app = if target.capture_target == CaptureTargetMode::Window {
         target
@@ -429,9 +435,28 @@ fn trigger_fast_snapshot_save(shared: &Arc<HotkeyShared>) {
     let faststart = target.mp4_faststart;
     let lang = target.lang;
 
+    // Drain any prior completed worker handle before locking save_worker across spawn so
+    // `handle_save_finished()` always observes the active JoinHandle once WM_SAVE_FINISHED arrives.
+    if let Some(prev) = shared
+        .save_worker
+        .lock()
+        .ok()
+        .and_then(|mut sw| sw.take())
+    {
+        let _ = prev.join();
+    }
+
+    let mut sw_guard = shared.save_worker.lock().ok();
     let worker = thread::Builder::new()
         .name("mp4_saver".to_string())
         .spawn(move || {
+            diag::log_info(
+                "save",
+                &format!(
+                    "Hotkey snapshot captured in {:.2}ms ({} video frames)",
+                    snap_ms, frame_cnt
+                ),
+            );
             let app_name = fixed_window_app
                 .unwrap_or_else(|| app_detect::detect_app_name_for_raw_hwnd(fg_hwnd));
             let sub = if organize_by_app {
@@ -481,12 +506,11 @@ fn trigger_fast_snapshot_save(shared: &Arc<HotkeyShared>) {
         .ok();
 
     if let Some(h) = worker {
-        if let Ok(mut sw) = shared.save_worker.lock() {
-            if let Some(prev) = sw.replace(h) {
-                let _ = prev.join();
-            }
+        if let Some(ref mut sw) = sw_guard {
+            **sw = Some(h);
         }
     } else {
+        drop(sw_guard);
         shared.is_saving.store(false, Ordering::Release);
     }
 }
@@ -1802,11 +1826,24 @@ fn toggle_live_recording() {
         let lang = st.cfg.resolved_lang();
         let tr = i18n::strings(lang);
 
-        if let Some(handle) = st.live_rec.take() {
+        if st.is_reloading.load(Ordering::Acquire) {
+            return RecAction::None;
+        }
+
+        if st.live_rec.is_some() {
+            // Atomically claim the single save slot before stopping live recording so we never
+            // race with an in-flight hotkey snapshot save sharing `save_mailbox` / `save_worker`.
+            if st
+                .is_saving
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return RecAction::None;
+            }
+            let handle = st.live_rec.take().expect("live_rec checked above");
             if let Some(pill) = st.rec_pill.take() {
                 pill.stop();
             }
-            st.is_saving.store(true, Ordering::Release);
             st.last_status_msg = tr.tray_busy.to_string();
             publish_telemetry(st);
             unsafe {
@@ -1826,7 +1863,7 @@ fn toggle_live_recording() {
             };
         }
 
-        if st.is_saving.load(Ordering::Acquire) || st.is_reloading.load(Ordering::Acquire) {
+        if st.is_saving.load(Ordering::Acquire) {
             return RecAction::None;
         }
 
@@ -1938,6 +1975,25 @@ fn toggle_live_recording() {
             codec_name,
             mailbox,
         } => {
+            let shared_opt = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.hotkey_shared.clone()))
+            });
+            if let Some(ref shared) = shared_opt {
+                if let Some(prev) = shared
+                    .save_worker
+                    .lock()
+                    .ok()
+                    .and_then(|mut sw| sw.take())
+                {
+                    let _ = prev.join();
+                }
+            }
+            let mut sw_guard = shared_opt
+                .as_ref()
+                .and_then(|shared| shared.save_worker.lock().ok());
+
             let app_name = handle.app_name.clone();
             let worker = thread::Builder::new()
                 .name("mp4_live_finalize".to_string())
@@ -1976,21 +2032,16 @@ fn toggle_live_recording() {
                     }
                 })
                 .ok();
-            STATE.with(|s| {
-                if let Ok(mut g) = s.try_borrow_mut() {
-                    if let Some(st) = g.as_mut() {
-                        if let Some(h) = worker {
-                            if let Ok(mut sw) = st.hotkey_shared.save_worker.lock() {
-                                if let Some(prev) = sw.replace(h) {
-                                    let _ = prev.join();
-                                }
-                            }
-                        } else {
-                            st.is_saving.store(false, Ordering::Release);
-                        }
-                    }
+            if let Some(h) = worker {
+                if let Some(ref mut sw) = sw_guard {
+                    **sw = Some(h);
                 }
-            });
+            } else {
+                drop(sw_guard);
+                if let Some(ref shared) = shared_opt {
+                    shared.is_saving.store(false, Ordering::Release);
+                }
+            }
         }
         RecAction::Error {
             msg,
@@ -2075,13 +2126,20 @@ unsafe fn handle_save_finished() {
             return None;
         };
         let st = guard.as_mut()?;
-        st.is_saving.store(false, Ordering::Release);
-        if let Ok(mut sw) = st.hotkey_shared.save_worker.lock() {
-            if let Some(h) = sw.take() {
-                let _ = h.join();
-            }
+        // Join the finished saver thread and drain `save_mailbox` BEFORE releasing `is_saving`
+        // so a concurrent hotkey snapshot save cannot overwrite `save_worker` or `save_mailbox`.
+        let finished_worker = st
+            .hotkey_shared
+            .save_worker
+            .lock()
+            .ok()
+            .and_then(|mut sw| sw.take());
+        if let Some(h) = finished_worker {
+            let _ = h.join();
         }
-        let outcome = st.save_mailbox.lock().ok()?.take()?;
+        let outcome = st.save_mailbox.lock().ok().and_then(|mut mb| mb.take());
+        st.is_saving.store(false, Ordering::Release);
+        let outcome = outcome?;
 
         let lang = st.cfg.resolved_lang();
         let tr = i18n::strings(lang);

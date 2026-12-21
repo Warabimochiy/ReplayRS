@@ -39,7 +39,7 @@ Frames travel from capture through NV12 conversion and hardware encoding entirel
 | --- | :---: | :---: | :---: |
 | **Daemon CPU (1-Core Equiv.)** | `~55.6%` | **`3.42%`** (~16× lighter) | `5.43%` |
 | **Daemon CPU (Total 16T)** | `~3.5%` | **`0.214%`** | `0.339%` |
-| **Dedicated VRAM (1440p60 HEVC)** | — | **`88.14 MB`** (**`-31.1%`** vs `v2.2.0` `127.88 MB`) | Software D2D HUD leak: **`0.00 MB`** |
+| **Dedicated VRAM (1440p60 HEVC)** | — | **`93.89 MB`** (**`-26.6%`** vs `v2.2.0` `127.88 MB`) | Software D2D HUD leak: **`0.00 MB`** |
 | **GPU `Video Codec Engine` (1440p60 HEVC)** | — | **`13.03%`** (Active) / **`0.72–1.34%`** (5 s Static ref.) | **`-66%` to `-97%`** vs. `v2.0.0` (`38.9%`) |
 | **GPU `3D` Engine Overhead** | — | **`0.52%`** (Active desktop sample) | `0.01%` in `v2.1.1` static measurement |
 | **360 s / 1.35 GiB FastStart Save Time** | — | **`408.7 ms` (`3,375.3 MiB/s`)** | **~10× faster** vs. `v2.1.1` (`4.2–4.7 s`) |
@@ -55,7 +55,7 @@ Frames travel from capture through NV12 conversion and hardware encoding entirel
 | --- | :---: | :---: | :---: |
 | Capture Daemon CPU (Spin-loop → `v1.0` → `v2.3.0`) | `~20%` (1C) → `7.20%` (`0.45%` total) | **`3.42%`** (`0.214%` total) | **`-52.4%` vs. `v1.0`** |
 | Idle Disk Writes (`v1.0` initial → `v2.3.0`) | `5 ops / 5 s` (status file writes) | **`0 ops / 0 B`** | **Zero idle SSD writes** |
-| Dedicated VRAM (`v2.2.0` → `v2.3.0`) | `127.88 MB` (NV12 12–16 / WGC 3) | **`88.14 MB`** (NV12 5–7 / WGC 2) | **`-39.74 MB` (`-31.1%`)** |
+| Dedicated VRAM (`v2.2.0` → `v2.3.0`) | `127.88 MB` (NV12 12–16 / WGC 3) | **`93.89 MB`** (NV12 6–8 / WGC 2) | **`-33.99 MB` (`-26.6%`)** |
 | 1440p60 HEVC Active / Static VCN | `38.0–38.9%` (constant) | **Active `13.03%` / Static `0.72–1.34%`** | **`-66%` to `-97%`** |
 | 360 s / 1.35 GiB FastStart Save | `4.2–4.7 s` (`IMFSinkWriter` + 2-pass rewrite) | **`408.7 ms` (`3,375.3 MiB/s`)** (1-pass `mp4_fast`) | **~10× faster (instant save)** |
 | MP4 `stts` Entries / AAC PTS Drift | `20,951` entries / `5.625 ms/hr` | **`1` entry (`16.667 ms`) / `0.000 ms/hr`** | **Exact rational PTS + SPSC audio** |
@@ -71,7 +71,7 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete benchmark methodol
 ## Installation & Quick Start
 
 ### 1. Universal Installer (Recommended)
-1. Download and run **`ReplayRS-Setup.exe`** (`~5.54 MiB`) from [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases).
+1. Download and run **`ReplayRS-Setup.exe`** (`~5.74 MiB`) from [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases).
 2. Requires no administrator privileges and automatically installs the native x64 or x86 binary for your OS.
 3. ReplayRS stays unobtrusively in the system tray—**single-click** the tray icon to open Settings.
 
@@ -91,8 +91,8 @@ Extract a Portable ZIP from [GitHub Releases](https://github.com/Warabimochiy/Re
 | Area | Highlights |
 | --- | --- |
 | **Capture** | Full Monitor (`DXGI` instant cursor retry + automatic `WGC` fallback on hybrid GPUs) · Per-Window (**Minimized exclusive-fullscreen `[Min]` & Virtual Desktop discovery for PUBG etc.** / deferred WGC attach & auto re-attach) · Multi-monitor mixed-DPI interactive Region crop · Hardware HDR→SDR tone mapping · `15–120 fps` |
-| **Encoding & Buffer** | **AV1 / HEVC / H.264** · Multi-vendor HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · **EcoQoS opt-out (`StateMask=0`) + MMCSS (`Capture`/`Pro Audio`) + opt-in `+1` GPU priority** · Minimized NV12 pool (`5–7`) & WGC `2` buffers (`88.14 MB` VRAM) · `ICodecAPI::IsModifiable` hygiene / `Speed`·`Balanced` / optional `DPB=1` · **Smart Idle VFR (`Trim()`)** · Exact rational `60.000 fps` · `5–600 s` RAM buffer |
-| **Audio** | Event-driven **WASAPI** (system loopback + mic) · **Lock-free SPSC ring (`32,768` samples) + min-queue-depth EMA drift PLL + exact rational AAC PTS (`0.000 ms/hr` drift)** · `DATA_DISCONTINUITY` tracking · Auto default-device switching (`IMMNotificationClient`) · Built-in BT HFP & 5.1/7.1 resampler/downmixer · 1/2-track AAC-LC |
+| **Encoding & Buffer** | **AV1 / HEVC / H.264** · Multi-vendor HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · **EcoQoS opt-out (`StateMask=0`) + MMCSS (`Capture`/`Pro Audio`) + opt-in `+1` GPU priority** · Compact NV12 pool (`6–8`, queue `3–5`) & WGC `2` buffers (`93.89 MB` VRAM) · `ICodecAPI::IsModifiable` hygiene / `Speed`·`Balanced` / optional `DPB=1` · **Smart Idle VFR (`Trim()`)** · Exact rational `60.000 fps` · `5–600 s` RAM buffer |
+| **Audio** | Event-driven **WASAPI** (system loopback + mic) · **Lock-free SPSC ring (`32,768` samples) + 22 ms offset-compensated min-queue-depth EMA drift PLL + exact rational AAC PTS (`0.000 ms/hr` drift)** · `DATA_DISCONTINUITY` tracking · Auto default-device switching (`IMMNotificationClient`) · Built-in BT HFP & 5.1/7.1 resampler/downmixer · ISO-standard 1/2-track AAC-LC (`System Audio` / `Microphone`) |
 | **Saving & Live Rec** | **Pure-Rust 1-Pass Native FastStart MP4 Muxer** (SSE2/SWAR scanner · `pasp`/`colr`/guarded `esds`/CFR `stts=1` · `1.35 GiB` in **`408.7 ms`** · `SendStreamTick` Finalize guard & `IMFSinkWriter` fallback) · **Dedicated hotkey thread** · UIPI elevation check · Per-app folders · Zero-extra-GPU-cost live manual recording |
 | **UI, HUD, Tray & Updates** | 7-page Apple HIG × Fluent 2 × Linear dark UI (`Ctrl+K` multilingual search & live non-disruptive config reload) · **Built-in version display & WinHTTP + SHA-256 auto-updater** · **Software Direct2D** Acrylic HUD toast & `● REC` pill (`0.00 MB` VRAM leak · `WDA_EXCLUDEFROMCAPTURE` default ON) · Self-healing 3-state tray · Synthesized "Velvet Double Tap" chime |
 | **i18n & Migration** | **4-language runtime hot-reload** (`Auto` / `JA` / `EN` / `ZH-CN` / `KO`) · Portable mode · Transparent legacy `AmdReplayRS` config & autostart migration |

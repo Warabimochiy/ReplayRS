@@ -1,29 +1,34 @@
-# Optional: Copy this file to `.cargo/config.toml` ONLY if building with an external
-# llvm-mingw toolchain instead of the default Windows MSVC toolchain (`x86_64-pc-windows-msvc`).
+# Optional local Cargo configuration template.
+# Copy to `.cargo/config.toml` (which is listed in `.gitignore` so machine-specific paths never leak).
 #
-# When using the standard Rust Windows MSVC toolchain (Visual Studio Build Tools + Windows SDK),
-# NO `.cargo/config.toml` is needed at all — just run `cargo build --release`.
-#
-# Note: `.cargo/config.toml` is listed in `.gitignore` so machine-specific paths never leak to Git.
-
-[build]
-target = "x86_64-pc-windows-gnullvm"
-
-[target.x86_64-pc-windows-gnullvm]
-linker = "x86_64-w64-mingw32-clang.exe"
-rustflags = [
-    "-C",
-    "dlltool=llvm-dlltool.exe",
-]
+# Standard Windows MSVC toolchain (`x86_64-pc-windows-msvc` / `i686-pc-windows-msvc`):
+# - Without `.cargo/config.toml`, `cargo build --release` works out of the box but dynamically
+#   links against `VCRUNTIME140.dll`.
+# - To produce a standalone zero-CRT binary (matching official GitHub Releases), either copy this
+#   file to `.cargo/config.toml` (the MSVC block below is enabled by default) or set
+#   `RUSTFLAGS="-C target-feature=+crt-static"`.
 
 [target.'cfg(all(target_os = "windows", target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
 
-[target.i686-pc-windows-gnullvm]
-linker = "i686-w64-mingw32-clang.exe"
-rustflags = [
-    "-C",
-    "dlltool=llvm-dlltool.exe",
-    "-C",
-    "link-arg=-Wl,--large-address-aware",
-]
+# Optional: Uncomment the lines below ONLY if cross-compiling with an external llvm-mingw toolchain
+# instead of the standard Windows MSVC toolchain.
+#
+# [build]
+# target = "x86_64-pc-windows-gnullvm"
+#
+# [target.x86_64-pc-windows-gnullvm]
+# linker = "x86_64-w64-mingw32-clang.exe"
+# rustflags = [
+#     "-C",
+#     "dlltool=llvm-dlltool.exe",
+# ]
+#
+# [target.i686-pc-windows-gnullvm]
+# linker = "i686-w64-mingw32-clang.exe"
+# rustflags = [
+#     "-C",
+#     "dlltool=llvm-dlltool.exe",
+#     "-C",
+#     "link-arg=-Wl,--large-address-aware",
+# ]
