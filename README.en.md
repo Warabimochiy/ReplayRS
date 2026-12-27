@@ -108,7 +108,7 @@ Extract a Portable ZIP from [GitHub Releases](https://github.com/Warabimochiy/Re
 - **Resolutions & Pacing**: `Native` / `1440p` / `1080p` / `720p` / `Custom` (`320×240` – `7680×4320`, even-aligned for NV12). `15–120 fps` paced by high-resolution `CreateWaitableTimerExW` (zero `timeBeginPeriod(1)`) + Win11 EcoQoS opt-out + MMCSS real-time priority, dynamically expanding the NV12 GPU surface pool from 5 to 7 slots above 60 fps.
 - **HDR → SDR Tone Mapping**: `IDXGIOutput5::DuplicateOutput1` (scRGB fp16 / 10-bit PQ) on DXGI and `R16G16B16A16Float` on WGC, hardware-converted to BT.709 Studio NV12 via `ID3D11VideoContext1`.
 - **Rate Control & Ring Buffer (`src/ring_buffer.rs`)**: Peak-Constrained `VBR` / `CBR` / `Quality`, `2–150 Mbps` (default `25 Mbps`), GOP `1–5 s` (default `2 s`), Replay Duration `5–600 s` (default `60 s`) with live RAM estimation. O(1) amortized GOP-aligned trimming and O(log N) binary-search snapshots.
-- **Audio Details (`src/audio.rs`)**: AAC-LC `96 / 128 / 160 / 192 kbps`, independent `0–200%` system/mic gain sliders, live stereo peak VU meters over lock-free shared memory (`Local\ReplayRS_Telemetry_V3`), and stateful phase-continuous Rust resampler (`NativeResamplerState`) + surround downmixer.
+- **Audio Details (`src/audio.rs`)**: AAC-LC `96 / 128 / 160 / 192 kbps`, independent `0–200%` system/mic gain sliders, live stereo peak VU meters over lock-free shared memory (`Local\ReplayRS_Telemetry_V4`), and stateful phase-continuous Rust resampler (`NativeResamplerState`) + surround downmixer.
 - **Output & 1-Pass FastStart (`src/mp4_fast.rs` / `src/muxer.rs` / `src/app_detect.rs`)**: Saves to `{OutputDir}/{AppName}/{AppName}_YYYY-MM-DD_HH-MM-SS.mp4` with safe reserved-name/Unicode sanitization and collision numbering. Streams `ftyp` + `moov` + 1 s interleaved `mdat` in a single pass for instant playback on Discord, X, YouTube, and browsers.
 - **Settings UI & Diagnostics (`src/ui.rs` / `src/overlay.rs` / `src/sound.rs`)**: Overview Bento Grid (status, live VU meters, recent clips) + Basic (3 pages) + Advanced (3 pages), Compatibility Preflight, Export/Import config, path/hotkey/language-preserving reset, 512 KB UTF-8-safe rotating `diagnostic.log` viewer, zero-idle-redraw Direct2D Acrylic HUD, and procedural 48 kHz stereo PCM audio cues with zero external WAV assets.
 
@@ -174,7 +174,7 @@ We explicitly distinguish **live-verified hardware** from **implemented but not 
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ Verified Live | Tested on Windows 11 Pro 26H2 (Build 26300) |
 | **OS** | Windows 10 (1809–22H2) | 🧪 Implemented / Unverified on HW | Build checks & API fallbacks implemented; physical Win10 host untested |
-| **Arch** | x64 (`x86_64`) & x86 (`i686`) | ✅ Verified Live | CI (zero `VCRUNTIME140` gate + Linux Miri core check) + 61/61 workspace unit tests on both targets; x64 live HW + `ffmpeg` E2E verified |
+| **Arch** | x64 (`x86_64`) & x86 (`i686`) | ✅ Verified Live | CI (zero `VCRUNTIME140` gate + Linux Miri core check) + 66/66 workspace unit tests (`62` root + `4` `replayrs-core`) on both targets; x64 live HW + `ffmpeg` E2E verified |
 | **Arch** | ARM64 (`aarch64`) | ⚠️ Unverified | Runs under Win11 x64 emulation; native ARM64 build untested |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ Verified Live | Verified H.264 / HEVC / AV1 HW capture on Radeon RX 9070 XT (`93.89 MB` VRAM) |
 | **GPU** | NVIDIA (NVENC) | ✅ Tester Verified | Tester verification completed on NVIDIA GeForce RTX 5070 Ti |
@@ -200,8 +200,8 @@ Prerequisites: **Rust (stable, edition 2021)** + **Visual Studio Build Tools (Wi
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# Run 45 hardware-independent unit tests / 10 live E2E tests (9 HW + 1 WinHTTP)
-cargo test
+# Run 66 hardware-independent workspace unit tests (62 root + 4 replayrs-core) / 11 live E2E tests (10 HW + 1 WinHTTP)
+cargo test --workspace
 cargo test -- --ignored --test-threads=1
 
 # Build Universal Installer (dist\ReplayRS-Setup.exe)

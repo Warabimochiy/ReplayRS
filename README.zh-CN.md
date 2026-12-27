@@ -108,7 +108,7 @@
 - **分辨率与帧率控制**：`Native` / `1440p` / `1080p` / `720p` / `Custom`（`320×240` – `7680×4320`，自动按 NV12 偶数对齐）。通过高精度 `CreateWaitableTimerExW`（不使用 `timeBeginPeriod`）与 Win11 EcoQoS 禁用 + MMCSS 实时优先级控制 `15–120 fps` 节奏，超过 60 fps 时自动将 NV12 GPU 表面池从 5 槽扩展至 7 槽。
 - **HDR → SDR 色调映射**：DXGI 路径使用 `IDXGIOutput5::DuplicateOutput1`（scRGB fp16 / 10-bit PQ），WGC 路径采集 `R16G16B16A16Float`，通过 `ID3D11VideoContext1` 在硬件端转换为 BT.709 Studio NV12。
 - **码率控制与环形缓冲（`src/ring_buffer.rs`）**：峰值受限 `VBR` / `CBR` / `Quality`，`2–150 Mbps`（默认 `25 Mbps`），GOP `1–5 秒`（默认 `2 秒`），回放缓冲时长 `5–600 秒`（默认 `60 秒`）并实时估算 RAM 占用。采用均摊 O(1) GOP 对齐淘汰与 O(log N) 二分查找快照切片。
-- **音频细节（`src/audio.rs`）**：AAC-LC `96 / 128 / 160 / 192 kbps`，系统声音 / 麦克风独立增益（`0–200%`），基于无锁共享内存（`Local\ReplayRS_Telemetry_V3`）的实时立体声峰值 VU 表，内置相位连续重采样器（`NativeResamplerState`）与多声道混缩。
+- **音频细节（`src/audio.rs`）**：AAC-LC `96 / 128 / 160 / 192 kbps`，系统声音 / 麦克风独立增益（`0–200%`），基于无锁共享内存（`Local\ReplayRS_Telemetry_V4`）的实时立体声峰值 VU 表，内置相位连续重采样器（`NativeResamplerState`）与多声道混缩。
 - **输出与单遍 FastStart（`src/mp4_fast.rs` / `src/muxer.rs` / `src/app_detect.rs`）**：按 `{输出目录}/{AppName}/{AppName}_YYYY-MM-DD_HH-MM-SS.mp4` 保存（安全过滤 Windows 保留名 `CON`/`NUL`、非法字符并自动处理重名冲突）。单遍直接顺序写出 `ftyp` + `moov` + 1 秒交错 `mdat`，支持在 Discord / X / YouTube 及浏览器中即点即播。
 - **设置 UI 与诊断（`src/ui.rs` / `src/overlay.rs` / `src/sound.rs`）**：概览（Bento Grid 与最近保存片段列表）+ 基本设置（3 页）+ 高级设置（3 页）。内置系统兼容性预检、报告复制、配置导出/导入、保留路径、快捷键与语言的重置、512 KB UTF-8 安全轮转诊断日志查看器、Direct2D 亚克力透明浮层（停留期间 0 次重绘），以及无需外部 WAV 文件的程序化 48 kHz 立体声 PCM 提示音。
 
@@ -174,7 +174,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **操作系统** | Windows 11 (x64) | ✅ 实机已验证 | 已在 Windows 11 Pro 26H2 (Build 26300) 完成全功能与性能采样验证 |
 | **操作系统** | Windows 10 (1809–22H2) | 🧪 已实现 · 实机未验证 | 已实现 Build 检测与 API 回退；尚未在物理 Win10 主机上全面测试 |
-| **架构** | x64 (`x86_64`) & x86 (`i686`) | ✅ 实机已验证 | 双目标 CI（零 `VCRUNTIME140` 校验 + Linux Miri 核心验证）与 61/61 单元测试；x64 实机 HW + `ffmpeg` E2E 已验证 |
+| **架构** | x64 (`x86_64`) & x86 (`i686`) | ✅ 实机已验证 | 双目标 CI（零 `VCRUNTIME140` 校验 + Linux Miri 核心验证）与 66/66 工作区单元测试（根包 62 + `replayrs-core` 4）；x64 实机 HW + `ffmpeg` E2E 已验证 |
 | **架构** | ARM64 (`aarch64`) | ⚠️ 未验证 | 可在 Win11 ARM64 上通过 x64 模拟运行；原生 ARM64 构建未测试 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 实机已验证 | 已在 Radeon RX 9070 XT 上验证 H.264 / HEVC / AV1 硬件录制与回放（显存 `93.89 MB`） |
 | **GPU** | NVIDIA (NVENC) | ✅ 测试者已验证 | 已完成 NVIDIA GeForce RTX 5070 Ti 环境实机测试验证 |
@@ -200,8 +200,8 @@ flowchart TB
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# 运行 45 项硬件无关单元测试 / 10 项实机 E2E 测试（9 项 HW + 1 项 WinHTTP）
-cargo test
+# 运行 66 项硬件无关工作区单元测试（根包 62 + replayrs-core 4）/ 11 项实机 E2E 测试（10 项 HW + 1 项 WinHTTP）
+cargo test --workspace
 cargo test -- --ignored --test-threads=1
 
 # 生成通用安装程序（dist\ReplayRS-Setup.exe）

@@ -108,7 +108,7 @@
 - **해상도 및 프레임 페이싱**: `Native` / `1440p` / `1080p` / `720p` / `Custom` (`320×240` – `7680×4320`, NV12 짝수 자동 정렬). 고정밀 `CreateWaitableTimerExW` (`timeBeginPeriod` 미사용)와 Win11 EcoQoS 해제 + MMCSS 실시간 우선순위로 `15–120 fps`를 제어하며, 60fps 초과 시 NV12 GPU 서피스 풀을 5슬롯에서 7슬롯으로 자동 확장합니다.
 - **HDR → SDR 톤 매핑**: DXGI 측은 `IDXGIOutput5::DuplicateOutput1`(scRGB fp16 / 10-bit PQ), WGC 측은 `R16G16B16A16Float`를 캡처하여 `ID3D11VideoContext1`으로 BT.709 Studio NV12로 하드웨어 변환합니다.
 - **레이트 제어 & 링 버퍼 (`src/ring_buffer.rs`)**: Peak-Constrained `VBR` / `CBR` / `Quality`, `2–150 Mbps` (기본 `25 Mbps`), GOP `1–5초` (기본 `2초`), 리플레이 버퍼 길이 `5–600초` (기본 `60초`) 및 예상 RAM 사용량 실시간 표시. 분할 상환 O(1) GOP 정렬 제거 및 O(log N) 이진 탐색 스냅샷을 지원합니다.
-- **오디오 상세 (`src/audio.rs`)**: AAC-LC `96 / 128 / 160 / 192 kbps`, 시스템 오디오 / 마이크 독립 게인 (`0–200%`), 락프리 공유 메모리 (`Local\ReplayRS_Telemetry_V3`) 기반 실시간 스테레오 피크 VU 미터, 위상 연속 리샘플러 (`NativeResamplerState`) 및 서라운드 다운믹스를 내장합니다.
+- **오디오 상세 (`src/audio.rs`)**: AAC-LC `96 / 128 / 160 / 192 kbps`, 시스템 오디오 / 마이크 독립 게인 (`0–200%`), 락프리 공유 메모리 (`Local\ReplayRS_Telemetry_V4`) 기반 실시간 스테레오 피크 VU 미터, 위상 연속 리샘플러 (`NativeResamplerState`) 및 서라운드 다운믹스를 내장합니다.
 - **출력 & 단일 패스 FastStart (`src/mp4_fast.rs` / `src/muxer.rs` / `src/app_detect.rs`)**: `{출력 폴더}/{AppName}/{AppName}_YYYY-MM-DD_HH-MM-SS.mp4` 형식으로 저장합니다(Windows 예약어 `CON`/`NUL`, 잘못된 문자 및 파일명 충돌 안전 처리). 단일 패스로 `ftyp` + `moov` + 1초 인터리브 `mdat`를 기록해 Discord / X / YouTube / 브라우저에서 즉시 스트리밍 재생할 수 있습니다.
 - **설정 UI & 진단 (`src/ui.rs` / `src/overlay.rs` / `src/sound.rs`)**: 개요 (Bento Grid · 최근 저장된 클립 목록) + 기본 설정 (3페이지) + 고급 설정 (3페이지). 시스템 호환성 사전 점검, 리포트 복사, 설정 내보내기/가져오기, 저장 경로·단축키·언어 유지 초기화, 512 KB UTF-8 안전 로테이션 진단 로그 뷰어, Direct2D 아크릴 유리 HUD (표시 유지 중 재그리기 0회), 외부 WAV 파일이 필요 없는 프로시저럴 48 kHz 스테레오 PCM 효과음을 제공합니다.
 
@@ -174,7 +174,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ 실기 검증됨 | Windows 11 Pro 26H2 (Build 26300)에서 전체 기능 및 프로파일링 확인 |
 | **OS** | Windows 10 (1809–22H2) | 🧪 구현됨 · 실기 미검증 | Build 판별 및 API 폴백 구현됨. 물리 Win10 PC 종합 검증 미실시 |
-| **아키텍처** | x64 (`x86_64`) & x86 (`i686`) | ✅ 실기 검증됨 | 양 타깃 CI (`VCRUNTIME140` 제로 검증 + Linux Miri 코어 검증) 및 61/61 유닛 테스트, x64 실기 HW + `ffmpeg` E2E 검증 완료 |
+| **아키텍처** | x64 (`x86_64`) & x86 (`i686`) | ✅ 실기 검증됨 | 양 타깃 CI (`VCRUNTIME140` 제로 검증 + Linux Miri 코어 검증) 및 66/66 워크스페이스 유닛 테스트 (루트 62 + `replayrs-core` 4), x64 실기 HW + `ffmpeg` E2E 검증 완료 |
 | **아키텍처** | ARM64 (`aarch64`) | ⚠️ 미검증 | Win11 ARM64에서 x64 에뮬레이션으로 설치 가능. 네이티브 빌드 미검증 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 실기 검증됨 | Radeon RX 9070 XT에서 H.264 / HEVC / AV1 HW 녹화 및 리플레이 확인 (VRAM `93.89 MB`) |
 | **GPU** | NVIDIA (NVENC) | ✅ 테스터 검증됨 | NVIDIA GeForce RTX 5070 Ti 환경에서 테스터 동작 검증 완료 |
@@ -200,8 +200,8 @@ flowchart TB
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# 하드웨어 독립 유닛 테스트 45건 / 실기 E2E 테스트 10건 (HW 9 + WinHTTP 1)
-cargo test
+# 하드웨어 독립 워크스페이스 유닛 테스트 66건 (루트 62 + replayrs-core 4) / 실기 E2E 테스트 11건 (HW 10 + WinHTTP 1)
+cargo test --workspace
 cargo test -- --ignored --test-threads=1
 
 # 통합 설치 파일 생성 (dist\ReplayRS-Setup.exe)
