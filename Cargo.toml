@@ -1,6 +1,10 @@
+[workspace]
+members = [".", "crates/replayrs-core"]
+default-members = [".", "crates/replayrs-core"]
+
 [package]
 name = "replay_rs"
-version = "2.3.0"
+version = "2.4.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Warabimochiy/ReplayRS"
@@ -9,11 +13,16 @@ description = "ReplayRS - Ultra-lightweight zero-copy GPU hardware instant repla
 keywords = ["windows", "instant-replay", "screen-recorder", "gpu", "dxgi"]
 categories = ["multimedia::video", "os::windows-apis"]
 
+[features]
+default = []
+msix-store = []
+
 [[bin]]
 name = "ReplayRS"
 path = "src/main.rs"
 
 [dependencies]
+replayrs-core = { path = "crates/replayrs-core" }
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
 chrono = "0.4"
@@ -34,10 +43,14 @@ features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
+    "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
     "Win32_System_SystemInformation",
     "Win32_System_LibraryLoader",

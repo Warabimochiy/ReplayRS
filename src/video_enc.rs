@@ -2,12 +2,13 @@ use crate::capture::TrackedNv12Frame;
 use crate::compat::{self, GpuVendor};
 use crate::config::{EncoderPreference, EncoderQualityPreset, RateControlMode, VideoCodec};
 use crate::diag;
-use crate::ring_buffer::{EncodedVideoPacket, ReplayRingBuffer};
+use crate::ring_buffer::ReplayRingBuffer;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use windows::core::{implement, Interface, GUID, VARIANT};
 use windows::Win32::Foundation::S_FALSE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -148,20 +149,89 @@ impl Drop for TrackedSlotReleaser {
 
 impl IMFAsyncCallback_Impl for TrackedSlotReleaser_Impl {
     fn GetParameters(&self, pdwflags: *mut u32, pdwqueue: *mut u32) -> windows::core::Result<()> {
-        unsafe {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             if !pdwflags.is_null() {
                 *pdwflags = 0;
             }
             if !pdwqueue.is_null() {
                 *pdwqueue = 0;
             }
-        }
+        }));
         Ok(())
     }
 
     fn Invoke(&self, _pasyncresult: Option<&IMFAsyncResult>) -> windows::core::Result<()> {
-        self.release_once();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.release_once();
+        }));
         Ok(())
+    }
+}
+
+/// Lock-free heartbeat state monitored externally by `engine.rs` to detect wedged HW MFT drivers
+/// that stop emitting `METransformHaveOutput` or hang inside `GetEvent`/`ProcessOutput`.
+struct MftWatchdog {
+    epoch: Instant,
+    submitted: AtomicU64,
+    emitted: AtomicU64,
+    last_submit_ms: AtomicU64,
+    last_output_ms: AtomicU64,
+    worker_exited: AtomicBool,
+}
+
+impl MftWatchdog {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            submitted: AtomicU64::new(0),
+            emitted: AtomicU64::new(0),
+            last_submit_ms: AtomicU64::new(0),
+            last_output_ms: AtomicU64::new(0),
+            worker_exited: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    #[inline]
+    fn note_submit(&self) {
+        self.submitted.fetch_add(1, Ordering::Relaxed);
+        self.last_submit_ms.store(self.now_ms(), Ordering::Release);
+    }
+
+    #[inline]
+    fn note_output(&self) {
+        self.emitted.fetch_add(1, Ordering::Relaxed);
+        self.last_output_ms.store(self.now_ms(), Ordering::Release);
+    }
+
+    #[inline]
+    fn reset_activity(&self) {
+        let now = self.now_ms();
+        self.last_output_ms.store(now, Ordering::Release);
+        self.last_submit_ms.store(0, Ordering::Release);
+    }
+
+    /// Returns true if frames were recently submitted to the encoder, at least 1 submitted frame
+    /// has not been produced, and no output has arrived for `stall_timeout_ms`.
+    fn is_stalled(&self, stall_timeout_ms: u64) -> bool {
+        let sub = self.submitted.load(Ordering::Acquire);
+        let em = self.emitted.load(Ordering::Acquire);
+        if sub == 0 || sub <= em {
+            return false;
+        }
+        let now = self.now_ms();
+        let last_sub = self.last_submit_ms.load(Ordering::Acquire);
+        // Only flag stall if capture has actively submitted within the last 10 seconds
+        if last_sub == 0 || now.saturating_sub(last_sub) > 10_000 {
+            return false;
+        }
+        let last_out = self.last_output_ms.load(Ordering::Acquire);
+        let baseline = if last_out == 0 { last_sub } else { last_out };
+        now.saturating_sub(baseline) >= stall_timeout_ms
     }
 }
 
@@ -179,6 +249,7 @@ pub struct HardwareVideoEncoder {
     force_keyframe_flag: Arc<AtomicBool>,
     flush_flag: Arc<AtomicBool>,
     faulted_flag: Arc<AtomicBool>,
+    watchdog: Arc<MftWatchdog>,
     active_info: EncoderActiveInfo,
     worker: Option<JoinHandle<()>>,
 }
@@ -200,11 +271,13 @@ impl HardwareVideoEncoder {
         let force_keyframe_flag = Arc::new(AtomicBool::new(false));
         let flush_flag = Arc::new(AtomicBool::new(false));
         let faulted_flag = Arc::new(AtomicBool::new(false));
+        let watchdog = Arc::new(MftWatchdog::new());
 
         let stop_clone = stop_flag.clone();
         let fk_clone = force_keyframe_flag.clone();
         let flush_clone = flush_flag.clone();
         let fault_clone = faulted_flag.clone();
+        let wd_clone = watchdog.clone();
         let send_mgr = SendCom::new(dxgi_manager);
         let send_dev = SendCom::new(d3d_device);
         let send_ctx = SendCom::new(d3d_context);
@@ -246,6 +319,7 @@ impl HardwareVideoEncoder {
                                     &fk_clone,
                                     &flush_clone,
                                     &fault_clone,
+                                    &wd_clone,
                                     &ring,
                                 );
                             } else {
@@ -263,6 +337,7 @@ impl HardwareVideoEncoder {
                                     &fk_clone,
                                     &flush_clone,
                                     &fault_clone,
+                                    &wd_clone,
                                     &ring,
                                 );
                             }
@@ -285,6 +360,7 @@ impl HardwareVideoEncoder {
                     if com_ok {
                         CoUninitialize();
                     }
+                    wd_clone.worker_exited.store(true, Ordering::Release);
                 }
             })
             .map_err(|e| format!("Spawn video encoder thread: {}", e))?;
@@ -296,6 +372,7 @@ impl HardwareVideoEncoder {
                 force_keyframe_flag,
                 flush_flag,
                 faulted_flag,
+                watchdog,
                 active_info,
                 worker: Some(worker),
             }),
@@ -318,10 +395,23 @@ impl HardwareVideoEncoder {
         self.faulted_flag.load(Ordering::Acquire)
     }
 
+    /// External MFT hang watchdog check: returns true if encoded output has stalled for >= `timeout_ms`
+    /// while capture frames are actively being submitted.
+    pub fn is_stalled(&self, timeout_ms: u64) -> bool {
+        self.watchdog.is_stalled(timeout_ms)
+    }
+
+    pub fn note_capture_paused_or_resumed(&self) {
+        self.watchdog.reset_activity();
+    }
+
     pub fn submit_frame(&self, frame: GpuVideoFrame) -> bool {
         if let Some(ref tx) = self.tx {
             match tx.try_send(frame) {
-                Ok(()) => true,
+                Ok(()) => {
+                    self.watchdog.note_submit();
+                    true
+                }
                 Err(TrySendError::Full(_)) => false,
                 Err(TrySendError::Disconnected(_)) => false,
             }
@@ -337,13 +427,28 @@ impl HardwareVideoEncoder {
     pub fn request_flush_and_keyframe(&self) {
         self.flush_flag.store(true, Ordering::Release);
         self.force_keyframe_flag.store(true, Ordering::Release);
+        self.watchdog.reset_activity();
     }
 
     pub fn stop(mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         self.tx.take();
         if let Some(h) = self.worker.take() {
-            let _ = h.join();
+            // Wait up to 3.0s for clean MFT drain; if a buggy GPU driver wedged inside GetEvent(),
+            // detach rather than deadlocking the capture recovery loop indefinitely.
+            let deadline = Instant::now() + Duration::from_millis(3000);
+            while !self.watchdog.worker_exited.load(Ordering::Acquire) && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if self.watchdog.worker_exited.load(Ordering::Acquire) {
+                let _ = h.join();
+            } else {
+                diag::log_warn(
+                    "video_enc",
+                    "Video encoder thread did not exit within 3s (suspected MFT driver hang); detaching for recovery",
+                );
+            }
         }
     }
 }
@@ -806,44 +911,56 @@ unsafe fn configure_mft(
 
     let mut out_set_ok = false;
     let mut last_out_err = String::new();
-    for &prof in profile_candidates {
-        let out_type: IMFMediaType =
-            MFCreateMediaType().map_err(|e| format!("MFCreateMediaType(out): {}", e))?;
-        out_type
-            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-            .map_err(|e| format!("{e}"))?;
-        out_type
-            .SetGUID(&MF_MT_SUBTYPE, &subtype)
-            .map_err(|e| format!("{e}"))?;
-        out_type
-            .SetUINT32(&MF_MT_AVG_BITRATE, eff_bitrate_bps)
-            .map_err(|e| format!("{e}"))?;
-        out_type
-            .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-            .map_err(|e| format!("{e}"))?;
-        out_type
-            .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(opts.width, opts.height))
-            .map_err(|e| format!("{e}"))?;
-        out_type
-            .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(opts.fps, 1))
-            .map_err(|e| format!("{e}"))?;
-        out_type
-            .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
-            .map_err(|e| format!("{e}"))?;
-        if let Some(p) = prof {
-            let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, p);
-        }
-
-        match mft.SetOutputType(0, &out_type, 0) {
-            Ok(()) => {
-                out_set_ok = true;
-                break;
+    // Explicitly advertise BT.709 Limited color metadata on BOTH output and input IMFMediaTypes
+    // so HW MFTs emit bitstream VUI matching our MP4 `colr` (nclx BT.709 16-235), with graceful
+    // fallback if a driver rejects color attributes on SetOutputType.
+    'out_setup: for with_color_tags in [true, false] {
+        for &prof in profile_candidates {
+            let out_type: IMFMediaType =
+                MFCreateMediaType().map_err(|e| format!("MFCreateMediaType(out): {}", e))?;
+            out_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(|e| format!("{e}"))?;
+            out_type
+                .SetGUID(&MF_MT_SUBTYPE, &subtype)
+                .map_err(|e| format!("{e}"))?;
+            out_type
+                .SetUINT32(&MF_MT_AVG_BITRATE, eff_bitrate_bps)
+                .map_err(|e| format!("{e}"))?;
+            out_type
+                .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                .map_err(|e| format!("{e}"))?;
+            out_type
+                .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(opts.width, opts.height))
+                .map_err(|e| format!("{e}"))?;
+            out_type
+                .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(opts.fps, 1))
+                .map_err(|e| format!("{e}"))?;
+            out_type
+                .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
+                .map_err(|e| format!("{e}"))?;
+            if with_color_tags {
+                let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                let _ = out_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+                let _ = out_type
+                    .SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
             }
-            Err(e) => {
-                last_out_err = format!(
-                    "SetOutputType({:?} {}x{}@{} prof={:?}): {}",
-                    codec, opts.width, opts.height, opts.fps, prof, e
-                );
+            if let Some(p) = prof {
+                let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, p);
+            }
+
+            match mft.SetOutputType(0, &out_type, 0) {
+                Ok(()) => {
+                    out_set_ok = true;
+                    break 'out_setup;
+                }
+                Err(e) => {
+                    last_out_err = format!(
+                        "SetOutputType({:?} {}x{}@{} prof={:?} color_tags={}): {}",
+                        codec, opts.width, opts.height, opts.fps, prof, with_color_tags, e
+                    );
+                }
             }
         }
     }
@@ -995,6 +1112,7 @@ unsafe fn run_async_hw_encoder_loop(
     force_keyframe: &AtomicBool,
     flush_req: &AtomicBool,
     faulted: &AtomicBool,
+    watchdog: &MftWatchdog,
     ring: &Arc<Mutex<ReplayRingBuffer>>,
 ) {
     let Ok(event_gen) = mft.cast::<IMFMediaEventGenerator>() else {
@@ -1175,7 +1293,7 @@ unsafe fn run_async_hw_encoder_loop(
                 }
             }
         } else if ev_type == METransformHaveOutput.0 as u32 {
-            drain_one_output(
+            if drain_one_output(
                 mft,
                 codec,
                 default_frame_dur_100ns,
@@ -1183,7 +1301,9 @@ unsafe fn run_async_hw_encoder_loop(
                 &cached_out_sample,
                 ring,
                 &mut out_state,
-            );
+            ) {
+                watchdog.note_output();
+            }
             if out_state.consecutive_errors >= 15 {
                 diag::log_error(
                     "video_enc",
@@ -1215,6 +1335,7 @@ unsafe fn run_sync_sw_encoder_loop(
     force_keyframe: &AtomicBool,
     flush_req: &AtomicBool,
     faulted: &AtomicBool,
+    watchdog: &MftWatchdog,
     ring: &Arc<Mutex<ReplayRingBuffer>>,
 ) {
     let staging_desc = D3D11_TEXTURE2D_DESC {
@@ -1350,7 +1471,9 @@ unsafe fn run_sync_sw_encoder_loop(
                     &cached_out_sample,
                     ring,
                     &mut out_state,
-                ) {}
+                ) {
+                    watchdog.note_output();
+                }
                 mft.ProcessInput(0, &in_sample, 0).is_ok()
             }
             Err(_) => false,
@@ -1367,7 +1490,9 @@ unsafe fn run_sync_sw_encoder_loop(
                 &cached_out_sample,
                 ring,
                 &mut out_state,
-            ) {}
+            ) {
+                watchdog.note_output();
+            }
             if out_state.consecutive_errors >= 15 {
                 diag::log_error(
                     "video_enc",
@@ -1505,8 +1630,7 @@ unsafe fn drain_one_output(
                         let mut cur_len = 0u32;
                         if mbuf.Lock(&mut ptr, None, Some(&mut cur_len)).is_ok() {
                             if !ptr.is_null() && cur_len > 0 {
-                                let bytes: Arc<[u8]> =
-                                    Arc::from(std::slice::from_raw_parts(ptr, cur_len as usize));
+                                let raw_slice = std::slice::from_raw_parts(ptr, cur_len as usize);
                                 let pts = out_state.resolve_output_pts(
                                     sample.GetSampleTime().ok(),
                                     default_frame_dur_100ns,
@@ -1527,7 +1651,7 @@ unsafe fn drain_one_output(
                                 // skip bitstream scanning on non-cleanpoint P-frames (zero CPU cost!).
                                 let is_keyframe = clean_pt
                                     || (!out_state.proven_clean_point
-                                        && detect_idr_fallback(codec, &bytes));
+                                        && detect_idr_fallback(codec, raw_slice));
 
                                 // Critical encoding reliability guard:
                                 // Many HW MFTs leave MF_MT_MPEG_SEQUENCE_HEADER empty at startup and
@@ -1535,7 +1659,7 @@ unsafe fn drain_one_output(
                                 // and cache parameter sets into ring.meta.video_seq_header so clips
                                 // saved hours later (after ring wraparound!) ALWAYS have valid headers!
                                 let extracted_seq = if is_keyframe && !out_state.seq_hdr_cached {
-                                    let seq = extract_parameter_sets_from_packet(codec, &bytes);
+                                    let seq = extract_parameter_sets_from_packet(codec, raw_slice);
                                     if !seq.is_empty() {
                                         out_state.seq_hdr_cached = true;
                                         Some(seq)
@@ -1550,12 +1674,7 @@ unsafe fn drain_one_output(
                                     if let Some(seq) = extracted_seq {
                                         rb.update_video_seq_header(seq);
                                     }
-                                    rb.push_video(EncodedVideoPacket {
-                                        data: bytes,
-                                        pts_100ns: pts,
-                                        duration_100ns: dur,
-                                        is_keyframe,
-                                    });
+                                    rb.push_video_slice(raw_slice, pts, dur, is_keyframe);
                                 }
                                 produced = true;
                             }

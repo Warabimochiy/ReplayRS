@@ -426,7 +426,7 @@ unsafe extern "system" fn hud_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -440,7 +440,8 @@ unsafe extern "system" fn hud_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
+    }))
+    .unwrap_or(LRESULT(0))
 }
 
 #[allow(clippy::too_many_arguments)]

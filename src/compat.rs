@@ -21,6 +21,10 @@ use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE,
+    REG_DWORD, REG_VALUE_TYPE,
+};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,9 +159,46 @@ pub struct CompatReport {
     pub gpus: Vec<GpuAdapterInfo>,
     pub encoders: Vec<VideoEncoderInfo>,
     pub codecs: CodecCompatMatrix,
+    pub mpo_disabled_by_registry: bool,
+    pub media_feature_pack_missing: bool,
     pub is_portable: bool,
     pub output_dir_writable: bool,
     pub output_free_gb: Option<f64>,
+}
+
+/// Check `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode`: DWORD `5` indicates Multi-Plane
+/// Overlay (MPO) has been disabled by user/registry (useful for diagnosing VRR + DWM stutter).
+pub fn query_mpo_disabled_by_registry() -> bool {
+    let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Windows\\Dwm\0".encode_utf16().collect();
+    let val_name: Vec<u16> = "OverlayTestMode\0".encode_utf16().collect();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut reg_type = REG_VALUE_TYPE(0);
+        let mut data: u32 = 0;
+        let mut data_len: u32 = std::mem::size_of::<u32>() as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some(&mut data as *mut u32 as *mut u8),
+            Some(&mut data_len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        ok && reg_type == REG_DWORD && data == 5
+    }
 }
 
 #[repr(C)]
@@ -482,11 +523,17 @@ pub fn probe_system_compat(output_dir: &str) -> CompatReport {
             (VideoCodec::Av1, false) => codecs.av1_sw = true,
         }
     }
+    let mpo_disabled_by_registry = query_mpo_disabled_by_registry();
+    // On Windows N / KN editions without the Media Feature Pack, even the built-in Microsoft
+    // H.264 Software Encoder MFT is absent and Media Foundation encoding cannot run.
+    let media_feature_pack_missing = !codecs.h264_hw && !codecs.h264_sw;
     CompatReport {
         os,
         gpus,
         encoders,
         codecs,
+        mpo_disabled_by_registry,
+        media_feature_pack_missing,
         is_portable: config::is_portable_mode(),
         output_dir_writable: check_dir_writable(output_dir),
         output_free_gb: query_free_disk_gb(output_dir),
@@ -516,13 +563,23 @@ impl CompatReport {
         ));
         s.push_str(&format!("UI Language: {} ({})\n", lang.native_name(), lang.iso_code()));
         s.push_str(&format!(
-            "OS: {} | WDA_Exclude={} | WGC={} | WGC_Borderless={} | DWM={}\n",
+            "OS: {} | WDA_Exclude={} | WGC={} | WGC_Borderless={} | DWM={} | MPO={}\n",
             self.os.display_label(),
             self.os.supports_wda_exclude,
             self.os.supports_wgc,
             self.os.supports_wgc_borderless,
-            self.os.dwm_composition
+            self.os.dwm_composition,
+            if self.mpo_disabled_by_registry {
+                "Disabled (OverlayTestMode=5)"
+            } else {
+                "Enabled (Default)"
+            }
         ));
+        if self.media_feature_pack_missing {
+            s.push_str(
+                "WARNING: Media Feature Pack appears missing (no H.264 HW/SW Media Foundation encoder found; required on Windows N/KN editions)\n",
+            );
+        }
         s.push_str(&format!(
             "Storage Mode: {}\n",
             if self.is_portable {

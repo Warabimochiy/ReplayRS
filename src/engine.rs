@@ -239,12 +239,24 @@ impl ReplayEngine {
                         while !stop_clone.load(Ordering::Relaxed) {
                             let explicit_reinit = reinit_clone.swap(false, Ordering::AcqRel);
                             let encoder_faulted = !explicit_reinit && enc.is_faulted();
-                            if explicit_reinit || encoder_faulted {
+                            let encoder_stalled = !explicit_reinit
+                                && !encoder_faulted
+                                && !paused_clone.load(Ordering::Relaxed)
+                                && enc.is_stalled(5_000);
+                            if explicit_reinit || encoder_faulted || encoder_stalled {
                                 if explicit_reinit {
                                     audio_shared_clone.request_redetect();
                                 }
+                                if encoder_stalled {
+                                    diag::log_error(
+                                        "engine",
+                                        "MFT ProcessOutput hang watchdog triggered (>=5s without encoded output); rebuilding pipeline",
+                                    );
+                                }
                                 let reason = if explicit_reinit {
                                     "Display/Device Redetect"
+                                } else if encoder_stalled {
+                                    "Encoder Hang Watchdog Recovery"
                                 } else {
                                     "Video Encoder Fault Recovery"
                                 };
@@ -290,6 +302,7 @@ impl ReplayEngine {
                             if paused_clone.load(Ordering::Relaxed) {
                                 if !was_paused {
                                     was_paused = true;
+                                    enc.note_capture_paused_or_resumed();
                                     cap.trim_gpu_memory();
                                     trimmed_for_idle = true;
                                 }
@@ -314,40 +327,84 @@ impl ReplayEngine {
                                 force_submit_once = true;
                             }
 
-                            let p_ns = paused_accum_clone.load(Ordering::Acquire);
-                            let target_ns = ((frame_idx as u128 * 1_000_000_000) / fps_u128) as u64;
-                            let active_now_ns = (Instant::now().duration_since(epoch).as_nanos()
-                                as u64)
-                                .saturating_sub(p_ns);
+                            // Determine if we are in deep static idle (>5.0s unchanged screen with
+                            // Smart Idle VFR enabled on DXGI): instead of waking 60-120x/sec on the
+                            // high-res waitable timer, block directly inside kernel AcquireNextFrame(40)
+                            // for higher CPU C-State residency AND instant <1ms wake on real present!
+                            let deep_dxgi_idle = idle_vfr
+                                && cap.is_dxgi()
+                                && !force_submit_once
+                                && last_submitted_pts_100ns >= 0
+                                && last_fresh_pts_100ns >= 0
+                                && last_pts_100ns.saturating_sub(last_fresh_pts_100ns)
+                                    >= idle_grace_100ns;
 
-                            if target_ns > active_now_ns + 150_000_000 {
-                                frame_idx =
-                                    ((active_now_ns as u128 * fps_u128) / 1_000_000_000) as u64;
-                            } else if target_ns > active_now_ns {
-                                let wait_ns = (target_ns - active_now_ns).min(100_000_000);
-                                if let Some(ht) = htimer {
-                                    let due_100ns = -((wait_ns / 100).max(1) as i64);
-                                    unsafe {
-                                        if SetWaitableTimer(ht, &due_100ns, 0, None, None, false)
-                                            .is_ok()
-                                        {
-                                            WaitForSingleObject(ht, 120);
-                                        } else {
-                                            thread::sleep(Duration::from_nanos(wait_ns));
+                            if !deep_dxgi_idle {
+                                let p_ns = paused_accum_clone.load(Ordering::Acquire);
+                                let target_ns =
+                                    ((frame_idx as u128 * 1_000_000_000) / fps_u128) as u64;
+                                let active_now_ns = (Instant::now().duration_since(epoch).as_nanos()
+                                    as u64)
+                                    .saturating_sub(p_ns);
+
+                                if target_ns > active_now_ns + 150_000_000 {
+                                    frame_idx = ((active_now_ns as u128 * fps_u128)
+                                        / 1_000_000_000)
+                                        as u64;
+                                } else if target_ns > active_now_ns {
+                                    let wait_ns = (target_ns - active_now_ns).min(100_000_000);
+                                    if let Some(ht) = htimer {
+                                        let due_100ns = -((wait_ns / 100).max(1) as i64);
+                                        unsafe {
+                                            if SetWaitableTimer(ht, &due_100ns, 0, None, None, false)
+                                                .is_ok()
+                                            {
+                                                WaitForSingleObject(ht, 120);
+                                            } else {
+                                                thread::sleep(Duration::from_nanos(wait_ns));
+                                            }
                                         }
+                                    } else {
+                                        thread::sleep(Duration::from_nanos(wait_ns));
                                     }
-                                } else {
-                                    thread::sleep(Duration::from_nanos(wait_ns));
+                                } else if active_now_ns - target_ns > 150_000_000 {
+                                    frame_idx = ((active_now_ns as u128 * fps_u128)
+                                        / 1_000_000_000)
+                                        as u64;
                                 }
-                            } else if active_now_ns - target_ns > 150_000_000 {
-                                frame_idx =
-                                    ((active_now_ns as u128 * fps_u128) / 1_000_000_000) as u64;
                             }
 
                             if stop_clone.load(Ordering::Relaxed)
                                 || paused_clone.load(Ordering::Relaxed)
                             {
                                 continue;
+                            }
+
+                            // Use 2ms AcquireNextFrame timeout during active capture to catch imminent
+                            // VSync flips without duplicating the previous frame; kernel-blocking 40ms
+                            // during deep DXGI static idle to maximize CPU C-State residency.
+                            let cap_timeout_ms = if deep_dxgi_idle {
+                                40
+                            } else if !idle_vfr
+                                || last_fresh_pts_100ns < 0
+                                || last_pts_100ns.saturating_sub(last_fresh_pts_100ns)
+                                    < idle_grace_100ns
+                            {
+                                2
+                            } else {
+                                0
+                            };
+
+                            let poll_res = cap.capture_nv12(cap_timeout_ms);
+
+                            // Re-sync rational frame-grid PTS to wall-clock after deep DXGI idle wait
+                            if deep_dxgi_idle {
+                                let p_ns = paused_accum_clone.load(Ordering::Acquire);
+                                let active_now_ns = (Instant::now().duration_since(epoch).as_nanos()
+                                    as u64)
+                                    .saturating_sub(p_ns);
+                                frame_idx =
+                                    ((active_now_ns as u128 * fps_u128) / 1_000_000_000) as u64;
                             }
 
                             // Exact rational frame-grid PTS eliminates ±0.5ms OS timer jitter in MP4 stts
@@ -357,14 +414,7 @@ impl ReplayEngine {
                             last_pts_100ns = pts_100ns;
                             frame_idx += 1;
 
-                            // Use 2ms AcquireNextFrame timeout during active capture to catch imminent
-                            // VSync flips without duplicating the previous frame; 0ms during static idle.
-                            let in_grace_pre = last_fresh_pts_100ns < 0
-                                || pts_100ns.saturating_sub(last_fresh_pts_100ns)
-                                    < idle_grace_100ns;
-                            let cap_timeout_ms = if !idle_vfr || in_grace_pre { 2 } else { 0 };
-
-                            match cap.capture_nv12(cap_timeout_ms) {
+                            match poll_res {
                                 Ok(CapturePoll::Fresh(tracked)) => {
                                     consecutive_transient_errs = 0;
                                     trimmed_for_idle = false;

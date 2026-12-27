@@ -2,6 +2,47 @@
 
 All notable changes to **ReplayRS** are documented in this file.
 
+## [2.4.0] - 2026-12-27
+
+Next-generation reliability, crash-resilience, long-running memory hygiene, zero-daemon-overhead clip workflow, and Miri/SLSA supply-chain hardening release.
+
+### Crash-Resilient Live Recording & Zero-Daemon-Overhead Clip Tools
+- **Pure-Rust Hybrid MP4 Live Recording (`src/hybrid_mp4.rs`, `src/muxer.rs`)**:
+  - Replaced progressive `IMFSinkWriter` as the primary manual live recording (`Ctrl+Alt+F9`) writer with a Pure-Rust OBS-style **Hybrid MP4** (`[ftyp][free(16)][init moov (mvex/trex)][moof+mdat]...`) that flushes every 1-second GOP fragment sequentially to disk so BSOD, GPU driver crash, or power loss never destroys an active recording.
+  - On clean stop, completes via millisecond **zero-copy progressive Soft-Remux** (appending progressive `moov` with `co64` >4 GiB safety at EOF and overwriting the leading 16-byte `free` box with a 64-bit `mdat` header covering all fragments — zero multi-GB file copy, full Explorer / Premiere / Resolve / Discord / FFmpeg compatibility, ISO 2-track `System Audio` / `Microphone` labels preserved).
+  - Added in-place **`repair_hybrid_mp4()`** crash recovery tool exposed in **Settings → Diagnostics → Repair Unfinished MP4** (trims any partial trailing crash debris and completes Soft-Remux). Verified with real HW HEVC+AAC crash truncation + `ffmpeg -v error` + `IMFSourceReader`.
+- **Pure-Rust 1-Second GOP Lossless Fast Trimmer & Discord Clipboard Copy (`src/mp4_trim.rs`, `src/ui.rs`, `src/i18n.rs`)**:
+  - Runs exclusively inside the isolated `--settings` UI process (**zero daemon overhead, zero external FFmpeg**): parses any progressive MP4 (`stco`/`co64`, FastStart or EOF `moov`, H.264/HEVC/AV1, 0/1/2 AAC tracks), snaps start to the preceding keyframe (`stss`), and writes a single-pass FastStart MP4.
+  - Added inline **Last 30s** lossless trim, **Copy** (`CF_HDROP` clipboard file copy for instant `Ctrl+V` paste into Discord / Explorer), and 2-step Recycle Bin **Delete** buttons to Recent Saved Clips (`Overview`), plus disabled accidental UI label text selection (`selectable_labels = false`).
+- **Secondary Quick Save Hotkey (`src/config.rs`, `src/tray.rs`, `src/ui.rs`)**:
+  - Added optional secondary Quick Save hotkey (default `Ctrl+Alt+F10`, configurable 15/30/45/60 s) on the dedicated `hotkey_listener` thread slicing directly from the existing ring buffer with **zero extra RAM or GPU overhead**.
+
+### Long-Running Memory, C-State, Color & Pipeline Reliability
+- **Chunked Slab Ring Buffer & `crates/replayrs-core` Workspace (`crates/replayrs-core`, `src/ring_buffer.rs`, `src/video_enc.rs`, `src/audio.rs`)**:
+  - Extracted OS-independent memory-critical primitives (`SpscAudioRing` `NonNull<i16>` and `SlabPool` `Arc<SlabChunk>` + `PacketBytes`) into a pure-Rust `crates/replayrs-core` crate verified on **Linux CI with Clippy and Miri** (`cargo +nightly miri test -p replayrs-core`).
+  - Replaced per-packet `Arc<[u8]>` heap allocations with fixed-size reusable `Arc<SlabChunk>` slabs (`2 MiB` x64 / `1 MiB` x86) recycled via `Arc::get_mut` once ring & snapshot references drop — cutting multi-hour heap allocations by **>99%** while keeping O(1) zero-copy snapshots and adding a defensive `3 GiB` 64-bit RAM ceiling guard alongside the `768 MiB` 32-bit guard.
+- **MFT Output Color Metadata Parity (`src/video_enc.rs`)**:
+  - Explicitly sets BT.709 Limited color metadata (`Primaries`, `YUVMatrix`, `TransferFunction`, `NominalRange`) on **both** output and input `IMFMediaType` (with graceful fallback), eliminating VUI-to-MP4 `colr` mismatches.
+- **External MFT `ProcessOutput` Hang Watchdog & TDR HRESULT Logging (`src/video_enc.rs`, `src/engine.rs`, `src/capture.rs`, `src/wgc_capture.rs`)**:
+  - Added lock-free `MftWatchdog` monitored externally by `engine.rs` (triggers full pipeline rebuild after `>= 5 s` with submitted frames and zero encoded output, with 3 s bounded detach on stop to prevent deadlock on wedged GPU drivers).
+  - Logs exact `ID3D11Device::GetDeviceRemovedReason()` HRESULT (`DXGI_ERROR_DEVICE_HUNG`, `DEVICE_RESET`, `DRIVER_INTERNAL_ERROR`, etc.) before releasing lost devices.
+- **Deep Static-Idle C-State Optimization (`src/engine.rs`)**:
+  - During deep DXGI static idle (`> 5.0 s` unchanged screen with Smart Idle VFR), blocks directly inside kernel `AcquireNextFrame(40)` instead of waking 60–120×/s on the high-resolution waitable timer, increasing CPU C-State residency while preserving `< 1 ms` wake-on-present.
+- **Windows Power, Lock Screen & Diagnostics (`src/tray.rs`, `src/compat.rs`)**:
+  - Registered `WTSRegisterSessionNotification` / `WTSUnRegisterSessionNotification` on the hidden top-level daemon window to auto-pause + `Trim()` on `WTS_SESSION_LOCK` and auto-resume + reinit on `WTS_SESSION_UNLOCK`.
+  - Handled `PBT_APMSUSPEND` (finalizes active Hybrid MP4 before sleep + auto-pause) and `PBT_APMPOWERSTATUSCHANGE` (optional laptop **Auto-Pause on Battery Power**, `auto_pause_on_battery`).
+  - Added **Multi-Plane Overlay (MPO)** registry status (`OverlayTestMode`) and **Windows N/KN Edition Media Feature Pack** missing detection to `--compat-report`.
+
+### Security, Supply Chain & Distribution
+- **Shared Memory SDDL DACL & NaN/Inf Fix (`src/telemetry.rs`)**: Applied an explicit current-user-SID SDDL DACL (`D:P(A;;GA;;;<sid>)(A;;GA;;;BA)(A;;GA;;;SY)`) to `Local\ReplayRS_Telemetry_V3`, fixed `NaN` passthrough in `read_audio_peaks()` via `is_finite()`, and validated `magic`/`version`/finite bounds on read.
+- **FFI Panic Safety (`src/tray.rs`, `src/overlay.rs`, `src/video_enc.rs`, `src/audio.rs`)**: Wrapped Win32 `WndProc` and COM callback implementations in `std::panic::catch_unwind`.
+- **MSIX Feature Flag & SLSA Build Provenance (`Cargo.toml`, `src/updater.rs`, `.github/workflows/*.yml`)**: Added `--features msix-store` to cleanly disable the self-updater for Microsoft Store MSIX packaging, added Linux Miri CI job for `replayrs-core`, and added `actions/attest-build-provenance@v2` to Release CI.
+
+### Verification
+- **Unit tests**: **`61/61` passing** (`57` root + `4` `replayrs-core`) on both x64 and x86 (0 warnings), plus `--features msix-store` check.
+- **Live HW E2E (AMD RX 9070 XT + `ffmpeg`/`ffprobe`)**: Verified Hybrid MP4 2-track live recording (`["1,1,System Audio", "2,0,Microphone"]`, `max_gap=16.7 ms`, `gaps>25 ms=0`), real HW HEVC+AAC crash truncation → `repair_hybrid_mp4` → `trim_mp4_lossless` (`ffmpeg -v error` 0 errors), and native HEVC/H.264 smooth capture (`dropped=0`).
+- **Tester / Unverified Status**: NVIDIA GeForce RTX 5070 Ti tester-verified; Intel QSV, Windows 10, physical HDR displays, and Bluetooth HFP / 5.1–7.1 surround remain honestly marked as unverified on physical hardware.
+
 ## [2.3.0] - 2026-12-22
 
 Comprehensive 8-item optimization audit & hardening release: **`-26.6%` dedicated VRAM** (`127.88 MB → 93.89 MB` on WQHD with 3-slot NV12 headroom), dedicated hotkey thread, sound lock-free SPSC audio ring with 22 ms offset-compensated min-queue-depth PLL & exact rational AAC PTS (`0.000 ms/hr` drift + discontinuity re-anchoring), ISO/FFmpeg-standard 2-track MP4 audio ordering (`System Audio` / `Microphone`), Windows 11 EcoQoS opt-out, cross-vendor `ICodecAPI::IsModifiable` hygiene, zero `VCRUNTIME140.dll` standalone distribution (`+crt-static`), software Direct2D HUD (`0.00 MB` VRAM leak), and **NVIDIA GeForce RTX 5070 Ti** tester verification.

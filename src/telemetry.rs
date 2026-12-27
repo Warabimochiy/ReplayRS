@@ -1,12 +1,21 @@
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    TOKEN_USER,
+};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
     MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 const SHM_NAME: &str = "Local\\ReplayRS_Telemetry_V3";
 const SHM_MAGIC: u32 = 0x5250_5253; // "RPRS"
@@ -122,20 +131,122 @@ pub struct SharedTelemetry {
 unsafe impl Send for SharedTelemetry {}
 unsafe impl Sync for SharedTelemetry {}
 
+/// RAII holder for a Win32 `LocalAlloc`-allocated `PSECURITY_DESCRIPTOR` built from SDDL.
+struct SddlSecurityGuard {
+    sd: PSECURITY_DESCRIPTOR,
+}
+
+impl SddlSecurityGuard {
+    /// Build a restrictive DACL allowing full access ONLY to the current user's SID,
+    /// Built-in Administrators (`BA`), and LocalSystem (`SY`). This allows an elevated daemon
+    /// and a standard-user Settings UI belonging to the same interactive user to share telemetry
+    /// while blocking other users and low-integrity sandboxes.
+    unsafe fn current_user_dacl() -> Option<Self> {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return None;
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 || needed > 4096 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut _),
+            needed,
+            &mut needed,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        if !ok {
+            return None;
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_pwstr = PWSTR::null();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid_pwstr).is_err() || sid_pwstr.is_null() {
+            return None;
+        }
+        let sid_str = sid_pwstr.to_string().ok();
+        let _ = LocalFree(HLOCAL(sid_pwstr.0 as *mut _));
+        let sid_str = sid_str?;
+
+        let sddl = format!("D:P(A;;GA;;;{})(A;;GA;;;BA)(A;;GA;;;SY)", sid_str);
+        let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_w.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .is_err()
+            || sd.0.is_null()
+        {
+            return None;
+        }
+        Some(Self { sd })
+    }
+
+    fn as_security_attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.sd.0,
+            bInheritHandle: false.into(),
+        }
+    }
+}
+
+impl Drop for SddlSecurityGuard {
+    fn drop(&mut self) {
+        if !self.sd.0.is_null() {
+            unsafe {
+                let _ = LocalFree(HLOCAL(self.sd.0));
+            }
+        }
+    }
+}
+
+#[inline]
+fn sanitize_unit_f32(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 impl SharedTelemetry {
-    /// Create or open the pagefile-backed shared memory region (0 disk I/O).
+    /// Create or open the pagefile-backed shared memory region (0 disk I/O) with an explicit
+    /// current-user SDDL DACL (never NULL DACL).
     pub fn create_or_open() -> Option<Self> {
         unsafe {
             let name: Vec<u16> = SHM_NAME.encode_utf16().chain(std::iter::once(0)).collect();
             let size = std::mem::size_of::<SharedTelemetryLayout>() as u32;
+            let sd_guard = SddlSecurityGuard::current_user_dacl();
+            let sa_opt = sd_guard.as_ref().map(|g| g.as_security_attributes());
             let handle = CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
-                None,
+                sa_opt.as_ref().map(|sa| sa as *const SECURITY_ATTRIBUTES),
                 PAGE_READWRITE,
                 0,
                 size,
                 PCWSTR(name.as_ptr()),
             )
+            .or_else(|_| {
+                // Graceful fallback to default process DACL if SDDL mapping is rejected
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    None,
+                    PAGE_READWRITE,
+                    0,
+                    size,
+                    PCWSTR(name.as_ptr()),
+                )
+            })
             .ok()?;
             let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size as usize);
             if view.Value.is_null() {
@@ -227,10 +338,10 @@ impl SharedTelemetry {
     pub fn read_audio_peaks(&self) -> AudioLevels {
         let l = self.layout();
         AudioLevels {
-            sys_l: f32::from_bits(l.sys_peak_l_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
-            sys_r: f32::from_bits(l.sys_peak_r_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
-            mic_l: f32::from_bits(l.mic_peak_l_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
-            mic_r: f32::from_bits(l.mic_peak_r_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0),
+            sys_l: sanitize_unit_f32(f32::from_bits(l.sys_peak_l_bits.load(Ordering::Relaxed))),
+            sys_r: sanitize_unit_f32(f32::from_bits(l.sys_peak_r_bits.load(Ordering::Relaxed))),
+            mic_l: sanitize_unit_f32(f32::from_bits(l.mic_peak_l_bits.load(Ordering::Relaxed))),
+            mic_r: sanitize_unit_f32(f32::from_bits(l.mic_peak_r_bits.load(Ordering::Relaxed))),
         }
     }
 
@@ -283,13 +394,28 @@ impl SharedTelemetry {
     pub fn read_snapshot(&self) -> TelemetrySnapshot {
         let p = self.view.Value as *const SharedTelemetryLayout;
         unsafe {
+            if (*p).magic.load(Ordering::Acquire) != SHM_MAGIC
+                || (*p).version.load(Ordering::Acquire) != SHM_VERSION
+            {
+                return TelemetrySnapshot::default();
+            }
+            let raw_buf_sec = (*p).buffered_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+            let raw_ram_mb = (*p).ram_kb.load(Ordering::Relaxed) as f64 / 1024.0;
             let mut snap = TelemetrySnapshot {
                 running: (*p).running.load(Ordering::Relaxed) != 0,
                 paused: (*p).paused.load(Ordering::Relaxed) != 0,
                 live_rec: (*p).live_rec.load(Ordering::Relaxed) != 0,
                 live_rec_sec: (*p).live_rec_sec.load(Ordering::Relaxed),
-                buffered_sec: (*p).buffered_ms.load(Ordering::Relaxed) as f64 / 1000.0,
-                ram_mb: (*p).ram_kb.load(Ordering::Relaxed) as f64 / 1024.0,
+                buffered_sec: if raw_buf_sec.is_finite() {
+                    raw_buf_sec.clamp(0.0, 86_400.0)
+                } else {
+                    0.0
+                },
+                ram_mb: if raw_ram_mb.is_finite() {
+                    raw_ram_mb.clamp(0.0, 1_048_576.0)
+                } else {
+                    0.0
+                },
                 frames: (*p).frames.load(Ordering::Relaxed),
                 dropped: (*p).dropped.load(Ordering::Relaxed),
                 recovery_count: (*p).recovery_count.load(Ordering::Relaxed),
@@ -379,4 +505,33 @@ unsafe fn read_cstr_buf_raw(src: *const u8, cap: usize) -> String {
         local.push(b);
     }
     String::from_utf8_lossy(&local).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_unit_f32_rejects_nan_and_inf() {
+        assert_eq!(sanitize_unit_f32(f32::NAN), 0.0);
+        assert_eq!(sanitize_unit_f32(f32::INFINITY), 0.0);
+        assert_eq!(sanitize_unit_f32(f32::NEG_INFINITY), 0.0);
+        assert_eq!(sanitize_unit_f32(-0.5), 0.0);
+        assert_eq!(sanitize_unit_f32(1.5), 1.0);
+        assert!((sanitize_unit_f32(0.42) - 0.42).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sddl_dacl_creates_and_roundtrips_telemetry() {
+        let guard = unsafe { SddlSecurityGuard::current_user_dacl() };
+        assert!(guard.is_some(), "Expected valid current-user SDDL security descriptor");
+
+        let shm = SharedTelemetry::create_or_open().expect("create_or_open");
+        shm.update_audio_peaks(f32::NAN, f32::INFINITY, 0.75, -1.0);
+        let peaks = shm.read_audio_peaks();
+        assert_eq!(peaks.sys_l, 0.0);
+        assert_eq!(peaks.sys_r, 0.0);
+        assert!((peaks.mic_l - 0.75).abs() < 1e-6);
+        assert_eq!(peaks.mic_r, 0.0);
+    }
 }

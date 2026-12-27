@@ -98,7 +98,7 @@
 | **캡처** | 전체 모니터 (`DXGI` 커서 즉시 재시도 + 하이브리드 GPU 시 `WGC` 자동 폴백) · 특정 창 (**PUBG 등 독점 전체 화면 최소화 `[Min]` 및 가상 데스크톱 감지** / WGC 지연 연결 및 복원 자동 재연결) · 멀티 모니터 혼합 DPI 드래그 영역 지정 (`Region`) · 하드웨어 HDR→SDR 톤 매핑 · `15–120 fps` |
 | **인코딩 & 버퍼** | **AV1 / HEVC / H.264** · 멀티 벤더 HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · **EcoQoS 해제 (`StateMask=0`) + MMCSS + 선택적 `+1` GPU 우선순위** · 최적화 NV12 풀 (`6–8`, 큐 `3–5`) & WGC `2` 버퍼 (`93.89 MB` VRAM) · `ICodecAPI::IsModifiable` 준수 / `Speed`·`Balanced` / 선택 `DPB=1` · **정지 화면 스마트 VFR (`Trim()` 병행)** · 유리수 그리드 `60.000 fps` · `5–600초` RAM 버퍼 |
 | **오디오** | 이벤트 기반 **WASAPI** (시스템 오디오 + 마이크 동시 녹음) · **락프리 SPSC 링 (`32,768` 샘플) + 22 ms 오프셋 보정 최소 큐 깊이 EMA 드리프트 PLL + 유리수 AAC PTS (`0.000 ms/hr` 드리프트)** · `DATA_DISCONTINUITY` 모니터링 · 기본 장치 자동 추적 · 블루투스 HFP / 5.1·7.1 리샘플러 · ISO 표준 1/2트랙 AAC-LC (`System Audio` / `Microphone`) |
-| **저장 & 수동 녹화** | **순수 Rust 단일 패스 네이티브 FastStart MP4 먹서** (SSE2/SWAR 스캔 · `pasp`/`colr`/보호 `esds`/CFR `stts=1` · 1.35 GiB **`408.7 ms`** 즉시 저장 · `SendStreamTick` Finalize 보호 및 `IMFSinkWriter` 폴백) · **전용 단축키 스레드 분리** · UIPI 권한 진단 · 앱별 폴더 정리 · 이중 인코딩 없는 수동 라이브 녹화 |
+| **저장 & 수동 녹화** | **순수 Rust 단일 패스 FastStart MP4** (1.35 GiB **`408.7 ms`**) · **크래시 내성 순수 Rust Hybrid MP4 수동 녹화** (1초 GOP 순차 플러시 · 정지 시 ms급 제로카피 Soft-Remux · 미완료 MP4 복구 UI) · **청크 슬랩 링 버퍼 (`Arc<SlabChunk>`, 힙 할당 >99% 절감)** · **보조 빠른 저장 단축키 (최근 30초 · 추가 RAM 0)** · **무손실 1초 GOP 트리밍 & `CF_HDROP` 클립보드 복사 (Discord `Ctrl+V` 즉시 전송)** · 절전/잠금/배터리 자동 일시정지 & 5초 MFT 멈춤 감시 |
 | **UI · HUD · 트레이 · 업데이트** | Apple HIG × Fluent 2 × Linear 7페이지 다크 설정 UI (`Ctrl+K` 다국어 검색 · 실시간 반영) · **앱 내 버전 표시 및 WinHTTP + SHA-256 자동 업데이트** · **소프트웨어 Direct2D** 아크릴 알림 HUD 및 `● REC` 배지 (VRAM 누수 `0.00 MB` · 녹화 제외 기본 ON) · 자가 복구 3상태 트레이 · 합성 효과음 "Velvet Double Tap" |
 | **다국어 & 마이그레이션** | **4개 언어 런타임 즉시 전환** (`Auto` / `JA` / `EN` / `ZH-CN` / `KO`) · 포터블 모드 · 기존 `AmdReplayRS` 설정 및 자동 실행 자동 마이그레이션 |
 
@@ -174,7 +174,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ 실기 검증됨 | Windows 11 Pro 26H2 (Build 26300)에서 전체 기능 및 프로파일링 확인 |
 | **OS** | Windows 10 (1809–22H2) | 🧪 구현됨 · 실기 미검증 | Build 판별 및 API 폴백 구현됨. 물리 Win10 PC 종합 검증 미실시 |
-| **아키텍처** | x64 (`x86_64`) & x86 (`i686`) | ✅ 실기 검증됨 | 양 타깃 CI (`VCRUNTIME140` 제로 검증) 및 유닛 테스트 45/45, x64 실기 E2E 10/10 (HW 9 + WinHTTP 1) |
+| **아키텍처** | x64 (`x86_64`) & x86 (`i686`) | ✅ 실기 검증됨 | 양 타깃 CI (`VCRUNTIME140` 제로 검증 + Linux Miri 코어 검증) 및 61/61 유닛 테스트, x64 실기 HW + `ffmpeg` E2E 검증 완료 |
 | **아키텍처** | ARM64 (`aarch64`) | ⚠️ 미검증 | Win11 ARM64에서 x64 에뮬레이션으로 설치 가능. 네이티브 빌드 미검증 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 실기 검증됨 | Radeon RX 9070 XT에서 H.264 / HEVC / AV1 HW 녹화 및 리플레이 확인 (VRAM `93.89 MB`) |
 | **GPU** | NVIDIA (NVENC) | ✅ 테스터 검증됨 | NVIDIA GeForce RTX 5070 Ti 환경에서 테스터 동작 검증 완료 |

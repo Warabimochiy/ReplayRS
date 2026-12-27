@@ -230,6 +230,7 @@ pub struct AppConfig {
     pub filename_prefix: String,
     pub mp4_faststart: bool,
     pub idle_vfr_power_save: bool,
+    pub auto_pause_on_battery: bool,
     pub play_save_sound: bool,
     pub save_sound_volume: f32, // 0.0..2.0
     pub show_save_overlay: bool,
@@ -238,6 +239,9 @@ pub struct AppConfig {
     pub overlay_corner: OverlayCorner,
     pub overlay_duration_ms: u32,
     pub save_hotkey: HotkeyConfig,
+    pub enable_quick_save_hotkey: bool,
+    pub quick_save_duration_sec: u32,
+    pub quick_save_hotkey: HotkeyConfig,
     pub enable_record_hotkey: bool,
     pub record_hotkey: HotkeyConfig,
 
@@ -295,6 +299,7 @@ impl Default for AppConfig {
             filename_prefix: "Replay".to_string(),
             mp4_faststart: true,
             idle_vfr_power_save: true,
+            auto_pause_on_battery: false,
             play_save_sound: true,
             save_sound_volume: 1.0,
             show_save_overlay: true,
@@ -303,6 +308,14 @@ impl Default for AppConfig {
             overlay_corner: OverlayCorner::TopRight,
             overlay_duration_ms: 2600,
             save_hotkey: HotkeyConfig::default(),
+            enable_quick_save_hotkey: false,
+            quick_save_duration_sec: 30,
+            quick_save_hotkey: HotkeyConfig {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                vk_code: 0x79, // VK_F10
+            },
             enable_record_hotkey: true,
             record_hotkey: HotkeyConfig {
                 ctrl: true,
@@ -431,6 +444,9 @@ impl AppConfig {
         def.language = self.language;
         def.output_dir = self.output_dir.clone();
         def.save_hotkey = self.save_hotkey.clone();
+        def.quick_save_hotkey = self.quick_save_hotkey.clone();
+        def.enable_quick_save_hotkey = self.enable_quick_save_hotkey;
+        def.quick_save_duration_sec = self.quick_save_duration_sec;
         def.record_hotkey = self.record_hotkey.clone();
         def.enable_record_hotkey = self.enable_record_hotkey;
         def.auto_start_windows = self.auto_start_windows;
@@ -443,6 +459,7 @@ impl AppConfig {
         self.video_bitrate_mbps = self.video_bitrate_mbps.clamp(2, 150);
         self.keyframe_interval_sec = self.keyframe_interval_sec.clamp(1, 5);
         self.replay_duration_sec = self.replay_duration_sec.clamp(5, 600);
+        self.quick_save_duration_sec = self.quick_save_duration_sec.clamp(5, self.replay_duration_sec);
         self.custom_width = ((self.custom_width.clamp(320, 7680)) / 2) * 2;
         self.custom_height = ((self.custom_height.clamp(240, 4320)) / 2) * 2;
         self.region_x = self.region_x.max(0);

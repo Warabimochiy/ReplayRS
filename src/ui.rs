@@ -10,7 +10,9 @@ use crate::devices::{
     matches_target_window, AudioDeviceInfo, MonitorInfo, WindowInfo,
 };
 use crate::diag;
+use crate::hybrid_mp4;
 use crate::i18n::{self, Language, ResolvedLang};
+use crate::mp4_trim;
 use crate::overlay::{self, OverlayTone};
 use crate::region_select::{self, SelectedRegion};
 use crate::sound;
@@ -133,6 +135,7 @@ impl NavPage {
 enum HotkeyCaptureTarget {
     None,
     SaveReplay,
+    QuickSave,
     RecordToggle,
 }
 
@@ -403,6 +406,7 @@ struct SettingsApp {
 
     recent_clips: Vec<RecentClip>,
     clips_rx: Option<Receiver<Vec<RecentClip>>>,
+    pending_delete_clip: Option<PathBuf>,
     last_seen_saved: String,
 
     diag_logs: Vec<String>,
@@ -510,6 +514,7 @@ impl SettingsApp {
             meter_mic_r: MeterSmoothed::default(),
             recent_clips: Vec::new(),
             clips_rx: None,
+            pending_delete_clip: None,
             diag_logs,
             last_log_refresh: Instant::now(),
             toast_msg: None,
@@ -840,6 +845,7 @@ impl SettingsApp {
                 if (GetAsyncKeyState(vk as i32) as u16 & 0x8001) != 0 {
                     let target_hk = match self.capture_target {
                         HotkeyCaptureTarget::SaveReplay => &mut self.cfg.save_hotkey,
+                        HotkeyCaptureTarget::QuickSave => &mut self.cfg.quick_save_hotkey,
                         HotkeyCaptureTarget::RecordToggle => &mut self.cfg.record_hotkey,
                         HotkeyCaptureTarget::None => unreachable!(),
                     };
@@ -924,6 +930,11 @@ impl eframe::App for SettingsApp {
                 Ok(clips) => {
                     self.clips_rx = None;
                     self.recent_clips = clips;
+                    if let Some(ref p) = self.pending_delete_clip {
+                        if !self.recent_clips.iter().any(|c| &c.path == p) {
+                            self.pending_delete_clip = None;
+                        }
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.clips_rx = None;
@@ -2056,6 +2067,10 @@ impl SettingsApp {
 
         // Row 3: Recent Saved Clips
         let mut want_refresh_clips = false;
+        let mut clip_to_delete: Option<PathBuf> = None;
+        let mut clip_to_copy: Option<PathBuf> = None;
+        let mut clip_to_trim: Option<PathBuf> = None;
+        let mut next_pending_delete: Option<Option<PathBuf>> = None;
         let hl_clips = self.card_highlight("overview_clips");
         bento_card(ui, None, hl_clips, |ui| {
             ui.horizontal(|ui| {
@@ -2098,27 +2113,70 @@ impl SettingsApp {
                     if idx > 0 {
                         hairline_divider(ui, 4.0);
                     }
+                    let is_confirming = self.pending_delete_clip.as_ref() == Some(&clip.path);
                     ui.horizontal(|ui| {
                         status_pill(ui, &clip.app_name, BG_CONTROL, TEXT_PRIMARY, None);
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new(truncate_chars(&clip.file_name, 36))
+                            egui::RichText::new(truncate_chars(&clip.file_name, 30))
                                 .size(12.0)
                                 .color(TEXT_PRIMARY),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if subtle_chip_button(ui, tr.ov_btn_reveal).clicked() {
-                                tray::reveal_in_explorer(&clip.path.to_string_lossy());
-                            }
-                            ui.add_space(4.0);
-                            let play_btn =
-                                egui::Button::new(semibold_text(tr.ov_btn_play, 11.5, ACCENT_BLUE))
-                                    .fill(ACCENT_BLUE_SOFT)
-                                    .stroke(Stroke::new(1.0_f32, ACCENT_BLUE_STROKE))
-                                    .rounding(Rounding::same(6.0))
-                                    .min_size(Vec2::new(50.0, 24.0));
-                            if ui.add(play_btn).clicked() {
-                                tray::open_path(&clip.path.to_string_lossy());
+                            if is_confirming {
+                                let confirm_btn = egui::Button::new(semibold_text(
+                                    tr.ov_btn_delete_confirm,
+                                    11.5,
+                                    Color32::WHITE,
+                                ))
+                                .fill(ACCENT_RED)
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(62.0, 24.0));
+                                if ui.add(confirm_btn).clicked() {
+                                    clip_to_delete = Some(clip.path.clone());
+                                }
+                                ui.add_space(4.0);
+                                if subtle_chip_button(ui, tr.btn_cancel).clicked() {
+                                    next_pending_delete = Some(None);
+                                }
+                            } else {
+                                let del_btn = egui::Button::new(
+                                    egui::RichText::new(tr.ov_btn_delete)
+                                        .size(11.5)
+                                        .color(ACCENT_RED),
+                                )
+                                .fill(ACCENT_RED_SOFT)
+                                .stroke(Stroke::new(1.0_f32, ACCENT_RED.gamma_multiply(0.45)))
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(46.0, 24.0));
+                                if ui.add(del_btn).clicked() {
+                                    next_pending_delete = Some(Some(clip.path.clone()));
+                                }
+                                ui.add_space(4.0);
+                                if subtle_chip_button(ui, tr.ov_btn_reveal).clicked() {
+                                    tray::reveal_in_explorer(&clip.path.to_string_lossy());
+                                }
+                                ui.add_space(4.0);
+                                if subtle_chip_button(ui, tr.ov_btn_copy).clicked() {
+                                    clip_to_copy = Some(clip.path.clone());
+                                }
+                                ui.add_space(4.0);
+                                if subtle_chip_button(ui, tr.ov_btn_trim_30s).clicked() {
+                                    clip_to_trim = Some(clip.path.clone());
+                                }
+                                ui.add_space(4.0);
+                                let play_btn = egui::Button::new(semibold_text(
+                                    tr.ov_btn_play,
+                                    11.5,
+                                    ACCENT_BLUE,
+                                ))
+                                .fill(ACCENT_BLUE_SOFT)
+                                .stroke(Stroke::new(1.0_f32, ACCENT_BLUE_STROKE))
+                                .rounding(Rounding::same(6.0))
+                                .min_size(Vec2::new(50.0, 24.0));
+                                if ui.add(play_btn).clicked() {
+                                    tray::open_path(&clip.path.to_string_lossy());
+                                }
                             }
                             ui.add_space(10.0);
                             ui.label(mono_text(
@@ -2138,7 +2196,78 @@ impl SettingsApp {
             }
         });
 
+        if let Some(copy_path) = clip_to_copy {
+            match mp4_trim::copy_file_to_clipboard(&copy_path) {
+                Ok(()) => self.set_toast(tr.toast_clip_copied, false),
+                Err(e) => self.set_toast(e, true),
+            }
+        }
+        if let Some(trim_src) = clip_to_trim {
+            match mp4_trim::inspect_mp4_summary(&trim_src) {
+                Ok(sum) => {
+                    let target_len = 30.0f64.min((sum.duration_sec * 0.5).max(3.0));
+                    let start = (sum.duration_sec - target_len).max(0.0);
+                    let stem = trim_src
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("clip");
+                    let parent = trim_src.parent().unwrap_or_else(|| Path::new(&self.cfg.output_dir));
+                    let mut dst = parent.join(format!("{}_trim30s.mp4", stem));
+                    if dst.exists() {
+                        for n in 1..=99u32 {
+                            let cand = parent.join(format!("{}_trim30s_{:02}.mp4", stem, n));
+                            if !cand.exists() {
+                                dst = cand;
+                                break;
+                            }
+                        }
+                    }
+                    match mp4_trim::trim_mp4_lossless(&trim_src, &dst, start, sum.duration_sec) {
+                        Ok(rep) => {
+                            let _ = mp4_trim::copy_file_to_clipboard(&dst);
+                            self.set_toast(
+                                format!(
+                                    "{} ({:.1}s, {:.1} MB)",
+                                    tr.toast_clip_trimmed,
+                                    rep.duration_sec,
+                                    rep.output_bytes as f64 / (1024.0 * 1024.0)
+                                ),
+                                false,
+                            );
+                            want_refresh_clips = true;
+                        }
+                        Err(e) => self.set_toast(format!("Trim failed: {}", e), true),
+                    }
+                }
+                Err(e) => self.set_toast(format!("MP4 inspect failed: {}", e), true),
+            }
+        }
+        if let Some(val) = next_pending_delete {
+            self.pending_delete_clip = val;
+        }
+        if let Some(del_path) = clip_to_delete {
+            self.pending_delete_clip = None;
+            match tray::move_clip_to_recycle_bin(&del_path) {
+                Ok(()) => {
+                    self.recent_clips.retain(|c| c.path != del_path);
+                    self.set_toast(tr.toast_clip_deleted, false);
+                    want_refresh_clips = true;
+                }
+                Err(err) => {
+                    diag::log_warn(
+                        "ui",
+                        &format!("Failed to delete clip '{}': {}", del_path.display(), err),
+                    );
+                    self.set_toast(tr.toast_clip_delete_failed, true);
+                    if !del_path.exists() {
+                        self.recent_clips.retain(|c| c.path != del_path);
+                        want_refresh_clips = true;
+                    }
+                }
+            }
+        }
         if want_refresh_clips {
+            self.pending_delete_clip = None;
             self.trigger_recent_clips_scan();
         }
     }
@@ -2924,6 +3053,59 @@ impl SettingsApp {
 
             hairline_divider(ui, 8.0);
 
+            let qs_hint = if self.cfg.enable_quick_save_hotkey {
+                format!(
+                    "{}  ({}{})",
+                    self.cfg.quick_save_hotkey.display_string(),
+                    self.cfg.quick_save_duration_sec,
+                    tr.unit_sec
+                )
+            } else {
+                tr.ovs_quick_save_off_hint.to_string()
+            };
+            toggle_setting_row(
+                ui,
+                tr.ovs_quick_save_toggle,
+                &qs_hint,
+                &mut self.cfg.enable_quick_save_hotkey,
+            );
+            if self.cfg.enable_quick_save_hotkey {
+                ui.add_space(6.0);
+                setting_row(ui, tr.ovs_quick_save_dur, "", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for sec in [15u32, 30, 45, 60] {
+                            let capped = sec.min(self.cfg.replay_duration_sec);
+                            if capped == sec
+                                && pill_button(
+                                    ui,
+                                    &format!("{}{}", sec, tr.unit_sec),
+                                    self.cfg.quick_save_duration_sec == sec,
+                                )
+                            {
+                                self.cfg.quick_save_duration_sec = sec;
+                            }
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                setting_row(ui, tr.ovs_rec_key_assign, tr.ovs_rec_key_assign_hint, |ui| {
+                    ui.vertical(|ui| {
+                        draw_hotkey_editor(ui, "quick_save_vk_v1", &mut self.cfg.quick_save_hotkey);
+                        ui.add_space(6.0);
+                        let capturing = self.capture_target == HotkeyCaptureTarget::QuickSave;
+                        if hotkey_capture_button(ui, capturing, tr).clicked() {
+                            if capturing {
+                                self.capture_target = HotkeyCaptureTarget::None;
+                            } else {
+                                self.arm_hotkey_capture(HotkeyCaptureTarget::QuickSave);
+                            }
+                        }
+                    });
+                });
+            }
+
+            hairline_divider(ui, 8.0);
+
             let rec_hint = if self.cfg.enable_record_hotkey {
                 self.cfg.record_hotkey.display_string()
             } else {
@@ -3316,6 +3498,15 @@ impl SettingsApp {
 
             hairline_divider(ui, 8.0);
 
+            toggle_setting_row(
+                ui,
+                tr.prv_toggle_battery_pause,
+                tr.prv_toggle_battery_pause_hint,
+                &mut self.cfg.auto_pause_on_battery,
+            );
+
+            hairline_divider(ui, 8.0);
+
             setting_row(ui, tr.prv_priority, tr.prv_priority_hint, |ui| {
                 ui.horizontal(|ui| {
                     if pill_button(
@@ -3346,9 +3537,10 @@ impl SettingsApp {
         let tr = i18n::strings(lang);
         page_header(ui, tr.nav_diagnostics, tr.dgn_subtitle);
 
-        // Card 0: Version & Auto-Updates (WinHTTP + SHA-256 verification)
-        let hl_upd = self.card_highlight("adv_updates");
-        bento_card(ui, Some(tr.upd_card_title), hl_upd, |ui| {
+        // Card 0: Version & Auto-Updates (WinHTTP + SHA-256 verification; hidden in MSIX Store builds)
+        if !updater::MSIX_STORE_BUILD {
+            let hl_upd = self.card_highlight("adv_updates");
+            bento_card(ui, Some(tr.upd_card_title), hl_upd, |ui| {
             let mode_str = if self.is_portable {
                 "Portable"
             } else {
@@ -3531,9 +3723,10 @@ impl SettingsApp {
                     updater::open_url_in_browser(&rel_url);
                 }
             });
-        });
+            });
 
-        ui.add_space(12.0);
+            ui.add_space(12.0);
+        }
 
         // Card 1: System Compatibility Preflight + Config Export / Import
         let hl_compat = self.card_highlight("adv_compat_check");
@@ -3717,6 +3910,33 @@ impl SettingsApp {
                         self.set_toast(tr.toast_tray_verify_sent, false);
                     } else {
                         self.set_toast(tr.toast_daemon_not_running, true);
+                    }
+                }
+
+                if subtle_chip_button(ui, tr.dgn_btn_repair_mp4).clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_directory(&self.cfg.output_dir)
+                        .add_filter("MP4 Video", &["mp4"])
+                        .pick_file()
+                    {
+                        match hybrid_mp4::repair_hybrid_mp4(&path) {
+                            Ok(rep) => {
+                                self.set_toast(
+                                    format!(
+                                        "{} ({} frags / {} frames / {:.1}s)",
+                                        tr.toast_mp4_repaired,
+                                        rep.fragments_recovered,
+                                        rep.video_frames,
+                                        rep.duration_sec
+                                    ),
+                                    false,
+                                );
+                                self.trigger_recent_clips_scan();
+                            }
+                            Err(e) => {
+                                self.set_toast(format!("{}: {}", tr.toast_mp4_repair_failed, e), true);
+                            }
+                        }
                     }
                 }
             });
@@ -4977,6 +5197,7 @@ fn configure_apple_theme(ctx: &egui::Context) {
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.slider_width = 195.0;
     style.spacing.combo_width = 230.0;
+    style.interaction.selectable_labels = false;
 
     let mut v = egui::Visuals::dark();
     v.panel_fill = BG_CANVAS;
@@ -5177,5 +5398,12 @@ mod tests {
         let empty = AppConfig::default();
         assert!(!matches_target_window(&empty, &pubg_protected));
         assert!(!matches_target_window(&empty, &other));
+    }
+
+    #[test]
+    fn theme_disables_label_text_selection() {
+        let ctx = egui::Context::default();
+        configure_apple_theme(&ctx);
+        assert!(!ctx.style().interaction.selectable_labels);
     }
 }

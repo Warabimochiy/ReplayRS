@@ -1,8 +1,8 @@
 use crate::app_detect;
 use crate::capture::{
     apply_vp_input_colorspace, clamp_crop_rect, compute_aspect_fit_rect, create_nv12_output_view,
-    create_video_processor, nv12_pool_size_for_fps, CaptureError, CapturePoll, SlotLease,
-    TrackedNv12Frame,
+    create_video_processor, format_device_removed_reason, nv12_pool_size_for_fps, CaptureError,
+    CapturePoll, SlotLease, TrackedNv12Frame,
 };
 use crate::compat::{self, GpuVendor};
 use crate::devices::resolve_target_window;
@@ -951,10 +951,11 @@ impl WgcCapture {
             std::mem::ManuallyDrop::drop(&mut stream.pInputSurfaceRight);
 
             if let Err(e) = blt_res {
-                if self.device.GetDeviceRemovedReason().is_err() {
+                if let Some(tdr) = format_device_removed_reason(&self.device) {
+                    diag::log_error("wgc_capture", &format!("WGC TDR during VideoProcessorBlt: {}", tdr));
                     return Err(CaptureError::DeviceLost(format!(
-                        "WGC GPU Device Lost during VideoProcessorBlt: {}",
-                        e
+                        "WGC GPU Device Lost during VideoProcessorBlt ({}): {}",
+                        tdr, e
                     )));
                 }
                 return Err(CaptureError::Transient(format!("VideoProcessorBlt(wgc): {}", e)));

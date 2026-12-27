@@ -9,8 +9,10 @@ mod config;
 mod devices;
 mod diag;
 mod engine;
+mod hybrid_mp4;
 mod i18n;
 mod mp4_fast;
+mod mp4_trim;
 mod muxer;
 mod overlay;
 mod region_select;
@@ -1219,7 +1221,7 @@ mod hw_e2e_tests {
             let v = (lcg >> 24) as u8;
             *b = if v < 4 { v | 0x40 } else { v };
         }
-        let shared_frame: std::sync::Arc<[u8]> = std::sync::Arc::from(frame_buf.as_slice());
+        let shared_frame = ring_buffer::PacketBytes::from(frame_buf.as_slice());
         let mut video = Vec::with_capacity(3600);
         for i in 0..3600i64 {
             video.push(ring_buffer::EncodedVideoPacket {
@@ -1229,7 +1231,7 @@ mod hw_e2e_tests {
                 is_keyframe: i % 60 == 0,
             });
         }
-        let shared_audio: std::sync::Arc<[u8]> = std::sync::Arc::from([0x21u8; 512].as_slice());
+        let shared_audio = ring_buffer::PacketBytes::from([0x21u8; 512].as_slice());
         let mut a1 = Vec::with_capacity(2812);
         for i in 0..2812i64 {
             a1.push(ring_buffer::EncodedAudioPacket {
@@ -1399,7 +1401,7 @@ mod hw_e2e_tests {
         const FRAME_COUNT: usize = 21_600;
         const FRAME_BYTES: usize = 66_560; // 65 KiB/frame -> 21,600 * 65 KiB = 1.339 GiB + ~9 MiB audio ~= 1.35 GiB
         const POOL_FRAMES: usize = 512; // ~33 MiB distinct pages (> L3 cache)
-        let mut pool: Vec<std::sync::Arc<[u8]>> = Vec::with_capacity(POOL_FRAMES);
+        let mut pool: Vec<ring_buffer::PacketBytes> = Vec::with_capacity(POOL_FRAMES);
         let mut lcg: u32 = 0x1234_5678;
         for f_idx in 0..POOL_FRAMES {
             let mut buf = vec![0u8; FRAME_BYTES];
@@ -1411,7 +1413,7 @@ mod hw_e2e_tests {
                 let v = (lcg >> 24) as u8;
                 *b = if v == 0 { 0x03 } else { v };
             }
-            pool.push(std::sync::Arc::from(buf.as_slice()));
+            pool.push(ring_buffer::PacketBytes::from(buf.as_slice()));
         }
 
         let mut video = Vec::with_capacity(FRAME_COUNT);
@@ -1424,7 +1426,7 @@ mod hw_e2e_tests {
             });
         }
 
-        let shared_audio: std::sync::Arc<[u8]> = std::sync::Arc::from([0x21u8; 512].as_slice());
+        let shared_audio = ring_buffer::PacketBytes::from([0x21u8; 512].as_slice());
         const AUDIO_COUNT: usize = 16_875; // 360s * 48000 / 1024
         let mut a1 = Vec::with_capacity(AUDIO_COUNT);
         for i in 0..AUDIO_COUNT as i64 {
@@ -1470,5 +1472,97 @@ mod hw_e2e_tests {
             mib_s
         );
         assert!(muxer::verify_mp4_is_faststart(&bench_path).unwrap());
+    }
+
+    #[test]
+    #[ignore]
+    fn hw_e2e_hybrid_mp4_crash_repair_and_lossless_trim() {
+        let out_dir = std::env::temp_dir().join("replayrs_e2e_hybrid_trim");
+        let _ = fs::remove_dir_all(&out_dir);
+        let _ = fs::create_dir_all(&out_dir);
+
+        let mut cfg = config::load_config();
+        cfg.always_on_startup = true;
+        cfg.output_dir = out_dir.to_string_lossy().to_string();
+        cfg.capture_target = CaptureTargetMode::Monitor;
+        cfg.resolution_preset = ResolutionPreset::P720;
+        cfg.fps = 60;
+        cfg.idle_vfr_power_save = false;
+        cfg.codec = VideoCodec::Hevc;
+        cfg.video_bitrate_mbps = 12;
+        cfg.keyframe_interval_sec = 1;
+        cfg.replay_duration_sec = 5;
+        cfg.capture_system_audio = true;
+        cfg.capture_mic_audio = false;
+
+        let lang = cfg.resolved_lang();
+        let eng = ReplayEngine::start(cfg, None).expect("engine start");
+        thread::sleep(Duration::from_millis(800));
+        sound::play_save_chime(0.8);
+        thread::sleep(Duration::from_millis(2600));
+        let (snap, _dur) = eng.take_snapshot(lang).expect("take_snapshot");
+        eng.stop();
+
+        assert!(snap.video.len() >= 180, "Expected >=180 real HW HEVC frames, got {}", snap.video.len());
+
+        // 1. Write real HW HEVC+AAC bitstream into HybridMp4Writer, simulate crash WITHOUT finalize() + append garbage tail
+        let crashed_path = out_dir.join("real_hw_crashed.mp4");
+        {
+            let mut hw = hybrid_mp4::HybridMp4Writer::create(
+                &crashed_path,
+                snap.meta.clone(),
+                &snap.video[0],
+            )
+            .expect("create hybrid mp4");
+            let mut ai = 0usize;
+            for v in &snap.video {
+                hw.push_video(v, v.pts_100ns).expect("push_video");
+                while ai < snap.audio_track1.len() && snap.audio_track1[ai].pts_100ns <= v.pts_100ns {
+                    hw.push_audio(0, &snap.audio_track1[ai], snap.audio_track1[ai].pts_100ns)
+                        .expect("push_audio");
+                    ai += 1;
+                }
+            }
+            // Drop without finalize() -> simulate BSOD/power loss!
+        }
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().append(true).open(&crashed_path).unwrap();
+            f.write_all(&[0x00, 0x00, 0x88, 0x88, b'm', b'o', b'o', b'f', 0xAB, 0xCD, 0xEF])
+                .unwrap();
+        }
+
+        // 2. Repair the crashed real-HW Hybrid MP4 in-place and verify with BOTH IMFSourceReader and ffmpeg -v error!
+        let rep = hybrid_mp4::repair_hybrid_mp4(&crashed_path).expect("repair real HW hybrid mp4");
+        assert!(rep.fragments_recovered >= 2, "Expected >=2 recovered GOP fragments, got {:?}", rep);
+        assert_eq!(rep.truncated_tail_bytes, 11);
+        verify_mp4_with_ffmpeg(&crashed_path);
+        let (vf, acnt, _apkt, peak, _rms, _mg, _g25) =
+            inspect_mp4(&crashed_path).expect("inspect repaired HW hybrid mp4");
+        assert!(vf >= 100, "Expected >=100 decoded frames after crash repair, got {}", vf);
+        assert_eq!(acnt, 1);
+
+        // 3. Lossless 1-second GOP trim of the repaired clip -> verify FastStart + ffmpeg -v error!
+        let trimmed_path = out_dir.join("real_hw_trimmed.mp4");
+        let sum = mp4_trim::inspect_mp4_summary(&crashed_path).expect("inspect summary");
+        let trim_rep = mp4_trim::trim_mp4_lossless(
+            &crashed_path,
+            &trimmed_path,
+            (sum.duration_sec - 1.5).max(0.0),
+            sum.duration_sec,
+        )
+        .expect("trim_mp4_lossless");
+        assert!(muxer::verify_mp4_is_faststart(&trimmed_path).unwrap());
+        verify_mp4_with_ffmpeg(&trimmed_path);
+        let (tvf, tacnt, _tapkt, _tpeak, _trms, _tmg, _tg25) =
+            inspect_mp4(&trimmed_path).expect("inspect trimmed HW mp4");
+        println!(
+            "Real HW Hybrid Repair + Lossless Trim OK: repaired={}f ({:.2}s, peak={:.3}) -> trimmed={}f ({:.2}s, {} decoded)",
+            rep.video_frames, rep.duration_sec, peak, trim_rep.video_frames, trim_rep.duration_sec, tvf
+        );
+        assert!(tvf >= 45, "Expected >=45 decoded trimmed frames, got {}", tvf);
+        assert_eq!(tacnt, 1);
+
+        let _ = fs::remove_dir_all(&out_dir);
     }
 }

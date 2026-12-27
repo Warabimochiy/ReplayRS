@@ -96,9 +96,9 @@
 | カテゴリ | 主な機能 |
 | --- | --- |
 | **キャプチャ** | モニター全体 (`DXGI` カーソル即時リトライ + Hybrid GPU 時 `WGC` 自動フォールバック) · 特定ウィンドウ (**PUBG 等の排他フルスクリーン最小化 `[Min]`・仮想デスクトップ検出** / WGC 遅延アタッチ＆復帰自動再接続) · マルチモニター対応ドラッグ範囲指定 (`Region`) · ハードウェア HDR→SDR トーンマッピング · `15–120 fps` |
-| **エンコード & バッファ** | **AV1 / HEVC / H.264** · マルチベンダー HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · **EcoQoS 解除 (`StateMask=0`) + MMCSS (`Capture`/`Pro Audio`) + オプション `+1` GPU 優先度** · 最小化 NV12 プール (`6–8`, キュー `3–5`) & WGC `2` バッファ (`93.89 MB` VRAM) · `ICodecAPI::IsModifiable` 準拠 / `Speed`・`Balanced` / 任意 `DPB=1` · **静止時スマート VFR（`Trim()` 併用）** · 有理数グリッド `60.000 fps` · `5–600 秒` RAM バッファ |
+| **エンコード & バッファ** | **AV1 / HEVC / H.264** · マルチベンダー HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · **EcoQoS 解除 (`StateMask=0`) + MMCSS + オプション `+1` GPU 優先度** · 最小化 NV12 プール (`6–8`, キュー `3–5`) & WGC `2` バッファ (`93.89 MB` VRAM) · **BT.709 入出力色空間一致 + 5 秒 MFT ハング監視 + TDR HRESULT 診断** · **チャンクドスラブリングバッファ (`Arc<SlabChunk>`, 割当 >99% 削減)** · **深部静止時 DXGI C-State 省電力 (`Trim()` 併用)** · `5–600 秒` RAM バッファ |
 | **オーディオ** | イベント駆動 **WASAPI**（システム音＋マイク同時収録） · **ロックフリー SPSC リング (`32,768` サンプル) + 22 ms 低遅延オフセット補正＆最小キュー深度 EMA ドリフト PLL + 有理数 AAC PTS (`0.000 ms/hr` ドリフト)** · `DATA_DISCONTINUITY` 監視 · 既定デバイス自動追従 (`IMMNotificationClient`) · BT HFP / 5.1・7.1 リサンプラー · ISO 準拠 1/2 トラック AAC-LC（`System Audio` / `Microphone`） |
-| **保存 & 手動録画** | **Rust 製 1 パス・ネイティブ FastStart MP4 ムクサー**（SSE2/SWAR スキャン・`pasp`/`colr`/保護 `esds`/CFR `stts=1`・1.35 GiB を **`408.7 ms`** で即時保存・`SendStreamTick` Finalize 保護＆`IMFSinkWriter` フォールバック） · **専用ホットキースレッド分離** · UIPI 権限診断 · アプリ別フォルダ整理 · 二重エンコードなしのライブ手動録画 |
+| **保存 & 手動録画** | **Rust 製 1 パス・ネイティブ FastStart MP4**（1.35 GiB を **`408.7 ms`** で即時保存） · **クラッシュ耐性 Pure-Rust Hybrid MP4 手動録画**（1 秒 GOP ごとに順次フラッシュ・停止時は ms 級ゼロコピー Soft-Remux・未完了 MP4 修復 UI 付） · **第 2 クイック保存ホットキー（例：直近 30 秒・追加 RAM 0）** · **無劣化 1 秒 GOP 高速トリミング＆クリップボードコピー (`CF_HDROP` で Discord `Ctrl+V` 即貼付)** · 専用ホットキースレッド・スリープ/ロック/バッテリー自動一時停止 |
 | **UI・HUD・トレイ・更新** | Apple HIG × Fluent 2 × Linear 思想の 7 ページ設定 UI (`Ctrl+K` 多言語検索・ライブ反映) · **アプリ内バージョン表示＆WinHTTP＋SHA-256 自動アップデート** · **ソフトウェア Direct2D** Acrylic 通知 HUD & `● REC` ピル（VRAM リーク `0.00 MB`・映り込み防止デフォルト ON） · 3 状態トレイ自動復旧 · 合成音「Velvet Double Tap」 |
 | **多言語 & 移行** | **4 言語ランタイム即時切替** (`Auto` / `JA` / `EN` / `ZH-CN` / `KO`) · ポータブルモード · 旧 `AmdReplayRS` からの設定＆自動起動の透過マイグレーション |
 
@@ -174,7 +174,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ 実機検証済 | Windows 11 Pro 26H2 (Build 26300) で全機能・プロファイリング確認 |
 | **OS** | Windows 10 (1809–22H2) | 🧪 実装済・実機未検証 | Build 判定・API フォールバック実装済。実機 Win10 総合検証は未実施 |
-| **アーキテクチャ** | x64 (`x86_64`) & x86 (`i686`) | ✅ 実機検証済 | 両ターゲット CI（`VCRUNTIME140` 依存ゼロ確認）＆ ユニットテスト 45/45、x64 実機 E2E 10/10（HW 9 + WinHTTP 1） |
+| **アーキテクチャ** | x64 (`x86_64`) & x86 (`i686`) | ✅ 実機検証済 | 両ターゲット CI（`VCRUNTIME140` 依存ゼロ確認 + Linux Miri コア検証）＆ ユニットテスト 61/61、x64 実機 E2E（HW + WinHTTP + Hybrid 修復/無劣化トリム `ffmpeg` 検証） |
 | **アーキテクチャ** | ARM64 (`aarch64`) | ⚠️ 未検証 | Win11 ARM64 で x64 エミュレーション導入可。ネイティブビルド未検証 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 実機検証済 | Radeon RX 9070 XT で H.264 / HEVC / AV1 HW 録画・リプレイ確認（VRAM `93.89 MB`） |
 | **GPU** | NVIDIA (NVENC) | ✅ テスター検証済 | NVIDIA GeForce RTX 5070 Ti 環境でのテスター動作チェック完了 |

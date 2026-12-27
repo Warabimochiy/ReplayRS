@@ -1,9 +1,12 @@
 use crate::audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use crate::config::VideoCodec;
 use crate::diag;
+use crate::hybrid_mp4::HybridMp4Writer;
 use crate::i18n::{self, ResolvedLang};
 use crate::mp4_fast;
-use crate::ring_buffer::{LivePacket, ReplayRingBuffer, ReplaySnapshot, StreamMeta};
+use crate::ring_buffer::{
+    EncodedVideoPacket, LivePacket, ReplayRingBuffer, ReplaySnapshot, StreamMeta,
+};
 use crate::video_enc::packet_has_parameter_sets;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -512,9 +515,84 @@ pub fn run_live_mp4_recording(
         }
     }
 
+    let first_video = loop {
+        match rx.recv() {
+            Ok(LivePacket::Video(v)) if v.is_keyframe => break v,
+            Ok(_) => continue,
+            Err(_) => {
+                return Err(i18n::strings(lang).err_rec_too_short.to_string());
+            }
+        }
+    };
+
+    let meta = ring
+        .lock()
+        .map(|rb| rb.meta.clone())
+        .unwrap_or(initial_meta);
+
+    // Primary crash-resilient Pure-Rust Hybrid MP4 path: flushes every GOP fragment to disk
+    // so BSOD / GPU crash / power loss never destroys an active recording, then completes via
+    // ms-level zero-copy progressive Soft-Remux on clean stop!
+    match HybridMp4Writer::create(&out_path, meta.clone(), &first_video) {
+        Ok(mut hybrid) => {
+            let base_pts = first_video.pts_100ns;
+            let mut last_v_pts: i64 = 0;
+            let mut last_a1_pts: i64 = -1;
+            let mut last_a2_pts: i64 = -1;
+
+            if let Err(e) = hybrid.push_video(&first_video, 0) {
+                diag::log_error("muxer", &format!("Hybrid MP4 first frame failed: {}", e));
+                return Err(e);
+            }
+            while let Ok(pkt) = rx.recv() {
+                match pkt {
+                    LivePacket::Video(v) => {
+                        let rel = (v.pts_100ns - base_pts).max(last_v_pts + 1);
+                        last_v_pts = rel;
+                        if let Err(e) = hybrid.push_video(&v, rel) {
+                            diag::log_error(
+                                "muxer",
+                                &format!("Hybrid MP4 write error (preserving flushed fragments): {}", e),
+                            );
+                            return Err(e);
+                        }
+                    }
+                    LivePacket::Audio { track: 0, pkt: a } => {
+                        if a.pts_100ns >= base_pts {
+                            let rel = (a.pts_100ns - base_pts).max(last_a1_pts + 1);
+                            last_a1_pts = rel;
+                            let _ = hybrid.push_audio(0, &a, rel);
+                        }
+                    }
+                    LivePacket::Audio { track: 1, pkt: a } => {
+                        if a.pts_100ns >= base_pts {
+                            let rel = (a.pts_100ns - base_pts).max(last_a2_pts + 1);
+                            last_a2_pts = rel;
+                            let _ = hybrid.push_audio(1, &a, rel);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let dur = hybrid.finalize()?;
+            diag::log_info(
+                "muxer",
+                &format!("Hybrid MP4 live recording finalized via zero-copy Soft-Remux ({:.2}s)", dur),
+            );
+            return Ok((out_path, dur));
+        }
+        Err(reason) => {
+            let _ = fs::remove_file(&out_path);
+            diag::log_warn(
+                "muxer",
+                &format!("Hybrid MP4 init fallback to IMFSinkWriter: {}", reason),
+            );
+        }
+    }
+
     let dur = unsafe {
         let _guard = MfThreadGuard::enter()?;
-        match stream_live_packets_to_mp4(&ring, initial_meta, &out_path, lang, rx) {
+        match stream_live_packets_to_mp4(first_video, meta, &out_path, rx) {
             Ok(d) => d,
             Err(e) => {
                 let _ = fs::remove_file(&out_path);
@@ -537,26 +615,11 @@ pub fn run_live_mp4_recording(
 }
 
 unsafe fn stream_live_packets_to_mp4(
-    ring: &Arc<Mutex<ReplayRingBuffer>>,
-    initial_meta: StreamMeta,
+    first_video: EncodedVideoPacket,
+    meta: StreamMeta,
     out_path: &Path,
-    lang: ResolvedLang,
     rx: Receiver<LivePacket>,
 ) -> Result<f64, String> {
-    let first_video = loop {
-        match rx.recv() {
-            Ok(LivePacket::Video(v)) if v.is_keyframe => break v,
-            Ok(_) => continue,
-            Err(_) => {
-                return Err(i18n::strings(lang).err_rec_too_short.to_string());
-            }
-        }
-    };
-
-    let meta = ring
-        .lock()
-        .map(|rb| rb.meta.clone())
-        .unwrap_or(initial_meta);
 
     let base_pts = first_video.pts_100ns;
 

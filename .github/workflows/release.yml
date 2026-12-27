@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-release:
@@ -25,15 +27,15 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests (x64)
+      - name: Run workspace unit tests (x64)
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo test --target x86_64-pc-windows-msvc
+        run: cargo test --workspace --target x86_64-pc-windows-msvc
 
-      - name: Run unit tests (x86)
+      - name: Run workspace unit tests (x86)
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo test --target i686-pc-windows-msvc
+        run: cargo test --workspace --target i686-pc-windows-msvc
 
       - name: Build release binary (x64)
         env:
@@ -127,6 +129,15 @@ jobs:
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           $sumPath = Join-Path (Resolve-Path release_out).Path 'SHA256SUMS.txt'
           [System.IO.File]::WriteAllText($sumPath, (($sumLines -join "`n") + "`n"), $utf8NoBom)
+
+      - name: Generate SLSA Build Provenance Attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release_out/ReplayRS-Setup.exe
+            release_out/ReplayRS-*-win64-portable.zip
+            release_out/ReplayRS-*-win86-portable.zip
+            release_out/SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3

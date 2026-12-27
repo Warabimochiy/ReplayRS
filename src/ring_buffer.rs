@@ -1,7 +1,7 @@
 use crate::config::VideoCodec;
+pub use replayrs_core::{PacketBytes, SlabPool, SlabStats, DEFAULT_SLAB_BYTES};
 use std::collections::VecDeque;
 use std::sync::mpsc::SyncSender;
-use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub enum LivePacket {
@@ -11,7 +11,7 @@ pub enum LivePacket {
 
 #[derive(Debug, Clone)]
 pub struct EncodedVideoPacket {
-    pub data: Arc<[u8]>,
+    pub data: PacketBytes,
     pub pts_100ns: i64,
     pub duration_100ns: i64,
     pub is_keyframe: bool,
@@ -19,7 +19,7 @@ pub struct EncodedVideoPacket {
 
 #[derive(Debug, Clone)]
 pub struct EncodedAudioPacket {
-    pub data: Arc<[u8]>,
+    pub data: PacketBytes,
     pub pts_100ns: i64,
     pub duration_100ns: i64,
 }
@@ -64,6 +64,7 @@ pub struct ReplayRingBuffer {
     keyframe_pts: VecDeque<i64>,
     audio1: VecDeque<EncodedAudioPacket>,
     audio2: VecDeque<EncodedAudioPacket>,
+    slab_pool: SlabPool,
     ram_bytes: usize,
     live_tap: Option<SyncSender<LivePacket>>,
     pub encoded_frames_total: u64,
@@ -72,6 +73,15 @@ pub struct ReplayRingBuffer {
 
 impl ReplayRingBuffer {
     pub fn new(meta: StreamMeta, replay_duration_sec: u32, gop_sec: u32) -> Self {
+        Self::with_slab_chunk_size(meta, replay_duration_sec, gop_sec, DEFAULT_SLAB_BYTES)
+    }
+
+    pub fn with_slab_chunk_size(
+        meta: StreamMeta,
+        replay_duration_sec: u32,
+        gop_sec: u32,
+        slab_chunk_bytes: usize,
+    ) -> Self {
         let keep_sec = (replay_duration_sec + gop_sec.max(2) + 2) as i64;
         let v_cap = ((keep_sec as usize) * (meta.fps.max(15) as usize)).min(65536);
         let a1_cap = if meta.audio_tracks >= 1 {
@@ -92,11 +102,17 @@ impl ReplayRingBuffer {
             keyframe_pts: VecDeque::with_capacity(kf_cap),
             audio1: VecDeque::with_capacity(a1_cap),
             audio2: VecDeque::with_capacity(a2_cap),
+            slab_pool: SlabPool::new(slab_chunk_bytes),
             ram_bytes: 0,
             live_tap: None,
             encoded_frames_total: 0,
             dropped_frames_total: 0,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn slab_stats(&self) -> SlabStats {
+        self.slab_pool.stats()
     }
 
     pub fn set_live_tap(&mut self, tap: Option<SyncSender<LivePacket>>) {
@@ -120,7 +136,46 @@ impl ReplayRingBuffer {
         self.keyframe_pts.clear();
         self.audio1.clear();
         self.audio2.clear();
+        self.slab_pool.clear();
         self.ram_bytes = 0;
+    }
+
+    /// Zero-per-packet-malloc hot path: copies encoded video bytes directly into the fixed-size
+    /// reusable `Arc<SlabChunk>` ring slab before pushing into the ring buffer and live tap.
+    pub fn push_video_slice(
+        &mut self,
+        bytes: &[u8],
+        pts_100ns: i64,
+        duration_100ns: i64,
+        is_keyframe: bool,
+    ) {
+        let data = self.slab_pool.alloc_copy(bytes);
+        self.push_video(EncodedVideoPacket {
+            data,
+            pts_100ns,
+            duration_100ns,
+            is_keyframe,
+        });
+    }
+
+    /// Zero-per-packet-malloc hot path: copies encoded audio bytes directly into the fixed-size
+    /// reusable `Arc<SlabChunk>` ring slab before pushing into the audio queue and live tap.
+    pub fn push_audio_slice(
+        &mut self,
+        track_idx: usize,
+        bytes: &[u8],
+        pts_100ns: i64,
+        duration_100ns: i64,
+    ) {
+        let data = self.slab_pool.alloc_copy(bytes);
+        self.push_audio(
+            track_idx,
+            EncodedAudioPacket {
+                data,
+                pts_100ns,
+                duration_100ns,
+            },
+        );
     }
 
     pub fn push_video(&mut self, pkt: EncodedVideoPacket) {
@@ -208,23 +263,24 @@ impl ReplayRingBuffer {
             }
         }
 
-        // On 32-bit x86 builds, enforce a defensive 768 MB virtual-memory ceiling so long high-bitrate
-        // buffers gracefully trim oldest GOPs instead of risking address-space exhaustion.
+        // Defensive RAM byte ceiling guard: 768 MiB on 32-bit x86 (address-space safety) and
+        // 3 GiB on 64-bit (prevents unbounded RAM spikes under Quality/VBR high-motion scenes).
         #[cfg(target_pointer_width = "32")]
-        {
-            const MAX_RING_BYTES_32BIT: usize = 768 * 1024 * 1024;
-            while self.ram_bytes > MAX_RING_BYTES_32BIT && self.keyframe_pts.len() >= 2 {
-                self.keyframe_pts.pop_front();
-                if let Some(&keep_pts) = self.keyframe_pts.front() {
-                    while let Some(front) = self.video.front() {
-                        if front.pts_100ns < keep_pts {
-                            if let Some(old) = self.video.pop_front() {
-                                self.ram_bytes = self.ram_bytes.saturating_sub(old.data.len());
-                                popped_any = true;
-                            }
-                        } else {
-                            break;
+        const MAX_RING_BYTES: usize = 768 * 1024 * 1024;
+        #[cfg(not(target_pointer_width = "32"))]
+        const MAX_RING_BYTES: usize = 3 * 1024 * 1024 * 1024;
+
+        while self.ram_bytes > MAX_RING_BYTES && self.keyframe_pts.len() >= 2 {
+            self.keyframe_pts.pop_front();
+            if let Some(&keep_pts) = self.keyframe_pts.front() {
+                while let Some(front) = self.video.front() {
+                    if front.pts_100ns < keep_pts {
+                        if let Some(old) = self.video.pop_front() {
+                            self.ram_bytes = self.ram_bytes.saturating_sub(old.data.len());
+                            popped_any = true;
                         }
+                    } else {
+                        break;
                     }
                 }
             }
@@ -237,6 +293,7 @@ impl ReplayRingBuffer {
                 .map(|v| v.pts_100ns - 2_000_000)
                 .unwrap_or(cutoff);
             self.trim_audio_queues(audio_cutoff);
+            self.slab_pool.reclaim_idle();
         }
     }
 
@@ -261,7 +318,7 @@ impl ReplayRingBuffer {
         }
     }
 
-    /// O(log N) search + zero-copy `Arc<[u8]>` refcount snapshot (fast even for 600s / 36,000-frame buffers).
+    /// O(log N) search + zero-copy `PacketBytes` (`Arc<SlabChunk>`) refcount snapshot (fast even for 600s / 36,000-frame buffers).
     pub fn snapshot(&self, target_duration_sec: u32) -> Option<ReplaySnapshot> {
         let latest_pts = self.video.back()?.pts_100ns;
         let target_start = latest_pts - (target_duration_sec as i64) * 10_000_000;
@@ -280,7 +337,7 @@ impl ReplayRingBuffer {
         let mut video_out = Vec::with_capacity(self.video.len() - start_idx);
         for v in self.video.iter().skip(start_idx) {
             video_out.push(EncodedVideoPacket {
-                data: Arc::clone(&v.data),
+                data: v.data.clone(),
                 pts_100ns: (v.pts_100ns - base_pts).max(0),
                 duration_100ns: v.duration_100ns,
                 is_keyframe: v.is_keyframe,
@@ -297,7 +354,7 @@ impl ReplayRingBuffer {
             .skip(a1_start)
             .take(a1_end.saturating_sub(a1_start))
             .map(|a| EncodedAudioPacket {
-                data: Arc::clone(&a.data),
+                data: a.data.clone(),
                 pts_100ns: (a.pts_100ns - base_pts).max(0),
                 duration_100ns: a.duration_100ns,
             })
@@ -311,7 +368,7 @@ impl ReplayRingBuffer {
             .skip(a2_start)
             .take(a2_end.saturating_sub(a2_start))
             .map(|a| EncodedAudioPacket {
-                data: Arc::clone(&a.data),
+                data: a.data.clone(),
                 pts_100ns: (a.pts_100ns - base_pts).max(0),
                 duration_100ns: a.duration_100ns,
             })
@@ -364,19 +421,12 @@ mod tests {
     fn zero_copy_snapshot_and_audio_bound() {
         let mut rb = ReplayRingBuffer::new(test_meta(), 5, 1);
         for i in 0..5000i64 {
-            rb.push_audio(
-                0,
-                EncodedAudioPacket {
-                    data: Arc::from([1u8; 256]),
-                    pts_100ns: i * 200_000,
-                    duration_100ns: 200_000,
-                },
-            );
+            rb.push_audio_slice(0, &[1u8; 256], i * 200_000, 200_000);
         }
         assert!(rb.ram_bytes < 512 * 1024, "Audio queue should stay bounded");
 
         rb.clear();
-        let payload: Arc<[u8]> = Arc::from(vec![0xAAu8; 4096]);
+        let payload = PacketBytes::from(vec![0xAAu8; 4096]);
         let ptr_before = payload.as_ptr();
         rb.push_video(EncodedVideoPacket {
             data: payload,
@@ -386,18 +436,13 @@ mod tests {
         });
         let snap = rb.snapshot(5).expect("snapshot");
         assert_eq!(snap.video.len(), 1);
-        assert_eq!(snap.video[0].data.as_ptr(), ptr_before, "Zero-copy Arc ptr mismatch");
+        assert_eq!(snap.video[0].data.as_ptr(), ptr_before, "Zero-copy ptr mismatch");
         assert_eq!(snap.video[0].pts_100ns, 0);
 
         // Verify O(1) GOP trimming retains exact IDR boundary and bounds RAM over 30s on 5s buffer
         rb.clear();
         for f in 0..1800i64 {
-            rb.push_video(EncodedVideoPacket {
-                data: Arc::from([0x22u8; 256]),
-                pts_100ns: f * 166_667,
-                duration_100ns: 166_667,
-                is_keyframe: f % 60 == 0,
-            });
+            rb.push_video_slice(&[0x22u8; 256], f * 166_667, 166_667, f % 60 == 0);
         }
         assert!(rb.video.front().unwrap().is_keyframe, "Trimmed front must remain a keyframe");
         assert!(rb.video.len() <= 660, "Expected bounded GOP window, got {}", rb.video.len());
@@ -408,17 +453,46 @@ mod tests {
         // Hard cap guard when encoder omits keyframes for 120s on a 5s buffer
         rb.clear();
         for i in 0..7200i64 {
-            rb.push_video(EncodedVideoPacket {
-                data: Arc::from([0x11u8; 512]),
-                pts_100ns: i * 166_667,
-                duration_100ns: 166_667,
-                is_keyframe: false,
-            });
+            rb.push_video_slice(&[0x11u8; 512], i * 166_667, 166_667, false);
         }
         assert!(
             rb.video.len() < 2600,
             "Video queue must remain bounded even without keyframes, got {}",
             rb.video.len()
         );
+    }
+
+    #[test]
+    fn chunked_slab_ring_cuts_allocations_and_recycles_cleanly() {
+        // 64 KiB slabs: 2,400 frames * 1 KiB = 2.4 MiB streamed through a 5s (~600 frame = 600 KiB) ring
+        let mut rb = ReplayRingBuffer::with_slab_chunk_size(test_meta(), 5, 1, 64 * 1024);
+        for f in 0..2400i64 {
+            let pat = [(f & 0xFF) as u8; 1024];
+            rb.push_video_slice(&pat, f * 166_667, 166_667, f % 60 == 0);
+            if f % 2 == 0 {
+                rb.push_audio_slice(0, &[(f & 0x7F) as u8; 256], f * 166_667, 213_333);
+            }
+        }
+        let st = rb.slab_stats();
+        // 3,600 packets pushed -> should allocate <= ~16 slabs (>99.5% allocation reduction!) and recycle heavily
+        assert!(
+            st.total_chunks_allocated <= 20,
+            "Expected >99% heap allocation reduction vs 3600 packets, got {:?}",
+            st
+        );
+        assert!(
+            st.total_chunks_recycled >= 20,
+            "Expected active slab recycling across ring wraparound, got {:?}",
+            st
+        );
+        // Zero-copy snapshot pointers must match ring buffer slab pointers directly
+        let snap = rb.snapshot(5).expect("slab snapshot");
+        assert!(snap.video[0].data.is_slab_backed());
+        assert!(snap.video.len() >= 300);
+        // Verify data integrity after heavy recycling
+        for pkt in &snap.video {
+            let first = pkt.data[0];
+            assert!(pkt.data.iter().all(|&b| b == first));
+        }
     }
 }

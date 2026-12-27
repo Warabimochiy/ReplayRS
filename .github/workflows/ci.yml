@@ -7,6 +7,31 @@ on:
     branches: [ main ]
 
 jobs:
+  core-linux-miri:
+    name: Linux Core Tests + Clippy + Miri (replayrs-core)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable & clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Test & Clippy replayrs-core
+        run: |
+          cargo test -p replayrs-core
+          cargo clippy -p replayrs-core --all-targets -- -D warnings
+
+      - name: Install Rust nightly with Miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+
+      - name: Run Miri memory-safety verification on replayrs-core
+        run: cargo +nightly miri test -p replayrs-core
+
   build-and-test:
     name: Windows ${{ matrix.arch }} (${{ matrix.target }})
     runs-on: windows-latest
@@ -33,10 +58,15 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Run unit tests
+      - name: Run workspace unit tests
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo test --target ${{ matrix.target }}
+        run: cargo test --workspace --target ${{ matrix.target }}
+
+      - name: Verify msix-store feature compiles cleanly
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo check --features msix-store --target ${{ matrix.target }}
 
       - name: Build release binary
         env:

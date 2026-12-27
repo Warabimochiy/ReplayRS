@@ -20,7 +20,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-const MOVIE_TIMESCALE: u32 = 90_000;
+pub(crate) const MOVIE_TIMESCALE: u32 = 90_000;
 const IO_BUF_BYTES: usize = 4 * 1024 * 1024; // 4 MiB sequential write buffer
 
 #[cfg(test)]
@@ -422,14 +422,14 @@ fn plan_interleaved_chunks(
 // Timing Computation (Zero-Jitter Rational Timescales)
 // =========================================================================
 
-fn pts_100ns_to_90k(pts_100ns: i64) -> u64 {
+pub(crate) fn pts_100ns_to_90k(pts_100ns: i64) -> u64 {
     if pts_100ns <= 0 {
         return 0;
     }
     ((pts_100ns as u128 * MOVIE_TIMESCALE as u128 + 5_000_000) / 10_000_000) as u64
 }
 
-fn pts_100ns_to_48k(pts_100ns: i64) -> u64 {
+pub(crate) fn pts_100ns_to_48k(pts_100ns: i64) -> u64 {
     if pts_100ns <= 0 {
         return 0;
     }
@@ -602,7 +602,7 @@ fn compute_audio_timing(audio: &[EncodedAudioPacket], base_v_100ns: i64) -> Audi
 // =========================================================================
 
 #[inline]
-fn is_stripped_nal(codec: VideoCodec, nalu: &[u8]) -> bool {
+pub(crate) fn is_stripped_nal(codec: VideoCodec, nalu: &[u8]) -> bool {
     match codec {
         VideoCodec::H264 => {
             if nalu.is_empty() {
@@ -740,7 +740,7 @@ fn index_video_payloads(
     })
 }
 
-fn for_each_av1_obu_range(data: &[u8], mut f: impl FnMut(u8, usize, usize)) {
+pub(crate) fn for_each_av1_obu_range(data: &[u8], mut f: impl FnMut(u8, usize, usize)) {
     let mut pos = 0usize;
     while pos < data.len() {
         let start = pos;
@@ -794,7 +794,7 @@ fn iter_av1_obus(data: &[u8]) -> Vec<(u8, &[u8])> {
 // Codec Configuration Boxes: avcC, hvcC, av1C, esds
 // =========================================================================
 
-fn build_video_config_box(
+pub(crate) fn build_video_config_box(
     codec: VideoCodec,
     seq_hdr: &[u8],
     video: &[EncodedVideoPacket],
@@ -1228,7 +1228,7 @@ fn parse_av1_seq_header_for_av1c(obu: &[u8]) -> Result<[u8; 4], String> {
 }
 
 /// Extract ISO 14496-3 `AudioSpecificConfig` from MF `MF_MT_USER_DATA` (12-byte HEAACWAVEINFO prefix).
-fn extract_audio_specific_config(mf_user_data: &[u8]) -> Vec<u8> {
+pub(crate) fn extract_audio_specific_config(mf_user_data: &[u8]) -> Vec<u8> {
     if mf_user_data.len() >= 14 && mf_user_data.len() <= 44 {
         mf_user_data[12..].to_vec()
     } else if mf_user_data.len() >= 2 && mf_user_data.len() <= 8 {
@@ -1243,7 +1243,7 @@ fn extract_audio_specific_config(mf_user_data: &[u8]) -> Vec<u8> {
 // ISO BMFF Box Builders
 // =========================================================================
 
-fn make_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+pub(crate) fn make_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + body.len());
     out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
     out.extend_from_slice(kind);
@@ -1251,7 +1251,7 @@ fn make_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn make_full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+pub(crate) fn make_full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(12 + body.len());
     out.extend_from_slice(&((12 + body.len()) as u32).to_be_bytes());
     out.extend_from_slice(kind);
@@ -1379,7 +1379,7 @@ fn build_moov(
     make_box(b"moov", &body)
 }
 
-fn build_mvhd(duration_90k: u64, next_track_id: u32) -> Vec<u8> {
+pub(crate) fn build_mvhd(duration_90k: u64, next_track_id: u32) -> Vec<u8> {
     let use_v1 = duration_90k > u32::MAX as u64;
     let mut b = Vec::with_capacity(112);
     if use_v1 {
@@ -1415,7 +1415,7 @@ fn build_mvhd(duration_90k: u64, next_track_id: u32) -> Vec<u8> {
     make_full_box(b"mvhd", u8::from(use_v1), 0, &b)
 }
 
-fn build_tkhd(
+pub(crate) fn build_tkhd(
     track_id: u32,
     duration_90k: u64,
     is_audio: bool,
@@ -1462,7 +1462,7 @@ fn build_tkhd(
     make_full_box(b"tkhd", u8::from(use_v1), flags, &b)
 }
 
-fn build_mdhd(timescale: u32, duration: u64) -> Vec<u8> {
+pub(crate) fn build_mdhd(timescale: u32, duration: u64) -> Vec<u8> {
     let use_v1 = duration > u32::MAX as u64;
     let mut b = Vec::with_capacity(36);
     if use_v1 {
@@ -1481,7 +1481,7 @@ fn build_mdhd(timescale: u32, duration: u64) -> Vec<u8> {
     make_full_box(b"mdhd", u8::from(use_v1), 0, &b)
 }
 
-fn build_hdlr(handler_type: &[u8; 4], name: &[u8]) -> Vec<u8> {
+pub(crate) fn build_hdlr(handler_type: &[u8; 4], name: &[u8]) -> Vec<u8> {
     let mut b = Vec::with_capacity(20 + name.len());
     b.extend_from_slice(&0u32.to_be_bytes()); // pre_defined
     b.extend_from_slice(handler_type);
@@ -1490,7 +1490,7 @@ fn build_hdlr(handler_type: &[u8; 4], name: &[u8]) -> Vec<u8> {
     make_full_box(b"hdlr", 0, 0, &b)
 }
 
-fn build_dinf() -> Vec<u8> {
+pub(crate) fn build_dinf() -> Vec<u8> {
     let url = make_full_box(b"url ", 0, 1, &[]);
     let mut dref_body = Vec::with_capacity(4 + url.len());
     dref_body.extend_from_slice(&1u32.to_be_bytes());
@@ -1499,7 +1499,7 @@ fn build_dinf() -> Vec<u8> {
     make_box(b"dinf", &dref)
 }
 
-fn build_stts(entries: &[(u32, u32)]) -> Vec<u8> {
+pub(crate) fn build_stts(entries: &[(u32, u32)]) -> Vec<u8> {
     let mut b = Vec::with_capacity(4 + entries.len() * 8);
     b.extend_from_slice(&(entries.len() as u32).to_be_bytes());
     for &(cnt, delta) in entries {
@@ -1509,7 +1509,7 @@ fn build_stts(entries: &[(u32, u32)]) -> Vec<u8> {
     make_full_box(b"stts", 0, 0, &b)
 }
 
-fn build_stss(keyframes: &[u32]) -> Vec<u8> {
+pub(crate) fn build_stss(keyframes: &[u32]) -> Vec<u8> {
     let mut b = Vec::with_capacity(4 + keyframes.len() * 4);
     b.extend_from_slice(&(keyframes.len() as u32).to_be_bytes());
     for &idx in keyframes {
@@ -1535,7 +1535,7 @@ fn build_stsc(chunks: &[TrackChunk]) -> Vec<u8> {
     make_full_box(b"stsc", 0, 0, &b)
 }
 
-fn build_stsz(sizes: &[u32]) -> Vec<u8> {
+pub(crate) fn build_stsz(sizes: &[u32]) -> Vec<u8> {
     let mut b = Vec::with_capacity(8 + sizes.len() * 4);
     b.extend_from_slice(&0u32.to_be_bytes()); // variable sample sizes
     b.extend_from_slice(&(sizes.len() as u32).to_be_bytes());
@@ -1563,7 +1563,7 @@ fn build_chunk_offsets(chunks: &[TrackChunk], base_mdat_offset: u64, use_co64: b
     }
 }
 
-fn build_colr_bt709() -> Vec<u8> {
+pub(crate) fn build_colr_bt709() -> Vec<u8> {
     let mut b = Vec::with_capacity(11);
     b.extend_from_slice(b"nclx");
     b.extend_from_slice(&1u16.to_be_bytes()); // colour_primaries = BT.709
@@ -1573,7 +1573,7 @@ fn build_colr_bt709() -> Vec<u8> {
     make_box(b"colr", &b)
 }
 
-fn build_pasp_1_1() -> Vec<u8> {
+pub(crate) fn build_pasp_1_1() -> Vec<u8> {
     let mut b = Vec::with_capacity(8);
     b.extend_from_slice(&1u32.to_be_bytes()); // hSpacing = 1
     b.extend_from_slice(&1u32.to_be_bytes()); // vSpacing = 1
@@ -1654,7 +1654,7 @@ fn build_video_trak(
     make_box(b"trak", &trak_body)
 }
 
-fn build_esds(asc: &[u8], bitrate_bps: u32) -> Vec<u8> {
+pub(crate) fn build_esds(asc: &[u8], bitrate_bps: u32) -> Vec<u8> {
     // Guard 1-byte MPEG-4 descriptor length encoding against abnormally large AudioSpecificConfig blobs.
     let safe_asc = if asc.len() > 64 {
         &[0x11u8, 0x90u8][..]
@@ -1697,7 +1697,7 @@ fn build_esds(asc: &[u8], bitrate_bps: u32) -> Vec<u8> {
 
 /// Build an ISO 14496-12 `edts` + `elst` edit list encoding an initial empty-edit delay
 /// (`start_offset_90k`) followed by normal playback of `media_dur_90k`.
-fn build_edts_delay(start_offset_90k: u64, media_dur_90k: u64) -> Vec<u8> {
+pub(crate) fn build_edts_delay(start_offset_90k: u64, media_dur_90k: u64) -> Vec<u8> {
     let play_dur = media_dur_90k.max(1);
     let use_v1 = start_offset_90k > u32::MAX as u64 || play_dur > u32::MAX as u64;
     let mut b = Vec::with_capacity(if use_v1 { 44 } else { 28 });
@@ -1803,8 +1803,7 @@ fn build_audio_trak(
 mod tests {
     use super::*;
     use crate::muxer::verify_mp4_is_faststart;
-    use crate::ring_buffer::StreamMeta;
-    use std::sync::Arc;
+    use crate::ring_buffer::{PacketBytes, StreamMeta};
 
     #[test]
     fn hevc_sps_rbsp_parser_extracts_main_profile_420_8bit() {
@@ -1884,7 +1883,7 @@ mod tests {
         for i in 0..120i64 {
             let is_kf = i % 60 == 0;
             video.push(EncodedVideoPacket {
-                data: Arc::from(if is_kf { idr.as_slice() } else { p_frame.as_slice() }),
+                data: PacketBytes::from(if is_kf { idr.as_slice() } else { p_frame.as_slice() }),
                 pts_100ns: i * 166_667,
                 duration_100ns: 166_667,
                 is_keyframe: is_kf,
@@ -1894,7 +1893,7 @@ mod tests {
         let mut a2 = Vec::new();
         for i in 0..94i64 {
             let pkt = EncodedAudioPacket {
-                data: Arc::from([0x21u8, 0x10, 0x04, 0x60, 0x8C, 0x1C].as_slice()),
+                data: PacketBytes::from([0x21u8, 0x10, 0x04, 0x60, 0x8C, 0x1C].as_slice()),
                 pts_100ns: i * 213_333,
                 duration_100ns: 213_333,
             };
@@ -1973,7 +1972,7 @@ mod tests {
                 audio_user_data: vec![0xFF; 200], // malformed oversized blob -> safe fallback
             },
             video: vec![EncodedVideoPacket {
-                data: Arc::from(bare_idr.as_slice()),
+                data: PacketBytes::from(bare_idr.as_slice()),
                 pts_100ns: 0,
                 duration_100ns: 166_667,
                 is_keyframe: true,
@@ -2008,7 +2007,7 @@ mod tests {
         let mut v165 = Vec::new();
         for i in 0..1650i64 {
             v165.push(EncodedVideoPacket {
-                data: Arc::from([0, 0, 0, 1, 0x65, 0x88].as_slice()),
+                data: PacketBytes::from([0, 0, 0, 1, 0x65, 0x88].as_slice()),
                 pts_100ns: (i * 10_000_000) / 165,
                 duration_100ns: 10_000_000 / 165,
                 is_keyframe: i == 0,
@@ -2025,13 +2024,13 @@ mod tests {
         // 2. VFR 8-second idle pause must NOT be truncated to 3 seconds
         let v_vfr = vec![
             EncodedVideoPacket {
-                data: Arc::from([0, 0, 0, 1, 0x65, 0x88].as_slice()),
+                data: PacketBytes::from([0, 0, 0, 1, 0x65, 0x88].as_slice()),
                 pts_100ns: 0,
                 duration_100ns: 166_667,
                 is_keyframe: true,
             },
             EncodedVideoPacket {
-                data: Arc::from([0, 0, 0, 1, 0x41, 0x9A].as_slice()),
+                data: PacketBytes::from([0, 0, 0, 1, 0x41, 0x9A].as_slice()),
                 pts_100ns: 80_000_000, // 8.0s pause
                 duration_100ns: 166_667,
                 is_keyframe: false,
@@ -2046,7 +2045,7 @@ mod tests {
         for i in 0..10i64 {
             let gap = if i >= 5 { 5_000_000 } else { 0 }; // 500ms gap before packet 5
             a_off.push(EncodedAudioPacket {
-                data: Arc::from([0x21u8; 8].as_slice()),
+                data: PacketBytes::from([0x21u8; 8].as_slice()),
                 pts_100ns: 2_500_000 + i * 213_333 + gap,
                 duration_100ns: 213_333,
             });
@@ -2146,7 +2145,7 @@ mod tests {
         // Case 1: audio aligned with non-zero video origin -> 0 delay, no edts box!
         let a_aligned: Vec<EncodedAudioPacket> = (0..5i64)
             .map(|i| EncodedAudioPacket {
-                data: Arc::from([0x21u8; 8].as_slice()),
+                data: PacketBytes::from([0x21u8; 8].as_slice()),
                 pts_100ns: base_v + i * 213_333,
                 duration_100ns: 213_333,
             })
@@ -2160,7 +2159,7 @@ mod tests {
         // Case 2: audio starts +250ms after non-zero video origin -> exact 22,500 (not 112,500!)
         let a_late: Vec<EncodedAudioPacket> = (0..5i64)
             .map(|i| EncodedAudioPacket {
-                data: Arc::from([0x21u8; 8].as_slice()),
+                data: PacketBytes::from([0x21u8; 8].as_slice()),
                 pts_100ns: base_v + 2_500_000 + i * 213_333,
                 duration_100ns: 213_333,
             })
@@ -2173,7 +2172,7 @@ mod tests {
 
         // Case 3: audio starts slightly before non-zero video origin -> clamped to 0
         let a_early = vec![EncodedAudioPacket {
-            data: Arc::from([0x21u8; 8].as_slice()),
+            data: PacketBytes::from([0x21u8; 8].as_slice()),
             pts_100ns: base_v - 100_000,
             duration_100ns: 213_333,
         }];
@@ -2189,13 +2188,13 @@ mod tests {
         ];
         let v_nonzero = vec![
             EncodedVideoPacket {
-                data: Arc::from([0, 0, 0, 1, 0x65, 0x88, 0x84].as_slice()),
+                data: PacketBytes::from([0, 0, 0, 1, 0x65, 0x88, 0x84].as_slice()),
                 pts_100ns: base_v,
                 duration_100ns: 166_667,
                 is_keyframe: true,
             },
             EncodedVideoPacket {
-                data: Arc::from([0, 0, 0, 1, 0x41, 0x9A, 0x22].as_slice()),
+                data: PacketBytes::from([0, 0, 0, 1, 0x41, 0x9A, 0x22].as_slice()),
                 pts_100ns: base_v + 166_667,
                 duration_100ns: 166_667,
                 is_keyframe: false,
@@ -2253,7 +2252,7 @@ mod tests {
 
     #[test]
     fn parallel_payload_index_matches_single_threaded_exactly() {
-        let kf: Arc<[u8]> = Arc::from(
+        let kf: PacketBytes = PacketBytes::from(
             [
                 0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, // SPS (stripped)
                 0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80, // PPS (stripped)
@@ -2262,7 +2261,7 @@ mod tests {
             ]
             .as_slice(),
         );
-        let pf: Arc<[u8]> = Arc::from([0, 0, 0, 1, 0x41, 0x9A, 0x22, 0x33].as_slice());
+        let pf: PacketBytes = PacketBytes::from([0, 0, 0, 1, 0x41, 0x9A, 0x22, 0x33].as_slice());
         let video: Vec<EncodedVideoPacket> = (0..1500i64)
             .map(|i| EncodedVideoPacket {
                 data: if i % 60 == 0 { kf.clone() } else { pf.clone() },
@@ -2326,7 +2325,7 @@ mod tests {
         ];
         let video: Vec<EncodedVideoPacket> = (0..60i64)
             .map(|i| EncodedVideoPacket {
-                data: Arc::from(
+                data: PacketBytes::from(
                     if i == 0 {
                         [0, 0, 0, 1, 0x65, 0x88, 0x84].as_slice()
                     } else {
@@ -2340,14 +2339,14 @@ mod tests {
             .collect();
         let a1: Vec<EncodedAudioPacket> = (0..10i64)
             .map(|i| EncodedAudioPacket {
-                data: Arc::from([0x21u8; 8].as_slice()),
+                data: PacketBytes::from([0x21u8; 8].as_slice()),
                 pts_100ns: base_v + 2_500_000 + i * 213_333, // +250ms = 22,500 @ 90kHz
                 duration_100ns: 213_333,
             })
             .collect();
         let a2: Vec<EncodedAudioPacket> = (0..10i64)
             .map(|i| EncodedAudioPacket {
-                data: Arc::from([0x21u8; 8].as_slice()),
+                data: PacketBytes::from([0x21u8; 8].as_slice()),
                 pts_100ns: base_v + 7_500_000 + i * 213_333, // +750ms = 67,500 @ 90kHz
                 duration_100ns: 213_333,
             })
@@ -2427,7 +2426,7 @@ mod tests {
         // 60 frames @ 60fps = 1.000s exactly
         let video: Vec<EncodedVideoPacket> = (0..60i64)
             .map(|i| EncodedVideoPacket {
-                data: Arc::from(
+                data: PacketBytes::from(
                     if i == 0 {
                         [0, 0, 0, 1, 0x65, 0x88, 0x84].as_slice()
                     } else {
@@ -2442,7 +2441,7 @@ mod tests {
         // Audio extends 35ms past 1.000s (normal AAC packet boundary overshoot)
         let audio: Vec<EncodedAudioPacket> = (0..49i64)
             .map(|i| EncodedAudioPacket {
-                data: Arc::from([0x21u8; 8].as_slice()),
+                data: PacketBytes::from([0x21u8; 8].as_slice()),
                 pts_100ns: ((i as u128 * 1024 * 10_000_000) / 48_000) as i64,
                 duration_100ns: 213_333,
             })

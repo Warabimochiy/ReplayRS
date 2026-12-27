@@ -98,7 +98,7 @@
 | **画面采集** | 整个显示器（`DXGI` 光标即时重试 + 双显卡自动回退 `WGC`） · 指定窗口（**支持 PUBG 等独占全屏最小化 `[Min]` 与虚拟桌面发现** / WGC 延迟挂载与恢复自动重连） · 多显示器混合 DPI 交互式自定义区域框选（`Region`） · 硬件 HDR→SDR 色调映射 · `15–120 fps` |
 | **编码与缓冲** | **AV1 / HEVC / H.264** · 多厂商硬件 MFT（`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`） · **禁用 EcoQoS（`StateMask=0`）+ MMCSS + 可选 `+1` GPU 优先级** · 精简 NV12 池（`6–8`, 队列 `3–5`）与 WGC `2` 缓冲（`93.89 MB` 显存） · `ICodecAPI::IsModifiable` 检查 / `Speed`·`Balanced` / 可选 `DPB=1` · **静态智能 VFR（含 `Trim()`）** · 有理数 `60.000 fps` · `5–600 秒` RAM 缓冲 |
 | **音频处理** | 事件驱动 **WASAPI**（系统声音 + 麦克风同时采集） · **无锁 SPSC 环形缓冲（`32,768` 采样）+ 22 ms 偏移补偿最小队列深度 EMA 漂移 PLL + 有理数 AAC PTS（`0.000 ms/hr` 漂移）** · `DATA_DISCONTINUITY` 计数 · 默认设备自动跟随 · 蓝牙 HFP / 5.1·7.1 混缩 · ISO 标准单/双轨 AAC-LC（`System Audio` / `Microphone`） |
-| **保存与录制** | **纯 Rust 单遍原生 FastStart MP4 封装器**（SSE2/SWAR 扫描 · `pasp`/`colr`/受保护 `esds`/CFR `stts=1` · 1.35 GiB 仅 **`408.7 ms`** · `SendStreamTick` Finalize 防死锁与 `IMFSinkWriter` 回退） · **独立快捷键线程** · UIPI 提权检测 · 按应用分文件夹 · 无二次编码手动录制 |
+| **保存与录制** | **纯 Rust 单遍原生 FastStart MP4**（1.35 GiB 仅 **`408.7 ms`**） · **抗崩溃纯 Rust Hybrid MP4 手动录制**（每 1 秒 GOP 落盘 · 停止毫秒级零拷贝 Soft-Remux · 内置修复工具） · **分块 Slab 环形缓冲（`Arc<SlabChunk>`，堆分配减少 >99%）** · **第二快速保存快捷键（如最近 30 秒，零额外 RAM）** · **无损 1 秒 GOP 剪辑与剪贴板文件复制（`CF_HDROP`，Discord `Ctrl+V` 即发）** · 休眠/锁屏/电池自动暂停与 5 秒 MFT 卡死看门狗 |
 | **UI · 浮层 · 托盘 · 更新** | Apple HIG × Fluent 2 × Linear 7 页深色设置 UI（`Ctrl+K` 多语言搜索 · 实时生效） · **内置版本显示与 WinHTTP + SHA-256 自动更新** · **软件 Direct2D** 亚克力通知浮层与 `● REC` 指示条（显存泄漏 `0.00 MB` · 隐私防录默认开启） · 自愈 3 状态托盘 · 合成提示音「Velvet Double Tap」 |
 | **多语言与迁移** | **4 种语言运行时即时切换**（`Auto` / `JA` / `EN` / `ZH-CN` / `KO`） · 便携模式 · 自动无感迁移旧版 `AmdReplayRS` 配置与开机自启 |
 
@@ -174,7 +174,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **操作系统** | Windows 11 (x64) | ✅ 实机已验证 | 已在 Windows 11 Pro 26H2 (Build 26300) 完成全功能与性能采样验证 |
 | **操作系统** | Windows 10 (1809–22H2) | 🧪 已实现 · 实机未验证 | 已实现 Build 检测与 API 回退；尚未在物理 Win10 主机上全面测试 |
-| **架构** | x64 (`x86_64`) & x86 (`i686`) | ✅ 实机已验证 | 双目标 CI（零 `VCRUNTIME140` 校验）与单元测试 45/45；x64 实机 E2E 10/10（HW 9 + WinHTTP 1） |
+| **架构** | x64 (`x86_64`) & x86 (`i686`) | ✅ 实机已验证 | 双目标 CI（零 `VCRUNTIME140` 校验 + Linux Miri 核心验证）与 61/61 单元测试；x64 实机 HW + `ffmpeg` E2E 已验证 |
 | **架构** | ARM64 (`aarch64`) | ⚠️ 未验证 | 可在 Win11 ARM64 上通过 x64 模拟运行；原生 ARM64 构建未测试 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 实机已验证 | 已在 Radeon RX 9070 XT 上验证 H.264 / HEVC / AV1 硬件录制与回放（显存 `93.89 MB`） |
 | **GPU** | NVIDIA (NVENC) | ✅ 测试者已验证 | 已完成 NVIDIA GeForce RTX 5070 Ti 环境实机测试验证 |

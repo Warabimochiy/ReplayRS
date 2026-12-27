@@ -17,6 +17,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const MSIX_STORE_BUILD: bool = cfg!(feature = "msix-store");
 pub const RELEASES_PAGE_URL: &str = "https://github.com/Warabimochiy/ReplayRS/releases";
 const API_LATEST_URL: &str = "https://api.github.com/repos/Warabimochiy/ReplayRS/releases/latest";
 
@@ -117,6 +118,9 @@ pub fn open_url_in_browser(url: &str) {
 }
 
 pub fn check_latest_release() -> UpdateCheckOutcome {
+    if MSIX_STORE_BUILD {
+        return UpdateCheckOutcome::Failed("Updates are managed by Microsoft Store".into());
+    }
     match winhttp_get_bytes(API_LATEST_URL, 2 * 1024 * 1024) {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
@@ -149,6 +153,12 @@ pub fn download_and_launch_update<F>(info: &ReleaseInfo, is_portable: bool, mut 
 where
     F: FnMut(UpdateDownloadEvent),
 {
+    if MSIX_STORE_BUILD {
+        on_event(UpdateDownloadEvent::Failed(
+            "Updates are managed by Microsoft Store".into(),
+        ));
+        return;
+    }
     let asset = if is_portable {
         info.portable_asset
             .as_ref()

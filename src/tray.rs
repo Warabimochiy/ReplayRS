@@ -30,6 +30,10 @@ use windows::Win32::Foundation::{
     BOOL, CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, OpenMutexW, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS,
     NORMAL_PRIORITY_CLASS, SYNCHRONIZATION_SYNCHRONIZE,
@@ -39,8 +43,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
 };
 use windows::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP,
-    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+    ShellExecuteW, Shell_NotifyIconGetRect, Shell_NotifyIconW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_NOERRORUI, FOF_SILENT, FO_DELETE, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, SHFILEOPSTRUCTW, SHFileOperationW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -49,10 +54,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
     SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, HICON,
     HWND_MESSAGE, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
-    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SM_CXSMICON, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WM_APP, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_NULL,
-    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+    SM_CXSMICON, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY,
+    WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 pub const DAEMON_CLASS_NAME: &str = "ReplayRS_DaemonWindowClass";
@@ -76,6 +82,7 @@ pub const WM_REFRESH_TELEMETRY: u32 = WM_APP + 20;
 
 const HOTKEY_ID_SAVE: i32 = 1;
 const HOTKEY_ID_RECORD: i32 = 2;
+const HOTKEY_ID_QUICK_SAVE: i32 = 3;
 const TIMER_ID_STATUS: usize = 100;
 const TIMER_ID_TRAY_RETRY: usize = 101;
 
@@ -116,6 +123,7 @@ struct EngineReloadOutcome {
 struct HotSaveTarget {
     ring: Arc<Mutex<ReplayRingBuffer>>,
     replay_duration_sec: u32,
+    quick_save_duration_sec: u32,
     output_dir: String,
     filename_prefix: String,
     organize_by_app: bool,
@@ -127,13 +135,23 @@ struct HotSaveTarget {
     codec_fallback_name: String,
 }
 
+#[derive(Clone)]
+struct HotkeyConfigBundle {
+    save_hk: HotkeyConfig,
+    enable_quick_save: bool,
+    quick_save_hk: HotkeyConfig,
+    enable_rec: bool,
+    rec_hk: HotkeyConfig,
+}
+
 struct HotkeyShared {
     daemon_hwnd: usize,
     save_hotkey_ok: AtomicBool,
+    quick_save_hotkey_ok: AtomicBool,
     record_hotkey_ok: AtomicBool,
     is_saving: Arc<AtomicBool>,
     is_reloading: Arc<AtomicBool>,
-    hotkey_cfg: Mutex<(HotkeyConfig, bool, HotkeyConfig)>,
+    hotkey_cfg: Mutex<HotkeyConfigBundle>,
     save_target: Mutex<Option<HotSaveTarget>>,
     save_mailbox: Arc<Mutex<Option<SaveOutcome>>>,
     save_worker: Mutex<Option<JoinHandle<()>>>,
@@ -198,6 +216,7 @@ impl HotkeyThread {
                 }
 
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
+                let _ = UnregisterHotKey(hwnd, HOTKEY_ID_QUICK_SAVE);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RECORD);
                 if IsWindow(hwnd).as_bool() {
                     let _ = DestroyWindow(hwnd);
@@ -264,37 +283,68 @@ impl HotkeyThread {
 
 unsafe fn apply_hotkeys_on_listener(hwnd: HWND, shared: &HotkeyShared) {
     let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
+    let _ = UnregisterHotKey(hwnd, HOTKEY_ID_QUICK_SAVE);
     let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RECORD);
     let cfg_opt = shared.hotkey_cfg.lock().ok().map(|g| g.clone());
-    let Some((save_hk, enable_rec, rec_hk)) = cfg_opt else {
+    let Some(bundle) = cfg_opt else {
         return;
     };
 
-    let save_ok =
-        RegisterHotKey(hwnd, HOTKEY_ID_SAVE, HOT_KEY_MODIFIERS(save_hk.modifiers_win32()), save_hk.vk_code)
-            .is_ok();
+    let save_ok = RegisterHotKey(
+        hwnd,
+        HOTKEY_ID_SAVE,
+        HOT_KEY_MODIFIERS(bundle.save_hk.modifiers_win32()),
+        bundle.save_hk.vk_code,
+    )
+    .is_ok();
     shared.save_hotkey_ok.store(save_ok, Ordering::Release);
     if !save_ok {
         diag::log_warn(
             "hotkey",
             &format!(
                 "Save hotkey conflict: {} could not be registered",
-                save_hk.display_string()
+                bundle.save_hk.display_string()
             ),
         );
     }
 
-    if enable_rec {
-        let rec_ok =
-            RegisterHotKey(hwnd, HOTKEY_ID_RECORD, HOT_KEY_MODIFIERS(rec_hk.modifiers_win32()), rec_hk.vk_code)
-                .is_ok();
+    if bundle.enable_quick_save {
+        let qs_ok = RegisterHotKey(
+            hwnd,
+            HOTKEY_ID_QUICK_SAVE,
+            HOT_KEY_MODIFIERS(bundle.quick_save_hk.modifiers_win32()),
+            bundle.quick_save_hk.vk_code,
+        )
+        .is_ok();
+        shared.quick_save_hotkey_ok.store(qs_ok, Ordering::Release);
+        if !qs_ok {
+            diag::log_warn(
+                "hotkey",
+                &format!(
+                    "Quick Save hotkey conflict: {} could not be registered",
+                    bundle.quick_save_hk.display_string()
+                ),
+            );
+        }
+    } else {
+        shared.quick_save_hotkey_ok.store(true, Ordering::Release);
+    }
+
+    if bundle.enable_rec {
+        let rec_ok = RegisterHotKey(
+            hwnd,
+            HOTKEY_ID_RECORD,
+            HOT_KEY_MODIFIERS(bundle.rec_hk.modifiers_win32()),
+            bundle.rec_hk.vk_code,
+        )
+        .is_ok();
         shared.record_hotkey_ok.store(rec_ok, Ordering::Release);
         if !rec_ok {
             diag::log_warn(
                 "hotkey",
                 &format!(
                     "Record hotkey conflict: {} could not be registered",
-                    rec_hk.display_string()
+                    bundle.rec_hk.display_string()
                 ),
             );
         }
@@ -309,10 +359,11 @@ unsafe extern "system" fn hotkey_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
         WM_HOTKEY_RECONFIG => {
             if wparam.0 == 1 {
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
+                let _ = UnregisterHotKey(hwnd, HOTKEY_ID_QUICK_SAVE);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RECORD);
             } else {
                 HK_SHARED.with(|cell| {
@@ -327,6 +378,7 @@ unsafe extern "system" fn hotkey_wnd_proc(
         }
         WM_HOTKEY_STOP => {
             let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_ID_QUICK_SAVE);
             let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RECORD);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
@@ -340,7 +392,14 @@ unsafe extern "system" fn hotkey_wnd_proc(
             let shared_opt = HK_SHARED.with(|cell| cell.try_borrow().ok().and_then(|g| g.clone()));
             if let Some(shared) = shared_opt {
                 if id == HOTKEY_ID_SAVE {
-                    trigger_fast_snapshot_save(&shared);
+                    trigger_fast_snapshot_save(&shared, None);
+                } else if id == HOTKEY_ID_QUICK_SAVE {
+                    let qs_sec = shared
+                        .save_target
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|t| t.quick_save_duration_sec));
+                    trigger_fast_snapshot_save(&shared, qs_sec);
                 } else if id == HOTKEY_ID_RECORD && shared.daemon_hwnd != 0 {
                     let _ = PostMessageW(
                         HWND(shared.daemon_hwnd as *mut _),
@@ -353,7 +412,8 @@ unsafe extern "system" fn hotkey_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
+    }))
+    .unwrap_or(LRESULT(0))
 }
 
 /// RAII guard guaranteeing `WM_SAVE_FINISHED` is always posted to the daemon window even if a
@@ -396,7 +456,8 @@ impl Drop for SaveFinishNotifyGuard {
 
 /// Instant snapshot trigger safe to invoke directly from the dedicated hotkey thread
 /// (never blocked by Explorer shell IPC or tray context menus on the daemon UI thread).
-fn trigger_fast_snapshot_save(shared: &Arc<HotkeyShared>) {
+/// `override_duration_sec` supports secondary Quick Save hotkeys (e.g. last 30s) with zero extra RAM.
+fn trigger_fast_snapshot_save(shared: &Arc<HotkeyShared>, override_duration_sec: Option<u32>) {
     let save_started = Instant::now();
     let fg_hwnd = app_detect::capture_foreground_hwnd();
 
@@ -417,9 +478,13 @@ fn trigger_fast_snapshot_save(shared: &Arc<HotkeyShared>) {
         return;
     };
 
+    let target_dur_sec = override_duration_sec
+        .map(|s| s.clamp(5, target.replay_duration_sec))
+        .unwrap_or(target.replay_duration_sec);
+
     let snap_res = match target.ring.lock() {
         Ok(rb) => rb
-            .snapshot(target.replay_duration_sec)
+            .snapshot(target_dur_sec)
             .ok_or_else(|| i18n::strings(target.lang).err_no_keyframe.to_string()),
         Err(_) => Err("Ring buffer lock poisoned".to_string()),
     };
@@ -559,7 +624,12 @@ struct DaemonState {
     icon_pause: HICON,
     icon_live_rec: HICON,
     tray_icon_added: bool,
+    wts_registered: bool,
+    auto_paused_for_lock: bool,
+    auto_paused_for_suspend: bool,
+    auto_paused_for_battery: bool,
     save_hotkey_ok: bool,
+    quick_save_hotkey_ok: bool,
     record_hotkey_ok: bool,
     is_saving: Arc<AtomicBool>,
     is_reloading: Arc<AtomicBool>,
@@ -724,6 +794,11 @@ pub fn run_daemon() {
             }
         }
 
+        let wts_registered = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
+        if wts_registered {
+            diag::log_info("daemon", "Registered WTS session lock/unlock notifications on top-level daemon HWND");
+        }
+
         let (icon_active, icon_pause, icon_live_rec) = build_dpi_tray_icons();
         let telemetry = SharedTelemetry::create_or_open().map(Arc::new);
 
@@ -737,14 +812,17 @@ pub fn run_daemon() {
         let hotkey_shared = Arc::new(HotkeyShared {
             daemon_hwnd: hwnd.0 as usize,
             save_hotkey_ok: AtomicBool::new(true),
+            quick_save_hotkey_ok: AtomicBool::new(true),
             record_hotkey_ok: AtomicBool::new(true),
             is_saving: is_saving.clone(),
             is_reloading: is_reloading.clone(),
-            hotkey_cfg: Mutex::new((
-                cfg.save_hotkey.clone(),
-                cfg.enable_record_hotkey,
-                cfg.record_hotkey.clone(),
-            )),
+            hotkey_cfg: Mutex::new(HotkeyConfigBundle {
+                save_hk: cfg.save_hotkey.clone(),
+                enable_quick_save: cfg.enable_quick_save_hotkey,
+                quick_save_hk: cfg.quick_save_hotkey.clone(),
+                enable_rec: cfg.enable_record_hotkey,
+                rec_hk: cfg.record_hotkey.clone(),
+            }),
             save_target: Mutex::new(None),
             save_mailbox: save_mailbox.clone(),
             save_worker: Mutex::new(None),
@@ -762,7 +840,12 @@ pub fn run_daemon() {
             icon_pause,
             icon_live_rec,
             tray_icon_added: false,
+            wts_registered,
+            auto_paused_for_lock: false,
+            auto_paused_for_suspend: false,
+            auto_paused_for_battery: false,
             save_hotkey_ok: true,
+            quick_save_hotkey_ok: true,
             record_hotkey_ok: true,
             is_saving,
             is_reloading,
@@ -790,6 +873,18 @@ pub fn run_daemon() {
         }
 
         start_engine_sync(&mut state);
+        if state.cfg.auto_pause_on_battery && is_on_battery_power() {
+            if let Some(ref eng) = state.engine {
+                if !eng.is_paused() {
+                    eng.set_paused(true);
+                    state.auto_paused_for_battery = true;
+                    state.last_status_msg = i18n::strings(state.cfg.resolved_lang())
+                        .status_paused
+                        .to_string();
+                    diag::log_info("power", "Started on DC battery with auto_pause_on_battery=true; paused buffer");
+                }
+            }
+        }
         sync_hotkey_save_target(&state);
         register_hotkeys(&mut state);
         sync_tray_icon(&mut state);
@@ -818,10 +913,15 @@ unsafe fn shutdown_daemon_state() {
         if let Ok(mut guard) = s.try_borrow_mut() {
             if let Some(mut st) = guard.take() {
                 diag::log_info("daemon", "Shutting down ReplayRS daemon cleanly");
+                if st.wts_registered {
+                    let _ = WTSUnRegisterSessionNotification(st.hwnd);
+                    st.wts_registered = false;
+                }
                 if let Some(ht) = st.hotkey_thread.take() {
                     ht.stop();
                 }
                 let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_SAVE);
+                let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_QUICK_SAVE);
                 let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_RECORD);
                 remove_tray_icon(st.hwnd);
 
@@ -905,7 +1005,20 @@ unsafe fn rebuild_tray_icons(st: &mut DaemonState) {
     let _ = DestroyIcon(old_r);
 }
 
-unsafe extern "system" fn wnd_proc(
+fn is_on_battery_power() -> bool {
+    let mut sps = SYSTEM_POWER_STATUS::default();
+    if unsafe { GetSystemPowerStatus(&mut sps) }.is_ok() {
+        sps.ACLineStatus == 0
+    } else {
+        false
+    }
+}
+
+fn any_system_auto_pause(st: &DaemonState) -> bool {
+    st.auto_paused_for_lock || st.auto_paused_for_suspend || st.auto_paused_for_battery
+}
+
+unsafe fn wnd_proc_inner(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -991,12 +1104,117 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
-        WM_POWERBROADCAST => {
+        WM_WTSSESSION_CHANGE => {
             let ev = wparam.0 as u32;
-            if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+            if ev == WTS_SESSION_LOCK {
                 STATE.with(|s| {
                     if let Ok(mut guard) = s.try_borrow_mut() {
                         if let Some(st) = guard.as_mut() {
+                            if let Some(ref eng) = st.engine {
+                                if !eng.is_paused() && st.live_rec.is_none() {
+                                    eng.set_paused(true);
+                                    st.auto_paused_for_lock = true;
+                                    st.last_status_msg =
+                                        i18n::strings(st.cfg.resolved_lang()).status_paused.to_string();
+                                    diag::log_info(
+                                        "daemon",
+                                        "WTS_SESSION_LOCK detected; auto-paused capture & trimmed GPU memory",
+                                    );
+                                    publish_telemetry(st);
+                                    sync_tray_icon(st);
+                                }
+                            }
+                        }
+                    }
+                });
+            } else if ev == WTS_SESSION_UNLOCK {
+                STATE.with(|s| {
+                    if let Ok(mut guard) = s.try_borrow_mut() {
+                        if let Some(st) = guard.as_mut() {
+                            let was_lock_paused = st.auto_paused_for_lock;
+                            st.auto_paused_for_lock = false;
+                            if was_lock_paused && !any_system_auto_pause(st) {
+                                if let Some(ref eng) = st.engine {
+                                    eng.set_paused(false);
+                                    eng.request_reinit();
+                                    let lang = st.cfg.resolved_lang();
+                                    let tr = i18n::strings(lang);
+                                    let pipe_codec = eng.pipeline_info().codec_label;
+                                    let codec_str = if pipe_codec.is_empty() {
+                                        st.cfg.codec.short_name().to_string()
+                                    } else {
+                                        pipe_codec
+                                    };
+                                    st.last_status_msg = format!(
+                                        "{} ({} {}fps {}Mbps)",
+                                        tr.status_running, codec_str, st.cfg.fps, st.cfg.video_bitrate_mbps
+                                    );
+                                }
+                                diag::log_info(
+                                    "daemon",
+                                    "WTS_SESSION_UNLOCK detected; resumed capture & requested re-init",
+                                );
+                                publish_telemetry(st);
+                                sync_tray_icon(st);
+                            }
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            let ev = wparam.0 as u32;
+            if ev == PBT_APMSUSPEND {
+                // Synchronously finalize any active Hybrid MP4 recording (ms-level zero-copy Soft-Remux!)
+                // and pause the capture engine BEFORE Windows enters sleep.
+                STATE.with(|s| {
+                    if let Ok(mut guard) = s.try_borrow_mut() {
+                        if let Some(st) = guard.as_mut() {
+                            if let Some(pill) = st.rec_pill.take() {
+                                pill.stop();
+                            }
+                            if let Some(rec) = st.live_rec.take() {
+                                match rec.stop() {
+                                    Ok((p, dur)) => diag::log_info(
+                                        "power",
+                                        &format!(
+                                            "Finalized live Hybrid MP4 before sleep: {} ({:.1}s)",
+                                            p.display(),
+                                            dur
+                                        ),
+                                    ),
+                                    Err(e) => diag::log_warn(
+                                        "power",
+                                        &format!("Live recording finalize on sleep failed: {}", e),
+                                    ),
+                                }
+                            }
+                            if let Some(ref eng) = st.engine {
+                                if !eng.is_paused() {
+                                    eng.set_paused(true);
+                                    st.auto_paused_for_suspend = true;
+                                    st.last_status_msg =
+                                        i18n::strings(st.cfg.resolved_lang()).status_paused.to_string();
+                                }
+                            }
+                            diag::log_info("power", "PBT_APMSUSPEND: paused engine & trimmed GPU before sleep");
+                            publish_telemetry(st);
+                            sync_tray_icon(st);
+                        }
+                    }
+                });
+            } else if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+                STATE.with(|s| {
+                    if let Ok(mut guard) = s.try_borrow_mut() {
+                        if let Some(st) = guard.as_mut() {
+                            let was_susp_paused = st.auto_paused_for_suspend;
+                            st.auto_paused_for_suspend = false;
+                            if was_susp_paused && !any_system_auto_pause(st) {
+                                if let Some(ref eng) = st.engine {
+                                    eng.set_paused(false);
+                                }
+                            }
                             let debounced = st
                                 .last_auto_reinit
                                 .map(|t| t.elapsed() < Duration::from_millis(1500))
@@ -1011,7 +1229,63 @@ unsafe extern "system" fn wnd_proc(
                                     eng.request_reinit();
                                 }
                             }
+                            publish_telemetry(st);
                             sync_tray_icon(st);
+                        }
+                    }
+                });
+            } else if ev == PBT_APMPOWERSTATUSCHANGE {
+                STATE.with(|s| {
+                    if let Ok(mut guard) = s.try_borrow_mut() {
+                        if let Some(st) = guard.as_mut() {
+                            if st.cfg.auto_pause_on_battery {
+                                let on_bat = is_on_battery_power();
+                                if on_bat {
+                                    if let Some(ref eng) = st.engine {
+                                        if !eng.is_paused() && st.live_rec.is_none() {
+                                            eng.set_paused(true);
+                                            st.auto_paused_for_battery = true;
+                                            st.last_status_msg = i18n::strings(st.cfg.resolved_lang())
+                                                .status_paused
+                                                .to_string();
+                                            diag::log_info(
+                                                "power",
+                                                "Switched to DC battery power; auto-paused replay buffer",
+                                            );
+                                            publish_telemetry(st);
+                                            sync_tray_icon(st);
+                                        }
+                                    }
+                                } else if st.auto_paused_for_battery {
+                                    st.auto_paused_for_battery = false;
+                                    if !any_system_auto_pause(st) {
+                                        if let Some(ref eng) = st.engine {
+                                            eng.set_paused(false);
+                                            let lang = st.cfg.resolved_lang();
+                                            let tr = i18n::strings(lang);
+                                            let pipe_codec = eng.pipeline_info().codec_label;
+                                            let codec_str = if pipe_codec.is_empty() {
+                                                st.cfg.codec.short_name().to_string()
+                                            } else {
+                                                pipe_codec
+                                            };
+                                            st.last_status_msg = format!(
+                                                "{} ({} {}fps {}Mbps)",
+                                                tr.status_running,
+                                                codec_str,
+                                                st.cfg.fps,
+                                                st.cfg.video_bitrate_mbps
+                                            );
+                                        }
+                                        diag::log_info(
+                                            "power",
+                                            "AC power restored; auto-resumed replay buffer",
+                                        );
+                                        publish_telemetry(st);
+                                        sync_tray_icon(st);
+                                    }
+                                }
+                            }
                         }
                     }
                 });
@@ -1022,6 +1296,16 @@ unsafe extern "system" fn wnd_proc(
             let id = wparam.0 as i32;
             if id == HOTKEY_ID_SAVE {
                 begin_async_save_replay();
+            } else if id == HOTKEY_ID_QUICK_SAVE {
+                let shared_opt = STATE.with(|s| {
+                    s.try_borrow().ok().and_then(|g| {
+                        g.as_ref()
+                            .map(|st| (st.hotkey_shared.clone(), st.cfg.quick_save_duration_sec))
+                    })
+                });
+                if let Some((shared, sec)) = shared_opt {
+                    trigger_fast_snapshot_save(&shared, Some(sec));
+                }
             } else if id == HOTKEY_ID_RECORD {
                 toggle_live_recording();
             }
@@ -1233,6 +1517,18 @@ unsafe extern "system" fn wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or(LRESULT(0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1565,6 +1861,8 @@ unsafe fn handle_reload_config_ipc() {
             return true;
         }
         let hotkeys_changed = st.cfg.save_hotkey != new_cfg.save_hotkey
+            || st.cfg.enable_quick_save_hotkey != new_cfg.enable_quick_save_hotkey
+            || st.cfg.quick_save_hotkey != new_cfg.quick_save_hotkey
             || st.cfg.enable_record_hotkey != new_cfg.enable_record_hotkey
             || st.cfg.record_hotkey != new_cfg.record_hotkey;
         let prio_changed = st.cfg.process_priority != new_cfg.process_priority;
@@ -1645,6 +1943,7 @@ unsafe fn begin_async_reload(explicit_cfg: Option<AppConfig>, notify_toast: Opti
             ht.clear_hotkeys();
         } else {
             let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_SAVE);
+            let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_QUICK_SAVE);
             let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_RECORD);
         }
 
@@ -2160,7 +2459,7 @@ fn begin_async_save_replay() {
         }
         return;
     }
-    trigger_fast_snapshot_save(&shared);
+    trigger_fast_snapshot_save(&shared, None);
 }
 
 unsafe fn handle_save_finished() {
@@ -2342,6 +2641,7 @@ fn sync_hotkey_save_target(st: &DaemonState) {
     let target = st.engine.as_ref().map(|eng| HotSaveTarget {
         ring: eng.ring_arc(),
         replay_duration_sec: st.cfg.replay_duration_sec,
+        quick_save_duration_sec: st.cfg.quick_save_duration_sec,
         output_dir: st.cfg.output_dir.clone(),
         filename_prefix: st.cfg.filename_prefix.clone(),
         organize_by_app: st.cfg.organize_by_app,
@@ -2360,20 +2660,24 @@ fn sync_hotkey_save_target(st: &DaemonState) {
 fn register_hotkeys(st: &mut DaemonState) {
     if let Some(ref ht) = st.hotkey_thread {
         if let Ok(mut cfg) = st.hotkey_shared.hotkey_cfg.lock() {
-            *cfg = (
-                st.cfg.save_hotkey.clone(),
-                st.cfg.enable_record_hotkey,
-                st.cfg.record_hotkey.clone(),
-            );
+            *cfg = HotkeyConfigBundle {
+                save_hk: st.cfg.save_hotkey.clone(),
+                enable_quick_save: st.cfg.enable_quick_save_hotkey,
+                quick_save_hk: st.cfg.quick_save_hotkey.clone(),
+                enable_rec: st.cfg.enable_record_hotkey,
+                rec_hk: st.cfg.record_hotkey.clone(),
+            };
         }
         ht.reconfigure();
         st.save_hotkey_ok = st.hotkey_shared.save_hotkey_ok.load(Ordering::Acquire);
+        st.quick_save_hotkey_ok = st.hotkey_shared.quick_save_hotkey_ok.load(Ordering::Acquire);
         st.record_hotkey_ok = st.hotkey_shared.record_hotkey_ok.load(Ordering::Acquire);
         return;
     }
 
     unsafe {
         let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_SAVE);
+        let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_QUICK_SAVE);
         let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_RECORD);
 
         let save_mods = HOT_KEY_MODIFIERS(st.cfg.save_hotkey.modifiers_win32());
@@ -2387,6 +2691,19 @@ fn register_hotkeys(st: &mut DaemonState) {
                     st.cfg.save_hotkey.display_string()
                 ),
             );
+        }
+
+        if st.cfg.enable_quick_save_hotkey {
+            let qs_mods = HOT_KEY_MODIFIERS(st.cfg.quick_save_hotkey.modifiers_win32());
+            st.quick_save_hotkey_ok = RegisterHotKey(
+                st.hwnd,
+                HOTKEY_ID_QUICK_SAVE,
+                qs_mods,
+                st.cfg.quick_save_hotkey.vk_code,
+            )
+            .is_ok();
+        } else {
+            st.quick_save_hotkey_ok = true;
         }
 
         if st.cfg.enable_record_hotkey {
@@ -2822,6 +3139,47 @@ pub fn reveal_in_explorer(file_path: &str) {
     let _ = Command::new("explorer.exe").raw_arg(raw).spawn();
 }
 
+/// Move a saved `.mp4` clip to the Windows Recycle Bin safely via `SHFileOperationW`.
+/// Rejects directories and non-`.mp4` files so arbitrary paths can never be deleted.
+pub fn move_clip_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err("Target path is not an existing file".to_string());
+    }
+    let is_mp4 = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("mp4"))
+        .unwrap_or(false);
+    if !is_mp4 {
+        return Err("Refusing to delete non-MP4 file".to_string());
+    }
+
+    let raw = path.to_string_lossy();
+    let normalized = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let from_wide: Vec<u16> = normalized
+        .encode_utf16()
+        .chain([0u16, 0u16])
+        .collect();
+
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from_wide.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        ..Default::default()
+    };
+
+    let ret = unsafe { SHFileOperationW(&mut op) };
+    let aborted = op.fAnyOperationsAborted.as_bool();
+    if ret == 0 && !aborted && !path.exists() {
+        Ok(())
+    } else {
+        Err(format!(
+            "SHFileOperationW failed (code={}, aborted={})",
+            ret, aborted
+        ))
+    }
+}
+
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -2851,10 +3209,17 @@ mod tests {
             is_saving: Arc::new(AtomicBool::new(false)),
             is_reloading: Arc::new(AtomicBool::new(false)),
             save_hotkey_ok: AtomicBool::new(true),
+            quick_save_hotkey_ok: AtomicBool::new(true),
             record_hotkey_ok: AtomicBool::new(true),
             save_mailbox: Arc::new(Mutex::new(None)),
             save_worker: Mutex::new(None),
-            hotkey_cfg: Mutex::new((hk.clone(), false, hk)),
+            hotkey_cfg: Mutex::new(HotkeyConfigBundle {
+                save_hk: hk.clone(),
+                enable_quick_save: false,
+                quick_save_hk: hk.clone(),
+                enable_rec: false,
+                rec_hk: hk,
+            }),
             save_target: Mutex::new(None),
         })
     }
@@ -2870,10 +3235,15 @@ mod tests {
         // Exercise clean WM_HOTKEY_STOP -> DestroyWindow -> WM_DESTROY -> PostQuitMessage(0) shutdown
         ht.stop();
         // Calling trigger_fast_snapshot_save with no save_target must release is_saving cleanly
-        trigger_fast_snapshot_save(&shared);
+        trigger_fast_snapshot_save(&shared, None);
         assert!(
             !shared.is_saving.load(Ordering::Acquire),
             "is_saving must be released when save_target is None"
+        );
+        trigger_fast_snapshot_save(&shared, Some(30));
+        assert!(
+            !shared.is_saving.load(Ordering::Acquire),
+            "is_saving must be released for quick save when save_target is None"
         );
     }
 
@@ -2939,5 +3309,36 @@ mod tests {
         assert!(!live_rec_active);
         shared.is_saving.store(false, Ordering::Release);
         assert_eq!(completed.load(Ordering::Acquire), 40);
+    }
+
+    #[test]
+    fn move_clip_to_recycle_bin_deletes_mp4_and_rejects_non_mp4() {
+        let unique = format!(
+            "replayrs_recycle_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let mp4_path = dir.join("clip.mp4");
+        let txt_path = dir.join("keep.txt");
+        fs::write(&mp4_path, b"dummy").expect("write mp4");
+        fs::write(&txt_path, b"keep").expect("write txt");
+
+        assert!(move_clip_to_recycle_bin(&dir).is_err());
+        assert!(dir.exists());
+
+        assert!(move_clip_to_recycle_bin(&txt_path).is_err());
+        assert!(txt_path.exists());
+
+        let res = move_clip_to_recycle_bin(&mp4_path);
+        assert!(res.is_ok(), "move_clip_to_recycle_bin failed: {:?}", res);
+        assert!(!mp4_path.exists());
+
+        let _ = fs::remove_file(&txt_path);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

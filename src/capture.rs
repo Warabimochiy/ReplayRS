@@ -194,12 +194,35 @@ pub unsafe fn apply_vp_input_colorspace(
     vc1.VideoProcessorSetOutputColorSpace1(vp, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
 }
 
+/// Inspect `ID3D11Device::GetDeviceRemovedReason()` BEFORE releasing a lost D3D11 device so
+/// TDR diagnostics record the exact WDDM HRESULT (e.g. `DEVICE_HUNG`, `DEVICE_RESET`, `DRIVER_INTERNAL_ERROR`).
+pub unsafe fn format_device_removed_reason(device: &ID3D11Device) -> Option<String> {
+    match device.GetDeviceRemovedReason() {
+        Ok(()) => None,
+        Err(reason) => {
+            let hr = reason.code().0 as u32;
+            let name = match hr {
+                0x887A_0005 => "DXGI_ERROR_DEVICE_REMOVED",
+                0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG",
+                0x887A_0007 => "DXGI_ERROR_DEVICE_RESET",
+                0x887A_0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+                0x887A_0001 => "DXGI_ERROR_INVALID_CALL",
+                _ => "DXGI_DEVICE_ERROR",
+            };
+            Some(format!("{} (0x{:08X}: {})", name, hr, reason))
+        }
+    }
+}
+
 pub enum CaptureSource {
     Dxgi(GpuCapture),
     Wgc(WgcCapture),
 }
 
 impl CaptureSource {
+    pub fn is_dxgi(&self) -> bool {
+        matches!(self, CaptureSource::Dxgi(_))
+    }
     pub fn dxgi_manager(&self) -> IMFDXGIDeviceManager {
         match self {
             CaptureSource::Dxgi(c) => c.dxgi_manager.clone(),
@@ -584,10 +607,11 @@ impl GpuCapture {
             }
             self.last_dup_retry = Instant::now();
             if let Err(e) = self.ensure_duplication() {
-                if unsafe { self.device.GetDeviceRemovedReason().is_err() } {
+                if let Some(tdr) = unsafe { format_device_removed_reason(&self.device) } {
+                    diag::log_error("capture", &format!("TDR during DuplicateOutput: {}", tdr));
                     return Err(CaptureError::DeviceLost(format!(
-                        "D3D11 device lost during DuplicateOutput: {}",
-                        e
+                        "D3D11 device lost during DuplicateOutput ({}): {}",
+                        tdr, e
                     )));
                 }
                 return Ok(CapturePoll::Unchanged);
@@ -762,10 +786,11 @@ impl GpuCapture {
                     std::mem::ManuallyDrop::drop(&mut stream.pInputSurfaceRight);
 
                     if let Err(e) = blt_res {
-                        if self.device.GetDeviceRemovedReason().is_err() {
+                        if let Some(tdr) = format_device_removed_reason(&self.device) {
+                            diag::log_error("capture", &format!("TDR during VideoProcessorBlt: {}", tdr));
                             return Err(CaptureError::DeviceLost(format!(
-                                "GPU Device Lost during VideoProcessorBlt: {}",
-                                e
+                                "GPU Device Lost during VideoProcessorBlt ({}): {}",
+                                tdr, e
                             )));
                         }
                         return Err(CaptureError::Transient(format!("VideoProcessorBlt: {}", e)));
@@ -791,15 +816,19 @@ impl GpuCapture {
                     if e.code() == DXGI_ERROR_DEVICE_REMOVED
                         || e.code() == DXGI_ERROR_DEVICE_RESET =>
                 {
+                    let tdr = format_device_removed_reason(&self.device)
+                        .unwrap_or_else(|| format!("{}", e));
+                    diag::log_error("capture", &format!("DXGI TDR detected: {}", tdr));
                     self.duplication = None;
                     Err(CaptureError::DeviceLost(format!(
                         "DXGI device removed/reset: {}",
-                        e
+                        tdr
                     )))
                 }
                 Err(e) => {
-                    if self.device.GetDeviceRemovedReason().is_err() {
-                        Err(CaptureError::DeviceLost(format!("DXGI device lost: {}", e)))
+                    if let Some(tdr) = format_device_removed_reason(&self.device) {
+                        diag::log_error("capture", &format!("DXGI device lost: {}", tdr));
+                        Err(CaptureError::DeviceLost(format!("DXGI device lost: {}", tdr)))
                     } else {
                         Err(CaptureError::Transient(format!("AcquireNextFrame error: {}", e)))
                     }

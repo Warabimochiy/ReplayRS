@@ -1,6 +1,6 @@
 # ReplayRS Architecture & Module Reference
 
-This document details the internal architecture, zero-copy synchronization mechanisms, IPC design, and responsibilities of all 24 Rust source modules in `ReplayRS v2.3.0`.
+This document details the internal architecture, zero-copy synchronization mechanisms, IPC design, and responsibilities of the Rust workspace (`crates/replayrs-core` + 26 source modules) in `ReplayRS v2.4.0`.
 
 ---
 
@@ -9,16 +9,19 @@ This document details the internal architecture, zero-copy synchronization mecha
 ReplayRS splits responsibilities across two separate OS processes compiled into the single `ReplayRS.exe` binary:
 
 1. **Background Daemon (`ReplayRS.exe`)**
-   - Owns the Win32 message-only / hidden daemon window (`ReplayRS_DaemonWindowClass`), DPI-aware 3-state system tray icon, `ReplayEngine`, and a **dedicated `hotkey_listener` thread** (`HWND_MESSAGE` window `ReplayRS_HotkeyWindowClass`) that dispatches global hotkeys (`RegisterHotKey`) without blocking on the tray UI loop.
+   - Owns the hidden **top-level** daemon window (`ReplayRS_DaemonWindowClass`, never `HWND_MESSAGE`) so it reliably receives `TaskbarCreated`, `WM_DISPLAYCHANGE`, `WM_POWERBROADCAST` (`PBT_APMSUSPEND` / `PBT_APMRESUME*` / `PBT_APMPOWERSTATUSCHANGE`), and `WM_WTSSESSION_CHANGE` (`WTS_SESSION_LOCK` / `WTS_SESSION_UNLOCK` via `WTSRegisterSessionNotification` / `WTSUnRegisterSessionNotification`).
+   - Owns the DPI-aware 3-state system tray icon, `ReplayEngine`, and a **dedicated `hotkey_listener` thread** (`HWND_MESSAGE` window `ReplayRS_HotkeyWindowClass`) that dispatches global hotkeys (`RegisterHotKey` — full replay Save, secondary Quick Save e.g. 30 s, and Live Record) without blocking on the tray UI loop.
    - Calls `ensure_process_power_throttling_disabled()` (EcoQoS opt-out, `StateMask = 0`) at startup and logs UIPI elevation status (`elevated=...`).
-   - Built with static CRT (`+crt-static` on Windows MSVC) for zero external `VCRUNTIME140.dll` / `MSVCP140.dll` dependency.
+   - Wraps Win32 `WndProc` and COM callbacks in `std::panic::catch_unwind` for FFI panic safety alongside `panic = "abort"` in release builds.
+   - Built with static CRT (`+crt-static` on Windows MSVC) for zero external `VCRUNTIME140.dll` / `MSVCP140.dll` dependency; supports `--features msix-store` for Microsoft Store MSIX packaging without self-updater.
    - When the settings UI is closed, **zero `egui` / OpenGL / font-atlas resources exist in memory**, keeping daemon CPU at ~`0.214%` total (`3.42%` of 1 core) and idle disk writes at `0 ops / 0 B`.
 2. **Settings UI Child Process (`ReplayRS.exe --settings`)**
    - Single-instance guarded via `Local\ReplayRS_SettingsUI_SingleInstance`.
    - Built with `eframe`/`egui` (glow backend) + Windows 11 DWM dark titlebar/border/rounded corner styling and `WDA_EXCLUDEFROMCAPTURE` support.
+   - Hosts zero-daemon-overhead clip utilities: pure-Rust 1-second GOP lossless MP4 trimmer (`src/mp4_trim.rs`), `CF_HDROP` clipboard file copy for instant Discord `Ctrl+V`, 2-step Recycle Bin clip deletion, and in-place Hybrid MP4 crash repair (`src/hybrid_mp4.rs`).
    - Communicates with the daemon through:
      - **Win32 IPC Messages (`WM_APP + *`)**: `WM_RELOAD_CONFIG`, `WM_SAVE_REPLAY_IPC`, `WM_TOGGLE_RECORD_IPC`, `WM_TOGGLE_PAUSE_IPC`, `WM_TEST_OVERLAY_IPC`, `WM_REDETECT_DEVICES_IPC`, etc.
-     - **Lock-Free Shared Memory (`Local\ReplayRS_Telemetry_V3`, `magic = 0x5250_5253`)**: Sequence-locked telemetry snapshot + real-time L/R stereo audio peak levels + UI heartbeat timestamp.
+     - **Lock-Free Shared Memory (`Local\ReplayRS_Telemetry_V3`, `magic = 0x5250_5253`)**: Sequence-locked telemetry snapshot + real-time L/R stereo audio peak levels (with `is_finite()` NaN/Inf sanitization) + UI heartbeat timestamp, protected by an explicit current-user-SID SDDL DACL (`D:P(A;;GA;;;<user_sid>)(A;;GA;;;BA)(A;;GA;;;SY)`).
 
 ---
 
@@ -46,8 +49,8 @@ ReplayRingBuffer (`Arc<[u8]>`)
 ### Key Safety & Performance Invariants
 - **No GPU Surface Overwrite Races**: Every NV12 pool texture has an atomic reader counter (`Arc<AtomicU32>`). `VideoProcessorBlt` only writes to slots with `0` active readers, and Media Foundation's `IMFTrackedSample` invokes `TrackedSlotReleaser` lock-free as soon as the hardware MFT finishes reading a frame.
 - **RAII Frame Guards**: `DxgiFrameGuard` guarantees `IDXGIOutputDuplication::ReleaseFrame()` and `WgcFrameGuard` guarantees `Direct3D11CaptureFrame::Close()` on every return or error path.
-- **Exact Rational Frame-Grid Pacing & Safe True-Idle VFR**: `engine.rs` uses `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` (zero `timeBeginPeriod(1)` calls) with rational grid PTS (`(frame_idx * 10_000_000) / fps`) locked to the pause-compensated WASAPI epoch, strict `LastPresentTime == 0` gating based on `capture_cursor`, zero-clone `CapturePoll::Unchanged`, `reuse_last_nv12()` on keepalives, `IDXGIDevice3::Trim()` on pause and 5 s+ static idle, `AcquireNextFrame(2)` during active capture, and optional Smart Idle VFR (default ON) that throttles to 2 fps keepalive after 5.0 continuous seconds of a 100% static screen.
-- **EcoQoS Opt-Out, MMCSS & Cross-Vendor `ICodecAPI` Hygiene**: `rt_prio.rs` disables Windows 11 `ProcessPowerThrottling` (`EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION`, `StateMask = 0`, Win10 fallback), raises capture/encode/audio threads via MMCSS (`Capture` / `Pro Audio`), and applies mild `+1` `IDXGIDevice::SetGPUThreadPriority` only when opted in (`gpu_priority_boost`). `video_enc.rs` verifies `ICodecAPI::IsModifiable` before every `SetValue`, caps AMD CBR at `100 Mbps` without `MaxBitRate`, exposes `EncoderQualityPreset` (`Speed` `33` / `Balanced` `66`) and optional `low_vram_dpb` (`MaxNumRefFrame = 1`), keeps `BPictureCount = 0`, `LowLatencyMode = true`, 1.5× VBR peak headroom, 1.0 s VBV buffer, explicit BT.709 transfer metadata, cached parameter-set re-injection on wraparound keyframes, monotonic PTS protection, and bounded `MF_E_NOTACCEPTING` fault recovery, paired with `D3D11_VIDEO_USAGE_OPTIMAL_SPEED` and `VideoProcessorSetStreamAutoProcessingMode(false)` in `capture.rs`.
+- **Exact Rational Frame-Grid Pacing & Deep-Idle C-State Optimization**: `engine.rs` uses `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)` (zero `timeBeginPeriod(1)` calls) with rational grid PTS (`(frame_idx * 10_000_000) / fps`) locked to the pause-compensated WASAPI epoch, strict `LastPresentTime == 0` gating based on `capture_cursor`, zero-clone `CapturePoll::Unchanged`, `reuse_last_nv12()` on keepalives, `IDXGIDevice3::Trim()` on pause and 5 s+ static idle, `AcquireNextFrame(2)` during active capture, and kernel-blocking `AcquireNextFrame(40)` during deep DXGI static idle (>5.0 s unchanged screen) for higher CPU C-State residency with <1 ms wake-on-present.
+- **EcoQoS Opt-Out, Color Metadata Parity, TDR Diagnostics & MFT Hang Watchdog**: `rt_prio.rs` disables Windows 11 `ProcessPowerThrottling` (`EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION`, `StateMask = 0`, Win10 fallback), raises capture/encode/audio threads via MMCSS (`Capture` / `Pro Audio`), and applies mild `+1` `IDXGIDevice::SetGPUThreadPriority` only when opted in (`gpu_priority_boost`). `video_enc.rs` sets explicit BT.709 Limited color metadata (`Primaries`, `YUVMatrix`, `TransferFunction`, `NominalRange`) on **both** input and output `IMFMediaType` (with graceful fallback), verifies `ICodecAPI::IsModifiable` before every `SetValue`, exposes an external **5 s MFT `ProcessOutput` hang watchdog** (`MftWatchdog` + bounded 3 s stop detach) monitored by `engine.rs`, and `capture.rs` / `wgc_capture.rs` log exact `ID3D11Device::GetDeviceRemovedReason()` HRESULTs (`DEVICE_HUNG`, `DEVICE_RESET`, `DRIVER_INTERNAL_ERROR`) before releasing lost devices.
 - **Automatic Recovery & Exclusive Fullscreen WGC Lifecycle**: Handles `DXGI_ERROR_ACCESS_LOST`, `DXGI_ERROR_DEVICE_REMOVED`/`RESET`, `WM_DISPLAYCHANGE`, `WM_POWERBROADCAST` (sleep/resume), WGC target window resize, minimized fullscreen deferral with exponential backoff (`250 ms → 2000 ms`), 700 ms post-restore auto-reattach, and recycled-HWND executable verification.
 - **Multi-Stage Fallbacks**:
   - **Capture Backend**: `Auto` tries DXGI Desktop Duplication first, transparently falling back to `WGC Monitor` if DXGI fails (e.g., hybrid GPU laptops / Optimus / access denied).
@@ -56,13 +59,12 @@ ReplayRingBuffer (`Arc<[u8]>`)
 
 ---
 
-## 3. Zero-Copy RAM Ring Buffer & Live Recording Tap
+## 3. Zero-Copy Chunked Slab RAM Ring Buffer & Live Recording Tap
 
-- **Data Representation (`src/ring_buffer.rs`)**: Encoded video and audio packets store `data: Arc<[u8]>`.
-- **O(1) Amortized Trimming**: A parallel `keyframe_pts: VecDeque<i64>` queue allows `trim_video_and_audio` to drop entire expired GOPs without linearly scanning frames while keeping the ring front aligned to a clean keyframe (IDR / AV1 Sequence Header).
-- **O(log N) Zero-Copy Snapshot**: `snapshot()` binary-searches via `partition_point` to locate the latest keyframe at or before `latest_pts - target_duration`, then clones only `Arc` pointers (zero payload memcpy).
-- **Zero-Extra-GPU-Cost Live Recording**: Starting manual live recording installs a bounded `SyncSender<LivePacket>` tap on the ring buffer. Every packet pushed by the already-running video/audio encoders is forwarded directly to `run_live_mp4_recording()` with zero additional GPU encode sessions.
-- **32-bit x86 Address Space Protection**: On `target_pointer_width = "32"`, `ReplayRingBuffer` enforces a `768 MB` ceiling (`MAX_RING_BYTES_32BIT`) by trimming oldest GOPs, paired with `/LARGEADDRESSAWARE` (`-Wl,--large-address-aware`) emitted by `build.rs`.
+- **Chunked Slab Allocator (`crates/replayrs-core/src/slab_pool.rs`, `src/ring_buffer.rs`)**: Encoded video and audio packets are copied directly from locked MFT buffers into fixed-size reusable `Arc<SlabChunk>` slabs (`2 MiB` on 64-bit, `1 MiB` on 32-bit x86) via `PacketBytes`, cutting heap allocations by **>99%** over multi-hour sessions and recycling retired slabs via `Arc::get_mut` once all ring and snapshot references drop. Memory safety of both `SlabPool` and `SpscAudioRing` is continuously verified under Linux CI + Miri (`cargo +nightly miri test -p replayrs-core`).
+- **O(1) Amortized Trimming & RAM Ceiling Guards**: A parallel `keyframe_pts: VecDeque<i64>` queue drops entire expired GOPs in O(1) amortized time while keeping the ring front aligned to a clean keyframe. Enforces a `768 MiB` ceiling on 32-bit x86 (paired with `/LARGEADDRESSAWARE`) and a defensive `3 GiB` ceiling on 64-bit so Quality/VBR spikes cannot cause OOM.
+- **O(log N) Zero-Copy Snapshot & Secondary Quick Save**: `snapshot(duration_sec)` binary-searches via `partition_point` and clones only `PacketBytes` (`Arc<SlabChunk>` refcount bump, zero payload memcpy), supporting both the main replay duration and a secondary Quick Save hotkey (e.g. last 30 s) with zero extra RAM.
+- **Zero-Extra-GPU-Cost Live Recording**: Starting manual live recording installs a bounded `SyncSender<LivePacket>` tap on the ring buffer forwarding packets directly into the Pure-Rust Hybrid MP4 recorder (`src/hybrid_mp4.rs`) with zero additional GPU encode sessions.
 
 ---
 
@@ -78,10 +80,11 @@ ReplayRingBuffer (`Arc<[u8]>`)
 
 ---
 
-## 5. 1-Pass Native FastStart MP4 Muxer (`src/mp4_fast.rs`, `src/muxer.rs`)
+## 5. 1-Pass FastStart MP4, Crash-Resilient Hybrid MP4 & Lossless Trimmer (`src/mp4_fast.rs`, `src/hybrid_mp4.rs`, `src/mp4_trim.rs`, `src/muxer.rs`)
 
 - **Replay Snapshot Primary Path (`src/mp4_fast.rs`)**: Pure-Rust single-pass ISO BMFF muxer that indexes H.264 / HEVC Annex-B NALs via SSE2/SWAR scanning (or AV1 OBU bitstreams), builds exact `avcC` / `hvcC` / `av1C` + `colr` + `pasp` (`1:1`) + guarded `esds` + `edts`/`elst` + `stts` (preserving pure CFR `stts_entries = 1` across normal trailing AAC overshoot) + `co64` tables in memory, pre-allocates the output file via `file.set_len`, and streams `ftyp` + `moov` (Web/SNS FastStart) + 1-second interleaved `mdat` through a 4 MiB `BufWriter` in a single sequential pass (`408.7 ms` for a `1.35 GiB` 360 s clip, ~10× faster than two-pass muxing).
-- **Live Recording & Seamless Fallback (`src/muxer.rs`)**: Uses Media Foundation `IMFSinkWriter` (`MF_SINK_WRITER_DISABLE_THROTTLING=1`, `MF_READWRITE_DISABLE_CONVERTERS=1`) for zero-reencode streaming live recording with `SendStreamTick` before `Finalize()` on empty audio streams, post-close FastStart relocation, and automatic fallback for snapshots if needed.
+- **Crash-Resilient Live Recording (`src/hybrid_mp4.rs`, `src/muxer.rs`)**: Pure-Rust OBS-style Hybrid MP4 recorder writes `[ftyp][free(16)][init moov (mvex/trex)]` followed by sequential 1-second GOP `moof+mdat` fragments flushed to disk on every keyframe so BSOD / GPU hang / power loss never destroys an active recording. Clean stop executes a millisecond **zero-copy progressive Soft-Remux** (appending progressive `moov` with `co64` at EOF and overwriting the 16-byte `free` box with a 64-bit `mdat` header covering all fragments). `repair_hybrid_mp4()` recovers unfinished/crash-truncated files in-place from Settings UI Diagnostics; `IMFSinkWriter` remains as seamless fallback.
+- **Lossless 1-Second GOP Fast Trimmer & `CF_HDROP` Clipboard (`src/mp4_trim.rs`)**: Pure-Rust ISO BMFF reader + FastStart writer running inside `--settings` UI (zero daemon overhead, zero FFmpeg) snaps trim start to the preceding keyframe (`stss`) and copies files to the Windows clipboard (`CF_HDROP`) for instant `Ctrl+V` into Discord/Explorer.
 
 ---
 
@@ -131,6 +134,9 @@ All icons (`.ico`, titlebar, sidebar, and DPI-aware 3-state tray icons) are gene
 | `src/video_enc.rs` | Async HW & Sync SW Media Foundation MFT encoder (4–6 queue), `ICodecAPI::IsModifiable` hygiene, AMD CBR cap, `Speed`/`Balanced` preset, optional `DPB=1`, `TrackedSlotReleaser`, parameter-set re-injection, fault recovery |
 | `src/ring_buffer.rs` | `Arc<[u8]>` zero-copy RAM ring buffer, O(1) GOP trimming, O(log N) snapshots, live recording tap, 32-bit 768 MB ceiling |
 | `src/audio.rs` | Event-driven WASAPI loopback & mic capture, lock-free `SpscAudioRing`, 24-tick min-queue-depth PLL, discontinuity counter, rational AAC PTS, `IMMNotificationClient` switching, resampler & downmix |
+| `crates/replayrs-core` | Pure-Rust OS-independent workspace crate housing `SpscAudioRing` (`NonNull<i16>`) and `SlabPool` (`Arc<SlabChunk>` + `PacketBytes`), verified under Linux CI + Miri |
+| `src/hybrid_mp4.rs` | Pure-Rust crash-resilient Hybrid MP4 live recorder (1 s GOP `moof+mdat` flush, ms-level zero-copy progressive Soft-Remux with `co64`) and in-place `repair_hybrid_mp4()` crash recovery |
+| `src/mp4_trim.rs` | Pure-Rust 1-second GOP lossless FastStart MP4 trimmer (no FFmpeg, zero daemon overhead) and Win32 `CF_HDROP` clipboard file copy |
 | `src/mp4_fast.rs` | Pure-Rust 1-pass Native FastStart ISO BMFF MP4 muxer (SSE2/SWAR Annex-B scanner, `avcC`/`hvcC`/`av1C`, `colr`, `pasp`, guarded `esds`, CFR `stts=1`, `co64`, `edts`/`elst`, 4 MiB `BufWriter`, `set_len`) |
 | `src/muxer.rs` | Replay snapshot dispatcher (`mp4_fast` primary + `IMFSinkWriter` fallback), zero-reencode live streaming MP4 muxer (`SendStreamTick` Finalize guard), free disk check, FastStart relocator |
 | `src/app_detect.rs` | Foreground/target app friendly-name detection with handle-less `NtQuerySystemInformation(88)` fallback and safe Windows folder/filename sanitization |

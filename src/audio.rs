@@ -1,9 +1,11 @@
 use crate::config::{AppConfig, AudioTrackMode};
 use crate::diag;
-use crate::ring_buffer::{EncodedAudioPacket, ReplayRingBuffer};
+use crate::ring_buffer::ReplayRingBuffer;
 use crate::telemetry::SharedTelemetry;
-use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use replayrs_core::SpscAudioRing;
+#[cfg(test)]
+use replayrs_core::SPSC_CAP;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -52,143 +54,35 @@ pub const AUDIO_CHANNELS: u16 = 2;
 /// halving timer/COM/mutex overhead vs 20ms chunks while staying aligned with AAC 1024-frame blocks!)
 const CHUNK_FRAMES: usize = 2048;
 const CHUNK_SAMPLES: usize = CHUNK_FRAMES * (AUDIO_CHANNELS as usize);
-/// Lock-free power-of-two SPSC audio sample ring capacity (16,384 stereo frames = 341.3ms @ 48kHz).
-const SPSC_CAP: usize = 32_768;
-const SPSC_MASK: usize = SPSC_CAP - 1;
 
-#[repr(align(64))]
-struct CachePaddedAtomic(AtomicUsize);
-
-/// Zero-dependency, cache-line-aligned lock-free Single-Producer Single-Consumer ring buffer
-/// for interleaved stereo `i16` PCM samples (eliminates mutex contention between WASAPI and AAC threads).
-/// Uses a raw heap allocation (`NonNull<i16>`) so producer and consumer never form overlapping
-/// `&[i16]` / `&mut [i16]` slice references across the shared ring buffer.
-struct SpscAudioRing {
-    head: CachePaddedAtomic,
-    tail: CachePaddedAtomic,
-    ptr: NonNull<i16>,
+/// Reusable scratch buffer holding encoded AAC packets from one tick so `AacEncoder` performs
+/// zero per-packet heap allocations before copying into `ReplayRingBuffer`'s `SlabPool`.
+#[derive(Default)]
+struct AacPacketScratch {
+    bytes: Vec<u8>,
+    entries: Vec<(usize, usize, i64, i64)>,
 }
 
-unsafe impl Send for SpscAudioRing {}
-unsafe impl Sync for SpscAudioRing {}
-
-impl Drop for SpscAudioRing {
-    fn drop(&mut self) {
-        unsafe {
-            let slice_ptr = std::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), SPSC_CAP);
-            drop(Box::from_raw(slice_ptr));
-        }
-    }
-}
-
-impl SpscAudioRing {
-    fn new() -> Self {
-        let boxed = vec![0i16; SPSC_CAP].into_boxed_slice();
-        let raw = Box::into_raw(boxed) as *mut i16;
-        let ptr = NonNull::new(raw).expect("non-null SPSC audio ring allocation");
-        Self {
-            head: CachePaddedAtomic(AtomicUsize::new(0)),
-            tail: CachePaddedAtomic(AtomicUsize::new(0)),
-            ptr,
-        }
+impl AacPacketScratch {
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.entries.clear();
     }
 
-    #[inline]
-    fn available(&self) -> usize {
-        let t = self.tail.0.load(Ordering::Acquire);
-        let h = self.head.0.load(Ordering::Relaxed);
-        t.wrapping_sub(h)
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
-    /// Producer-only: push as many even stereo-aligned samples from `src` as fit without blocking.
-    #[inline]
-    fn push_slice(&self, src: &[i16]) -> usize {
-        let even_len = src.len() & !1;
-        if even_len == 0 {
-            return 0;
-        }
-        let t = self.tail.0.load(Ordering::Relaxed);
-        let h = self.head.0.load(Ordering::Acquire);
-        let free = (SPSC_CAP.saturating_sub(t.wrapping_sub(h))) & !1;
-        let to_write = even_len.min(free);
-        if to_write == 0 {
-            return 0;
-        }
-        let idx = t & SPSC_MASK;
-        let first = (SPSC_CAP - idx).min(to_write);
-        let second = to_write - first;
-        unsafe {
-            let base = self.ptr.as_ptr();
-            std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(idx), first);
-            if second > 0 {
-                std::ptr::copy_nonoverlapping(src.as_ptr().add(first), base, second);
-            }
-        }
-        self.tail.0.store(t.wrapping_add(to_write), Ordering::Release);
-        to_write
+    fn push(&mut self, data: &[u8], pts_100ns: i64, duration_100ns: i64) {
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(data);
+        self.entries.push((start, self.bytes.len(), pts_100ns, duration_100ns));
     }
 
-    /// Producer-only: push `count` (rounded down to stereo pair) silent zero samples without blocking.
-    #[inline]
-    fn push_zeros(&self, count: usize) -> usize {
-        let even_len = count & !1;
-        if even_len == 0 {
-            return 0;
-        }
-        let t = self.tail.0.load(Ordering::Relaxed);
-        let h = self.head.0.load(Ordering::Acquire);
-        let free = (SPSC_CAP.saturating_sub(t.wrapping_sub(h))) & !1;
-        let to_write = even_len.min(free);
-        if to_write == 0 {
-            return 0;
-        }
-        let idx = t & SPSC_MASK;
-        let first = (SPSC_CAP - idx).min(to_write);
-        let second = to_write - first;
-        unsafe {
-            let base = self.ptr.as_ptr();
-            std::ptr::write_bytes(base.add(idx), 0, first);
-            if second > 0 {
-                std::ptr::write_bytes(base, 0, second);
-            }
-        }
-        self.tail.0.store(t.wrapping_add(to_write), Ordering::Release);
-        to_write
-    }
-
-    /// Consumer-only: pop up to `dst.len()` (stereo-even) samples into `dst`.
-    #[inline]
-    fn pop_into(&self, dst: &mut [i16]) -> usize {
-        let want = dst.len() & !1;
-        if want == 0 {
-            return 0;
-        }
-        let h = self.head.0.load(Ordering::Relaxed);
-        let t = self.tail.0.load(Ordering::Acquire);
-        let avail = t.wrapping_sub(h) & !1;
-        let to_read = want.min(avail);
-        if to_read == 0 {
-            return 0;
-        }
-        let idx = h & SPSC_MASK;
-        let first = (SPSC_CAP - idx).min(to_read);
-        let second = to_read - first;
-        unsafe {
-            let base = self.ptr.as_ptr() as *const i16;
-            std::ptr::copy_nonoverlapping(base.add(idx), dst.as_mut_ptr(), first);
-            if second > 0 {
-                std::ptr::copy_nonoverlapping(base, dst.as_mut_ptr().add(first), second);
-            }
-        }
-        self.head.0.store(h.wrapping_add(to_read), Ordering::Release);
-        to_read
-    }
-
-    /// Consumer-only: discard all buffered samples cleanly (safe against concurrent producer).
-    #[inline]
-    fn clear_consumer(&self) {
-        let t = self.tail.0.load(Ordering::Acquire);
-        self.head.0.store(t, Ordering::Release);
+    fn iter(&self) -> impl Iterator<Item = (&[u8], i64, i64)> {
+        self.entries
+            .iter()
+            .map(|&(s, e, pts, dur)| (&self.bytes[s..e], pts, dur))
     }
 }
 
@@ -284,10 +178,12 @@ impl IMMNotificationClient_Impl for EndpointChangeNotifier_Impl {
         pwstrdeviceid: &PCWSTR,
         _dwnewstate: DEVICE_STATE,
     ) -> windows::core::Result<()> {
-        let dev_id = unsafe { pwstrdeviceid.to_string().unwrap_or_default() };
-        if self.affects_active_endpoint(&dev_id) {
-            self.signal_reopen();
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let dev_id = unsafe { pwstrdeviceid.to_string().unwrap_or_default() };
+            if self.affects_active_endpoint(&dev_id) {
+                self.signal_reopen();
+            }
+        }));
         Ok(())
     }
 
@@ -296,10 +192,12 @@ impl IMMNotificationClient_Impl for EndpointChangeNotifier_Impl {
     }
 
     fn OnDeviceRemoved(&self, pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
-        let dev_id = unsafe { pwstrdeviceid.to_string().unwrap_or_default() };
-        if self.affects_active_endpoint(&dev_id) {
-            self.signal_reopen();
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let dev_id = unsafe { pwstrdeviceid.to_string().unwrap_or_default() };
+            if self.affects_active_endpoint(&dev_id) {
+                self.signal_reopen();
+            }
+        }));
         Ok(())
     }
 
@@ -309,18 +207,20 @@ impl IMMNotificationClient_Impl for EndpointChangeNotifier_Impl {
         role: ERole,
         pwstrdefaultdeviceid: &PCWSTR,
     ) -> windows::core::Result<()> {
-        if self.follow_default && flow == self.target_flow && role == eConsole {
-            let new_id = unsafe { pwstrdefaultdeviceid.to_string().unwrap_or_default() };
-            let actually_changed = self
-                .opened_device_id
-                .lock()
-                .map(|cur| cur.is_empty() || !cur.eq_ignore_ascii_case(&new_id))
-                .unwrap_or(true);
-            if actually_changed {
-                self.switch_counter.switch_count.fetch_add(1, Ordering::Relaxed);
-                self.signal_reopen();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if self.follow_default && flow == self.target_flow && role == eConsole {
+                let new_id = unsafe { pwstrdefaultdeviceid.to_string().unwrap_or_default() };
+                let actually_changed = self
+                    .opened_device_id
+                    .lock()
+                    .map(|cur| cur.is_empty() || !cur.eq_ignore_ascii_case(&new_id))
+                    .unwrap_or(true);
+                if actually_changed {
+                    self.switch_counter.switch_count.fetch_add(1, Ordering::Relaxed);
+                    self.signal_reopen();
+                }
             }
-        }
+        }));
         Ok(())
     }
 
@@ -1307,7 +1207,7 @@ impl AacEncoder {
         pcm: &[i16],
         pts_100ns: i64,
         dur_100ns: i64,
-        out_packets: &mut Vec<EncodedAudioPacket>,
+        out_packets: &mut AacPacketScratch,
     ) {
         out_packets.clear();
         if self.pts_clock.note_input(pts_100ns, dur_100ns) {
@@ -1366,15 +1266,10 @@ impl AacEncoder {
                             let mut clen = 0u32;
                             if mb.Lock(&mut p, None, Some(&mut clen)).is_ok() {
                                 if !p.is_null() && clen > 0 {
-                                    let bytes: Arc<[u8]> =
-                                        Arc::from(std::slice::from_raw_parts(p, clen as usize));
+                                    let slice = std::slice::from_raw_parts(p, clen as usize);
                                     let (out_pts, out_dur) =
                                         self.pts_clock.next_packet_timing(pts_100ns);
-                                    out_packets.push(EncodedAudioPacket {
-                                        data: bytes,
-                                        pts_100ns: out_pts,
-                                        duration_100ns: out_dur,
-                                    });
+                                    out_packets.push(slice, out_pts, out_dur);
                                 }
                                 let _ = mb.Unlock();
                             }
@@ -1482,8 +1377,8 @@ fn run_audio_clock_and_encode(
         } else {
             Vec::new()
         };
-        let mut pkts1: Vec<EncodedAudioPacket> = Vec::with_capacity(4);
-        let mut pkts2: Vec<EncodedAudioPacket> = Vec::with_capacity(4);
+        let mut pkts1 = AacPacketScratch::default();
+        let mut pkts2 = AacPacketScratch::default();
 
         // Drift-free rational sample clock (2048 frames @ 48kHz = 42.666...ms), re-anchored to
         // `clock_base_ns` on resume/clock-jump so post-clear tick 0 always primes with 0ms offset.
@@ -1649,13 +1544,15 @@ fn run_audio_clock_and_encode(
                 }
                 if !pkts1.is_empty() || !pkts2.is_empty() {
                     if let Ok(mut rb) = ring.lock() {
-                        for pkt in pkts1.drain(..) {
-                            rb.push_audio(0, pkt);
+                        for (bytes, pts, dur) in pkts1.iter() {
+                            rb.push_audio_slice(0, bytes, pts, dur);
                         }
-                        for pkt in pkts2.drain(..) {
-                            rb.push_audio(1, pkt);
+                        for (bytes, pts, dur) in pkts2.iter() {
+                            rb.push_audio_slice(1, bytes, pts, dur);
                         }
                     }
+                    pkts1.clear();
+                    pkts2.clear();
                 }
             } else {
                 match (cap_sys, cap_mic) {
@@ -1754,10 +1651,11 @@ fn run_audio_clock_and_encode(
                 enc1.encode_pcm_into(&pcm_out1, pts_100ns, chunk_dur_100ns, &mut pkts1);
                 if !pkts1.is_empty() {
                     if let Ok(mut rb) = ring.lock() {
-                        for pkt in pkts1.drain(..) {
-                            rb.push_audio(0, pkt);
+                        for (bytes, pts, dur) in pkts1.iter() {
+                            rb.push_audio_slice(0, bytes, pts, dur);
                         }
                     }
+                    pkts1.clear();
                 }
             }
 
