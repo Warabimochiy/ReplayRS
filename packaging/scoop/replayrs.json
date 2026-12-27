@@ -6,11 +6,11 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/Warabimochiy/ReplayRS/releases/download/v2.4.1/ReplayRS-v2.4.1-win64-portable.zip",
-            "hash": "c7171dd12de01920cbd61f69f6c47ae2dc8fe982c804f8ccfca5c1cb9e5552be"
+            "hash": "51ee8b3721d622ac05bb9eeebacf6c273c32ebe9c83067056d7a0f39f331fc53"
         },
         "32bit": {
             "url": "https://github.com/Warabimochiy/ReplayRS/releases/download/v2.4.1/ReplayRS-v2.4.1-win86-portable.zip",
-            "hash": "f4ce949dc077744eaedae297db5788a7764b0c1bdb6c209c65ba79069fe83bb8"
+            "hash": "5264cf7b436ce401bd422a075ba4a8a6945d5b4be78e308296215aa1363fe232"
         }
     },
     "bin": "ReplayRS.exe",
