@@ -1018,6 +1018,21 @@ fn any_system_auto_pause(st: &DaemonState) -> bool {
     st.auto_paused_for_lock || st.auto_paused_for_suspend || st.auto_paused_for_battery
 }
 
+fn format_running_status_msg(st: &DaemonState, eng: &ReplayEngine) -> String {
+    let lang = st.cfg.resolved_lang();
+    let tr = i18n::strings(lang);
+    let pipe_codec = eng.pipeline_info().codec_label;
+    let codec_str = if pipe_codec.is_empty() {
+        st.cfg.codec.short_name().to_string()
+    } else {
+        pipe_codec
+    };
+    format!(
+        "{} ({} {}fps {}Mbps)",
+        tr.status_running, codec_str, st.cfg.fps, st.cfg.video_bitrate_mbps
+    )
+}
+
 unsafe fn wnd_proc_inner(
     hwnd: HWND,
     msg: u32,
@@ -1137,18 +1152,7 @@ unsafe fn wnd_proc_inner(
                                 if let Some(ref eng) = st.engine {
                                     eng.set_paused(false);
                                     eng.request_reinit();
-                                    let lang = st.cfg.resolved_lang();
-                                    let tr = i18n::strings(lang);
-                                    let pipe_codec = eng.pipeline_info().codec_label;
-                                    let codec_str = if pipe_codec.is_empty() {
-                                        st.cfg.codec.short_name().to_string()
-                                    } else {
-                                        pipe_codec
-                                    };
-                                    st.last_status_msg = format!(
-                                        "{} ({} {}fps {}Mbps)",
-                                        tr.status_running, codec_str, st.cfg.fps, st.cfg.video_bitrate_mbps
-                                    );
+                                    st.last_status_msg = format_running_status_msg(st, eng);
                                 }
                                 diag::log_info(
                                     "daemon",
@@ -1213,6 +1217,7 @@ unsafe fn wnd_proc_inner(
                             if was_susp_paused && !any_system_auto_pause(st) {
                                 if let Some(ref eng) = st.engine {
                                     eng.set_paused(false);
+                                    st.last_status_msg = format_running_status_msg(st, eng);
                                 }
                             }
                             let debounced = st
@@ -1261,21 +1266,7 @@ unsafe fn wnd_proc_inner(
                                     if !any_system_auto_pause(st) {
                                         if let Some(ref eng) = st.engine {
                                             eng.set_paused(false);
-                                            let lang = st.cfg.resolved_lang();
-                                            let tr = i18n::strings(lang);
-                                            let pipe_codec = eng.pipeline_info().codec_label;
-                                            let codec_str = if pipe_codec.is_empty() {
-                                                st.cfg.codec.short_name().to_string()
-                                            } else {
-                                                pipe_codec
-                                            };
-                                            st.last_status_msg = format!(
-                                                "{} ({} {}fps {}Mbps)",
-                                                tr.status_running,
-                                                codec_str,
-                                                st.cfg.fps,
-                                                st.cfg.video_bitrate_mbps
-                                            );
+                                            st.last_status_msg = format_running_status_msg(st, eng);
                                         }
                                         diag::log_info(
                                             "power",
@@ -1808,22 +1799,16 @@ unsafe fn toggle_pause_state() {
                     let tr = i18n::strings(lang);
                     let new_pause = !eng.is_paused();
                     eng.set_paused(new_pause);
+                    if !new_pause {
+                        // Explicit user resume clears any prior system auto-pause latches
+                        st.auto_paused_for_lock = false;
+                        st.auto_paused_for_suspend = false;
+                        st.auto_paused_for_battery = false;
+                    }
                     st.last_status_msg = if new_pause {
                         tr.status_paused.to_string()
                     } else {
-                        let pipe_codec = eng.pipeline_info().codec_label;
-                        let codec_str = if pipe_codec.is_empty() {
-                            st.cfg.codec.short_name().to_string()
-                        } else {
-                            pipe_codec
-                        };
-                        format!(
-                            "{} ({} {}fps {}Mbps)",
-                            tr.status_running,
-                            codec_str,
-                            st.cfg.fps,
-                            st.cfg.video_bitrate_mbps
-                        )
+                        format_running_status_msg(st, eng)
                     };
                 }
                 publish_telemetry(st);
@@ -1870,6 +1855,7 @@ unsafe fn handle_reload_config_ipc() {
             || st.cfg.overlay_corner != new_cfg.overlay_corner
             || st.cfg.exclude_from_capture != new_cfg.exclude_from_capture
             || st.cfg.monitor_index != new_cfg.monitor_index;
+        let battery_opt_changed = st.cfg.auto_pause_on_battery != new_cfg.auto_pause_on_battery;
         st.cfg = new_cfg.clone();
         sync_hotkey_save_target(st);
         if hotkeys_changed {
@@ -1877,6 +1863,25 @@ unsafe fn handle_reload_config_ipc() {
         }
         if prio_changed {
             apply_process_priority(st.cfg.process_priority);
+        }
+        if battery_opt_changed {
+            if st.cfg.auto_pause_on_battery {
+                if is_on_battery_power() && st.live_rec.is_none() {
+                    if let Some(ref eng) = st.engine {
+                        if !eng.is_paused() {
+                            eng.set_paused(true);
+                            st.auto_paused_for_battery = true;
+                        }
+                    }
+                }
+            } else if st.auto_paused_for_battery {
+                st.auto_paused_for_battery = false;
+                if !any_system_auto_pause(st) {
+                    if let Some(ref eng) = st.engine {
+                        eng.set_paused(false);
+                    }
+                }
+            }
         }
         if pill_changed && st.live_rec.is_some() {
             if let Some(old_pill) = st.rec_pill.take() {
@@ -2065,6 +2070,13 @@ unsafe fn handle_engine_ready() {
         let tr = i18n::strings(lang);
         let res_toast = match outcome.result {
             Ok(eng) => {
+                st.auto_paused_for_lock = false;
+                st.auto_paused_for_suspend = false;
+                st.auto_paused_for_battery = false;
+                if st.cfg.auto_pause_on_battery && is_on_battery_power() && !eng.is_paused() {
+                    eng.set_paused(true);
+                    st.auto_paused_for_battery = true;
+                }
                 let pipe = eng.pipeline_info();
                 st.last_status_msg = if eng.is_paused() {
                     tr.status_paused.to_string()
@@ -3042,6 +3054,7 @@ fn publish_telemetry(st: &DaemonState) {
         recovery_count,
         audio_switch_count,
         save_hotkey_ok: st.save_hotkey_ok,
+        quick_save_hotkey_ok: st.quick_save_hotkey_ok,
         record_hotkey_ok: st.record_hotkey_ok,
         target: target_short_summary(&st.cfg, lang),
         message: st.last_status_msg.clone(),

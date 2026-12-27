@@ -170,68 +170,124 @@ impl IMFAsyncCallback_Impl for TrackedSlotReleaser_Impl {
 
 /// Lock-free heartbeat state monitored externally by `engine.rs` to detect wedged HW MFT drivers
 /// that stop emitting `METransformHaveOutput` or hang inside `GetEvent`/`ProcessOutput`.
+///
+/// Tracks `pending_since_ms` (when unanswered frames first became pending, or the timestamp of the
+/// last output while frames remain in flight) alongside `last_submit_attempt_ms` (refreshed on both
+/// accepted submits and `TrySendError::Full`), resetting `pending_since_ms` whenever capture resumes
+/// after a >2 s lull so normal 1-2 frame DPB latency never causes false positives.
 struct MftWatchdog {
     epoch: Instant,
     submitted: AtomicU64,
     emitted: AtomicU64,
-    last_submit_ms: AtomicU64,
-    last_output_ms: AtomicU64,
+    pending_since_ms: AtomicU64,
+    last_submit_attempt_ms: AtomicU64,
     worker_exited: AtomicBool,
 }
 
 impl MftWatchdog {
+    const ACTIVE_LULL_RESET_MS: u64 = 2_000;
+
     fn new() -> Self {
         Self {
             epoch: Instant::now(),
             submitted: AtomicU64::new(0),
             emitted: AtomicU64::new(0),
-            last_submit_ms: AtomicU64::new(0),
-            last_output_ms: AtomicU64::new(0),
+            pending_since_ms: AtomicU64::new(0),
+            last_submit_attempt_ms: AtomicU64::new(0),
             worker_exited: AtomicBool::new(false),
         }
     }
 
     #[inline]
     fn now_ms(&self) -> u64 {
-        self.epoch.elapsed().as_millis() as u64
+        (self.epoch.elapsed().as_millis() as u64).max(1)
     }
 
     #[inline]
     fn note_submit(&self) {
-        self.submitted.fetch_add(1, Ordering::Relaxed);
-        self.last_submit_ms.store(self.now_ms(), Ordering::Release);
+        self.note_submit_at(self.now_ms());
+    }
+
+    #[inline]
+    fn note_submit_at(&self, now_ms: u64) {
+        let now = now_ms.max(1);
+        self.submitted.fetch_add(1, Ordering::AcqRel);
+        let prev = self.last_submit_attempt_ms.swap(now, Ordering::AcqRel);
+        if prev == 0 || now.saturating_sub(prev) > Self::ACTIVE_LULL_RESET_MS {
+            self.pending_since_ms.store(now, Ordering::Release);
+        } else {
+            let _ = self.pending_since_ms.compare_exchange(
+                0,
+                now,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    #[inline]
+    fn note_submit_full(&self) {
+        self.note_submit_full_at(self.now_ms());
+    }
+
+    #[inline]
+    fn note_submit_full_at(&self, now_ms: u64) {
+        let now = now_ms.max(1);
+        let prev = self.last_submit_attempt_ms.swap(now, Ordering::AcqRel);
+        if prev == 0 || now.saturating_sub(prev) > Self::ACTIVE_LULL_RESET_MS {
+            self.pending_since_ms.store(now, Ordering::Release);
+        } else {
+            let _ = self.pending_since_ms.compare_exchange(
+                0,
+                now,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
     }
 
     #[inline]
     fn note_output(&self) {
-        self.emitted.fetch_add(1, Ordering::Relaxed);
-        self.last_output_ms.store(self.now_ms(), Ordering::Release);
+        self.note_output_at(self.now_ms());
+    }
+
+    #[inline]
+    fn note_output_at(&self, now_ms: u64) {
+        let now = now_ms.max(1);
+        let em = self.emitted.fetch_add(1, Ordering::AcqRel) + 1;
+        let sub = self.submitted.load(Ordering::Acquire);
+        if sub > em {
+            self.pending_since_ms.store(now, Ordering::Release);
+        } else {
+            self.pending_since_ms.store(0, Ordering::Release);
+        }
     }
 
     #[inline]
     fn reset_activity(&self) {
-        let now = self.now_ms();
-        self.last_output_ms.store(now, Ordering::Release);
-        self.last_submit_ms.store(0, Ordering::Release);
+        self.pending_since_ms.store(0, Ordering::Release);
+        self.last_submit_attempt_ms.store(0, Ordering::Release);
     }
 
-    /// Returns true if frames were recently submitted to the encoder, at least 1 submitted frame
-    /// has not been produced, and no output has arrived for `stall_timeout_ms`.
+    /// Returns true if capture is actively feeding the encoder (submit attempt within 2 s),
+    /// at least 1 submitted frame has not been produced, and no output has arrived for `stall_timeout_ms`.
     fn is_stalled(&self, stall_timeout_ms: u64) -> bool {
+        self.is_stalled_at(self.now_ms(), stall_timeout_ms)
+    }
+
+    fn is_stalled_at(&self, now_ms: u64, stall_timeout_ms: u64) -> bool {
+        let now = now_ms.max(1);
         let sub = self.submitted.load(Ordering::Acquire);
         let em = self.emitted.load(Ordering::Acquire);
         if sub == 0 || sub <= em {
             return false;
         }
-        let now = self.now_ms();
-        let last_sub = self.last_submit_ms.load(Ordering::Acquire);
-        // Only flag stall if capture has actively submitted within the last 10 seconds
-        if last_sub == 0 || now.saturating_sub(last_sub) > 10_000 {
+        let last_attempt = self.last_submit_attempt_ms.load(Ordering::Acquire);
+        if last_attempt == 0 || now.saturating_sub(last_attempt) > Self::ACTIVE_LULL_RESET_MS {
             return false;
         }
-        let last_out = self.last_output_ms.load(Ordering::Acquire);
-        let baseline = if last_out == 0 { last_sub } else { last_out };
-        now.saturating_sub(baseline) >= stall_timeout_ms
+        let since = self.pending_since_ms.load(Ordering::Acquire);
+        since != 0 && now.saturating_sub(since) >= stall_timeout_ms
     }
 }
 
@@ -412,7 +468,10 @@ impl HardwareVideoEncoder {
                     self.watchdog.note_submit();
                     true
                 }
-                Err(TrySendError::Full(_)) => false,
+                Err(TrySendError::Full(_)) => {
+                    self.watchdog.note_submit_full();
+                    false
+                }
                 Err(TrySendError::Disconnected(_)) => false,
             }
         } else {
@@ -2363,5 +2422,59 @@ mod tests {
                 q
             );
         }
+    }
+
+    #[test]
+    fn mft_watchdog_handles_dpb_lull_pause_vfr_keepalive_and_true_stalls() {
+        let wd = MftWatchdog::new();
+
+        // 1. Normal 1-frame DPB latency across a 6s capture lull (e.g. minimized WGC window)
+        // must NOT false-trigger during the lull OR immediately upon resuming submission!
+        wd.note_submit_at(1_000);
+        wd.note_submit_at(1_016);
+        wd.note_output_at(1_018); // 1 frame remains in encoder DPB (sub=2, em=1)
+        assert!(!wd.is_stalled_at(3_000, 5_000));
+        assert!(!wd.is_stalled_at(6_500, 5_000)); // lull > 2s -> not stalled
+        wd.note_submit_at(7_000); // resume after 6s lull resets pending clock
+        assert!(!wd.is_stalled_at(7_016, 5_000));
+        wd.note_output_at(7_020);
+        wd.note_output_at(7_021);
+
+        // 2. Idle VFR 2 fps keepalives (500ms interval) with normal output never stall
+        for step in 0..20u64 {
+            let t = 8_000 + step * 500;
+            wd.note_submit_at(t);
+            wd.note_output_at(t + 8);
+            assert!(!wd.is_stalled_at(t + 100, 5_000));
+        }
+
+        // 3. Pause / resume resets cleanly
+        wd.note_submit_at(20_000);
+        wd.reset_activity();
+        assert!(!wd.is_stalled_at(30_000, 5_000));
+        wd.note_submit_at(30_000);
+        assert!(!wd.is_stalled_at(30_016, 5_000));
+        wd.note_output_at(30_020);
+
+        // 4. Frame-0 MFT hang while 500ms keepalives keep arriving triggers reliably at 5.0s
+        let wd_hang0 = MftWatchdog::new();
+        for step in 0..10u64 {
+            let t = 100 + step * 500;
+            wd_hang0.note_submit_at(t);
+            assert!(!wd_hang0.is_stalled_at(t, 5_000));
+        }
+        wd_hang0.note_submit_at(5_100);
+        assert!(wd_hang0.is_stalled_at(5_100, 5_000));
+
+        // 5. Mid-stream hang where bounded channel stays full past 10s still triggers reliably
+        let wd_full = MftWatchdog::new();
+        wd_full.note_submit_at(1_000);
+        wd_full.note_output_at(1_010);
+        wd_full.note_submit_at(1_016);
+        for t in (1_032..=12_000).step_by(500) {
+            wd_full.note_submit_full_at(t);
+        }
+        assert!(wd_full.is_stalled_at(6_016, 5_000));
+        assert!(wd_full.is_stalled_at(12_000, 5_000));
     }
 }

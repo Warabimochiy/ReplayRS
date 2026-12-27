@@ -54,6 +54,7 @@ struct TrackProgressiveIndex {
     total_samples: u32,
     total_duration: u64,
     first_pts_100ns: Option<i64>,
+    first_tfdt: Option<u64>,
 }
 
 impl TrackProgressiveIndex {
@@ -66,6 +67,25 @@ impl TrackProgressiveIndex {
             }
         }
         self.stts.push((1, delta));
+    }
+
+    /// Extend the last emitted sample's `stts` delta (e.g. when a genuine mid-stream audio gap
+    /// straddles a GOP fragment flush boundary or is reconstructed from `tfdt` during crash repair).
+    fn extend_last_stts(&mut self, extra_delta: u32) {
+        if extra_delta == 0 {
+            return;
+        }
+        let Some(last) = self.stts.last_mut() else {
+            return;
+        };
+        self.total_duration = self.total_duration.saturating_add(extra_delta as u64);
+        if last.0 == 1 {
+            last.1 = last.1.saturating_add(extra_delta);
+        } else {
+            let new_dur = last.1.saturating_add(extra_delta);
+            last.0 -= 1;
+            self.stts.push((1, new_dur));
+        }
     }
 }
 
@@ -201,6 +221,10 @@ impl HybridMp4Writer {
     /// whenever a new keyframe arrives so at most ~1-2s of data is ever buffered in RAM.
     pub fn push_video(&mut self, pkt: &EncodedVideoPacket, rel_pts_100ns: i64) -> Result<(), String> {
         let payload = transform_video_payload(self.meta.codec, &pkt.data)?;
+        if payload.is_empty() {
+            // Parameter-set-only / AUD-only packet with no video slice NAL; skip cleanly
+            return Ok(());
+        }
         let cur_pts_90k = pts_100ns_to_90k(rel_pts_100ns.max(0));
 
         // Update previous pending video sample's exact duration before potentially flushing the GOP
@@ -233,8 +257,11 @@ impl HybridMp4Writer {
             is_keyframe: pkt.is_keyframe,
         });
 
-        // Safety flush if an encoder omits keyframes for >4s
-        if self.pending_v.len() >= (self.meta.fps.max(15) as usize) * 4 {
+        // Safety flush if an encoder omits keyframes for >4s or pending fragment exceeds 256 MiB
+        let pending_bytes: usize = self.pending_v.iter().map(|s| s.payload.len()).sum();
+        if self.pending_v.len() >= (self.meta.fps.max(15) as usize) * 4
+            || pending_bytes >= 256 * 1024 * 1024
+        {
             self.flush_fragment()?;
         }
         Ok(())
@@ -252,21 +279,34 @@ impl HybridMp4Writer {
         let rel = rel_pts_100ns.max(0);
         let cur_48k = pts_100ns_to_48k(rel);
         const AAC_FRAME_SAMPLES: u32 = 1024;
+        const MIN_INIT_OFFSET_48K: u64 = 240; // >= 5ms initial audio delay encoded in tfdt + elst
         const GAP_THRESHOLD_48K: u64 = AAC_FRAME_SAMPLES as u64 + 1440;
         const MAX_AUDIO_GAP_48K: u64 = (AUDIO_SAMPLE_RATE as u64) * 60;
 
         if track_idx == 0 && self.has_a1 {
             if self.a1_index.first_pts_100ns.is_none() {
                 self.a1_index.first_pts_100ns = Some(rel);
-            }
-            if let (Some(prev), Some(prev_48k)) = (self.pending_a1.last_mut(), self.last_a1_pts_48k)
-            {
-                let raw = cur_48k.saturating_sub(prev_48k);
-                prev.duration_48k = if raw > GAP_THRESHOLD_48K {
-                    raw.min(MAX_AUDIO_GAP_48K) as u32
+                self.a1_decode_time_48k = if cur_48k >= MIN_INIT_OFFSET_48K {
+                    cur_48k
                 } else {
-                    AAC_FRAME_SAMPLES
+                    0
                 };
+            }
+            if let Some(prev_48k) = self.last_a1_pts_48k {
+                let raw = cur_48k.saturating_sub(prev_48k);
+                if let Some(prev) = self.pending_a1.last_mut() {
+                    prev.duration_48k = if raw > GAP_THRESHOLD_48K {
+                        raw.min(MAX_AUDIO_GAP_48K) as u32
+                    } else {
+                        AAC_FRAME_SAMPLES
+                    };
+                } else if raw > GAP_THRESHOLD_48K {
+                    // Gap straddled a GOP fragment flush: stretch flushed sample's stts & advance tfdt
+                    let extra = (raw.min(MAX_AUDIO_GAP_48K) as u32).saturating_sub(AAC_FRAME_SAMPLES);
+                    self.a1_index.extend_last_stts(extra);
+                    self.a1_decode_time_48k =
+                        self.a1_decode_time_48k.saturating_add(extra as u64);
+                }
             }
             self.last_a1_pts_48k = Some(cur_48k);
             self.pending_a1.push(PendingAudioSample {
@@ -276,15 +316,26 @@ impl HybridMp4Writer {
         } else if track_idx == 1 && self.has_a2 {
             if self.a2_index.first_pts_100ns.is_none() {
                 self.a2_index.first_pts_100ns = Some(rel);
-            }
-            if let (Some(prev), Some(prev_48k)) = (self.pending_a2.last_mut(), self.last_a2_pts_48k)
-            {
-                let raw = cur_48k.saturating_sub(prev_48k);
-                prev.duration_48k = if raw > GAP_THRESHOLD_48K {
-                    raw.min(MAX_AUDIO_GAP_48K) as u32
+                self.a2_decode_time_48k = if cur_48k >= MIN_INIT_OFFSET_48K {
+                    cur_48k
                 } else {
-                    AAC_FRAME_SAMPLES
+                    0
                 };
+            }
+            if let Some(prev_48k) = self.last_a2_pts_48k {
+                let raw = cur_48k.saturating_sub(prev_48k);
+                if let Some(prev) = self.pending_a2.last_mut() {
+                    prev.duration_48k = if raw > GAP_THRESHOLD_48K {
+                        raw.min(MAX_AUDIO_GAP_48K) as u32
+                    } else {
+                        AAC_FRAME_SAMPLES
+                    };
+                } else if raw > GAP_THRESHOLD_48K {
+                    let extra = (raw.min(MAX_AUDIO_GAP_48K) as u32).saturating_sub(AAC_FRAME_SAMPLES);
+                    self.a2_index.extend_last_stts(extra);
+                    self.a2_decode_time_48k =
+                        self.a2_decode_time_48k.saturating_add(extra as u64);
+                }
             }
             self.last_a2_pts_48k = Some(cur_48k);
             self.pending_a2.push(PendingAudioSample {
@@ -312,10 +363,20 @@ impl HybridMp4Writer {
         // Build `moof` twice (pass 1 with data_offset=0 to know exact `moof` size, pass 2 with exact offsets).
         let trial_moof = self.build_moof(0, 0, 0);
         let moof_len = trial_moof.len() as u64;
-        let mdat_hdr_len = 8u64;
-        let v_rel_off = (moof_len + mdat_hdr_len) as i32;
-        let a1_rel_off = (moof_len + mdat_hdr_len + v_bytes) as i32;
-        let a2_rel_off = (moof_len + mdat_hdr_len + v_bytes + a1_bytes) as i32;
+        let mdat_hdr_len: u64 = if mdat_payload.saturating_add(8) > u32::MAX as u64 {
+            16
+        } else {
+            8
+        };
+        let v_off_u64 = moof_len.saturating_add(mdat_hdr_len);
+        let a1_off_u64 = v_off_u64.saturating_add(v_bytes);
+        let a2_off_u64 = a1_off_u64.saturating_add(a1_bytes);
+        if a2_off_u64 > i32::MAX as u64 {
+            return Err("Single Hybrid MP4 fragment exceeds 2 GiB trun data_offset limit".to_string());
+        }
+        let v_rel_off = v_off_u64 as i32;
+        let a1_rel_off = a1_off_u64 as i32;
+        let a2_rel_off = a2_off_u64 as i32;
         let moof = self.build_moof(v_rel_off, a1_rel_off, a2_rel_off);
         debug_assert_eq!(moof.len() as u64, moof_len);
 
@@ -325,13 +386,25 @@ impl HybridMp4Writer {
         self.writer
             .write_all(&moof)
             .map_err(|e| format!("write moof: {}", e))?;
-        let mdat_total = (mdat_payload + mdat_hdr_len) as u32;
-        self.writer
-            .write_all(&mdat_total.to_be_bytes())
-            .map_err(|e| format!("write mdat size: {}", e))?;
-        self.writer
-            .write_all(b"mdat")
-            .map_err(|e| format!("write mdat tag: {}", e))?;
+        if mdat_hdr_len == 8 {
+            let mdat_total = (mdat_payload + 8) as u32;
+            self.writer
+                .write_all(&mdat_total.to_be_bytes())
+                .map_err(|e| format!("write mdat size: {}", e))?;
+            self.writer
+                .write_all(b"mdat")
+                .map_err(|e| format!("write mdat tag: {}", e))?;
+        } else {
+            self.writer
+                .write_all(&1u32.to_be_bytes())
+                .map_err(|e| format!("write mdat64 size marker: {}", e))?;
+            self.writer
+                .write_all(b"mdat")
+                .map_err(|e| format!("write mdat64 tag: {}", e))?;
+            self.writer
+                .write_all(&(mdat_payload + 16).to_be_bytes())
+                .map_err(|e| format!("write mdat64 size: {}", e))?;
+        }
 
         // Write video samples and record progressive index
         if !self.pending_v.is_empty() {
@@ -599,12 +672,15 @@ pub fn repair_hybrid_mp4(path: &Path) -> Result<HybridRepairReport, String> {
         if moof_len > 32 * 1024 * 1024 {
             break;
         }
-        let Ok((kind2, end2)) = read_box_header_at(&mut file, end1, file_len) else {
+        let Ok((kind2, mdat_hdr_len, end2)) =
+            read_box_header_with_hdr_len_at(&mut file, end1, file_len)
+        else {
             break;
         };
-        if &kind2 != b"mdat" || end2 > file_len || end2 <= end1 {
+        if &kind2 != b"mdat" || end2 > file_len || end2 <= end1 + mdat_hdr_len {
             break;
         }
+        let mdat_data_start = end1 + mdat_hdr_len;
         let mdat_end = end2;
 
         file.seek(SeekFrom::Start(moof_offset))
@@ -617,6 +693,7 @@ pub fn repair_hybrid_mp4(path: &Path) -> Result<HybridRepairReport, String> {
         if apply_moof_to_indices(
             &moof_bytes,
             moof_offset,
+            mdat_data_start,
             mdat_end,
             &templates,
             &mut indices,
@@ -712,9 +789,6 @@ fn transform_video_payload(codec: VideoCodec, data: &[u8]) -> Result<Vec<u8>, St
                 out.extend_from_slice(data);
             }
         }
-    }
-    if out.is_empty() {
-        return Err("Empty transformed video packet".to_string());
     }
     Ok(out)
 }
@@ -1151,6 +1225,15 @@ fn build_progressive_moov_from_refs(
 // =========================================================================
 
 fn read_box_header_at(file: &mut File, offset: u64, file_len: u64) -> Result<([u8; 4], u64), String> {
+    let (kind, _hdr_len, end) = read_box_header_with_hdr_len_at(file, offset, file_len)?;
+    Ok((kind, end))
+}
+
+fn read_box_header_with_hdr_len_at(
+    file: &mut File,
+    offset: u64,
+    file_len: u64,
+) -> Result<([u8; 4], u64, u64), String> {
     if offset + 8 > file_len {
         return Err("EOF reading box header".to_string());
     }
@@ -1161,7 +1244,7 @@ fn read_box_header_at(file: &mut File, offset: u64, file_len: u64) -> Result<([u
         .map_err(|e| format!("read hdr: {}", e))?;
     let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
     let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
-    let end = if size32 == 1 {
+    let (hdr_len, end) = if size32 == 1 {
         if offset + 16 > file_len {
             return Err("EOF reading extended box size".to_string());
         }
@@ -1172,18 +1255,19 @@ fn read_box_header_at(file: &mut File, offset: u64, file_len: u64) -> Result<([u
         if size64 < 16 {
             return Err("Invalid box size64".to_string());
         }
-        offset.saturating_add(size64)
+        (16u64, offset.saturating_add(size64))
     } else if size32 == 0 {
-        file_len
+        (8u64, file_len)
     } else if size32 < 8 {
         return Err("Invalid box size32".to_string());
     } else {
-        offset.saturating_add(size32)
+        (8u64, offset.saturating_add(size32))
     };
-    Ok((kind, end))
+    Ok((kind, hdr_len, end))
 }
 
-fn iter_child_boxes(slice: &[u8]) -> Vec<([u8; 4], usize, usize)> {
+/// Returns `(box_kind, box_start, body_start, box_end)` for every child box in `slice`.
+fn iter_child_boxes(slice: &[u8]) -> Vec<([u8; 4], usize, usize, usize)> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos + 8 <= slice.len() {
@@ -1210,7 +1294,7 @@ fn iter_child_boxes(slice: &[u8]) -> Vec<([u8; 4], usize, usize)> {
         if end > slice.len() {
             break;
         }
-        out.push((kind, pos + hdr_len, end));
+        out.push((kind, pos, pos + hdr_len, end));
         pos = end;
     }
     out
@@ -1220,12 +1304,20 @@ fn parse_init_moov_tracks(moov_box: &[u8]) -> Result<Vec<InitTrackTemplate>, Str
     if moov_box.len() < 8 {
         return Err("moov too short".to_string());
     }
+    let moov_hdr = if u32::from_be_bytes(moov_box[0..4].try_into().unwrap()) == 1 {
+        16usize
+    } else {
+        8usize
+    };
+    if moov_box.len() < moov_hdr {
+        return Err("moov header truncated".to_string());
+    }
     let mut out = Vec::new();
-    for (kind, body_s, body_e) in iter_child_boxes(&moov_box[8..]) {
+    for (kind, _bstart, body_s, body_e) in iter_child_boxes(&moov_box[moov_hdr..]) {
         if &kind != b"trak" {
             continue;
         }
-        let trak_body = &moov_box[8 + body_s..8 + body_e];
+        let trak_body = &moov_box[moov_hdr + body_s..moov_hdr + body_e];
         let mut track_id = 0u32;
         let mut tkhd_flags = 0x03u32;
         let mut alternate_group = 0u16;
@@ -1236,7 +1328,7 @@ fn parse_init_moov_tracks(moov_box: &[u8]) -> Result<Vec<InitTrackTemplate>, Str
         let mut handler_name = b"Handler\0".to_vec();
         let mut stsd_box: Option<Vec<u8>> = None;
 
-        for (ck, cs, ce) in iter_child_boxes(trak_body) {
+        for (ck, _cstart, cs, ce) in iter_child_boxes(trak_body) {
             let cbody = &trak_body[cs..ce];
             if &ck == b"tkhd" && cbody.len() >= 84 {
                 let ver = cbody[0];
@@ -1253,7 +1345,7 @@ fn parse_init_moov_tracks(moov_box: &[u8]) -> Result<Vec<InitTrackTemplate>, Str
                         u32::from_be_bytes(cbody[w_off + 4..w_off + 8].try_into().unwrap()) >> 16;
                 }
             } else if &ck == b"mdia" {
-                for (mk, ms, me) in iter_child_boxes(cbody) {
+                for (mk, _mstart, ms, me) in iter_child_boxes(cbody) {
                     let mbody = &cbody[ms..me];
                     if &mk == b"mdhd" && mbody.len() >= 20 {
                         let ver = mbody[0];
@@ -1271,14 +1363,13 @@ fn parse_init_moov_tracks(moov_box: &[u8]) -> Result<Vec<InitTrackTemplate>, Str
                             name_slice.to_vec()
                         };
                     } else if &mk == b"minf" {
-                        for (ik, is, ie) in iter_child_boxes(mbody) {
+                        for (ik, _istart, is, ie) in iter_child_boxes(mbody) {
                             if &ik == b"stbl" {
                                 let stbl_body = &mbody[is..ie];
-                                for (sk, ss, se) in iter_child_boxes(stbl_body) {
+                                for (sk, s_box_start, _ss, se) in iter_child_boxes(stbl_body) {
                                     if &sk == b"stsd" {
-                                        // Preserve full `stsd` box including 8-byte header
-                                        let box_start = ss - 8;
-                                        stsd_box = Some(stbl_body[box_start..se].to_vec());
+                                        // Preserve full `stsd` box including its exact 8- or 16-byte header
+                                        stsd_box = Some(stbl_body[s_box_start..se].to_vec());
                                     }
                                 }
                             }
@@ -1307,9 +1398,13 @@ fn parse_init_moov_tracks(moov_box: &[u8]) -> Result<Vec<InitTrackTemplate>, Str
     Ok(out)
 }
 
+/// Validate and stage every `traf` in `moof_box` BEFORE mutating `indices` (atomic per-fragment
+/// rollback so a partially corrupted `moof` can never leave dangling `co64` offsets past `mdat`).
+/// Also parses `tfdt` to reconstruct initial audio `edts`/`elst` delays and cross-fragment gaps.
 fn apply_moof_to_indices(
     moof_box: &[u8],
     moof_offset: u64,
+    mdat_data_start: u64,
     mdat_end: u64,
     templates: &[InitTrackTemplate],
     indices: &mut [TrackProgressiveIndex],
@@ -1317,18 +1412,40 @@ fn apply_moof_to_indices(
     if moof_box.len() < 8 {
         return Err("moof too short".to_string());
     }
-    for (kind, bs, be) in iter_child_boxes(&moof_box[8..]) {
+    let moof_hdr = if u32::from_be_bytes(moof_box[0..4].try_into().unwrap()) == 1 {
+        16usize
+    } else {
+        8usize
+    };
+    if moof_box.len() < moof_hdr {
+        return Err("moof header truncated".to_string());
+    }
+
+    struct StagedTraf {
+        pos: usize,
+        is_video: bool,
+        tfdt: Option<u64>,
+        chunk_offset: u64,
+        sample_durs: Vec<u32>,
+        sample_sizes: Vec<u32>,
+        sample_sync: Vec<bool>,
+    }
+
+    let mut staged_list: Vec<StagedTraf> = Vec::new();
+
+    for (kind, _bstart, bs, be) in iter_child_boxes(&moof_box[moof_hdr..]) {
         if &kind != b"traf" {
             continue;
         }
-        let traf = &moof_box[8 + bs..8 + be];
+        let traf = &moof_box[moof_hdr + bs..moof_hdr + be];
         let mut track_id = 0u32;
         let mut default_dur = 0u32;
         let mut default_size = 0u32;
         let mut default_flags = 0u32;
+        let mut tfdt_val: Option<u64> = None;
         let mut trun_body_opt: Option<&[u8]> = None;
 
-        for (tk, ts, te) in iter_child_boxes(traf) {
+        for (tk, _tstart, ts, te) in iter_child_boxes(traf) {
             let tbody = &traf[ts..te];
             if &tk == b"tfhd" && tbody.len() >= 8 {
                 let flags =
@@ -1351,6 +1468,13 @@ fn apply_moof_to_indices(
                 }
                 if (flags & 0x000020) != 0 && p + 4 <= tbody.len() {
                     default_flags = u32::from_be_bytes(tbody[p..p + 4].try_into().unwrap());
+                }
+            } else if &tk == b"tfdt" && tbody.len() >= 8 {
+                let ver = tbody[0];
+                if ver == 1 && tbody.len() >= 12 {
+                    tfdt_val = Some(u64::from_be_bytes(tbody[4..12].try_into().unwrap()));
+                } else if ver == 0 {
+                    tfdt_val = Some(u32::from_be_bytes(tbody[4..8].try_into().unwrap()) as u64);
                 }
             } else if &tk == b"trun" && tbody.len() >= 8 {
                 trun_body_opt = Some(tbody);
@@ -1390,13 +1514,32 @@ fn apply_moof_to_indices(
             None
         };
 
-        let chunk_offset = (moof_offset as i64 + data_offset) as u64;
+        let chunk_offset = moof_offset
+            .checked_add_signed(data_offset)
+            .ok_or("Fragment data_offset underflow/overflow")?;
+        if chunk_offset < mdat_data_start {
+            return Err("Fragment data_offset points before mdat payload".to_string());
+        }
+
         let has_dur = (flags & 0x000100) != 0;
         let has_size = (flags & 0x000200) != 0;
         let has_sflags = (flags & 0x000400) != 0;
         let has_cto = (flags & 0x000800) != 0;
-        let is_video = &templates[pos].handler_type == b"vide";
+        let per_sample_bytes = (usize::from(has_dur)
+            + usize::from(has_size)
+            + usize::from(has_sflags)
+            + usize::from(has_cto))
+            * 4;
+        if per_sample_bytes > 0
+            && sample_count > trun.len().saturating_sub(p) / per_sample_bytes
+        {
+            return Err("truncated trun sample table".to_string());
+        }
+        if sample_count > 1_000_000 {
+            return Err("trun sample_count exceeds per-fragment sanity limit".to_string());
+        }
 
+        let is_video = &templates[pos].handler_type == b"vide";
         let mut total_chunk_bytes = 0u64;
         let mut sample_durs = Vec::with_capacity(sample_count);
         let mut sample_sizes = Vec::with_capacity(sample_count);
@@ -1404,9 +1547,6 @@ fn apply_moof_to_indices(
 
         for i in 0..sample_count {
             let dur = if has_dur {
-                if p + 4 > trun.len() {
-                    return Err("truncated trun sample dur".to_string());
-                }
                 let v = u32::from_be_bytes(trun[p..p + 4].try_into().unwrap());
                 p += 4;
                 v
@@ -1414,9 +1554,6 @@ fn apply_moof_to_indices(
                 default_dur.max(1)
             };
             let sz = if has_size {
-                if p + 4 > trun.len() {
-                    return Err("truncated trun sample size".to_string());
-                }
                 let v = u32::from_be_bytes(trun[p..p + 4].try_into().unwrap());
                 p += 4;
                 v
@@ -1424,9 +1561,6 @@ fn apply_moof_to_indices(
                 default_size
             };
             let sf = if has_sflags {
-                if p + 4 > trun.len() {
-                    return Err("truncated trun sample flags".to_string());
-                }
                 let v = u32::from_be_bytes(trun[p..p + 4].try_into().unwrap());
                 p += 4;
                 v
@@ -1436,9 +1570,6 @@ fn apply_moof_to_indices(
                 default_flags
             };
             if has_cto {
-                if p + 4 > trun.len() {
-                    return Err("truncated trun cto".to_string());
-                }
                 p += 4;
             }
             total_chunk_bytes = total_chunk_bytes.saturating_add(sz as u64);
@@ -1451,18 +1582,46 @@ fn apply_moof_to_indices(
             return Err("Fragment sample payload exceeds mdat bounds".to_string());
         }
 
-        let idx = &mut indices[pos];
-        idx.chunks.push(TrackChunkAbs {
-            sample_count: sample_count as u32,
-            file_offset: chunk_offset,
+        staged_list.push(StagedTraf {
+            pos,
+            is_video,
+            tfdt: tfdt_val,
+            chunk_offset,
+            sample_durs,
+            sample_sizes,
+            sample_sync,
         });
-        for i in 0..sample_count {
+    }
+
+    // Atomic commit: every traf in this moof validated cleanly, so commit all together!
+    for st in staged_list {
+        let idx = &mut indices[st.pos];
+        let ts = templates[st.pos].timescale.max(1) as u128;
+        if idx.total_samples == 0 {
+            if let Some(base_dt) = st.tfdt {
+                idx.first_tfdt = Some(base_dt);
+                let pts_100ns = ((base_dt as u128 * 10_000_000 + ts / 2) / ts) as i64;
+                idx.first_pts_100ns = Some(pts_100ns);
+            }
+        } else if let (Some(base_dt), Some(init_dt)) = (st.tfdt, idx.first_tfdt) {
+            let expected_dt = init_dt.saturating_add(idx.total_duration);
+            if base_dt > expected_dt {
+                let gap = (base_dt - expected_dt).min(u32::MAX as u64) as u32;
+                idx.extend_last_stts(gap);
+            }
+        }
+
+        idx.chunks.push(TrackChunkAbs {
+            sample_count: st.sample_sizes.len() as u32,
+            file_offset: st.chunk_offset,
+        });
+        for i in 0..st.sample_sizes.len() {
             idx.total_samples += 1;
-            if is_video && (idx.total_samples == 1 || sample_sync[i]) {
+            if st.is_video && (idx.total_samples == 1 || st.sample_sync[i]) {
                 idx.keyframes.push(idx.total_samples);
             }
-            idx.sizes.push(sample_sizes[i]);
-            idx.push_stts(sample_durs[i]);
+            idx.sizes.push(st.sample_sizes[i]);
+            idx.push_stts(st.sample_durs[i]);
         }
     }
     Ok(())
@@ -1620,6 +1779,112 @@ mod tests {
         assert_eq!(&k1, b"mdat");
         assert_eq!(&k2, b"moov");
         assert_eq!(e2, len);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_mp4_repair_reconstructs_late_audio_elst_cross_fragment_gap_and_rolls_back_corrupt_moof() {
+        let dir = std::env::temp_dir().join("replayrs_hybrid_mp4_tfdt_rollback_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("late_audio_corrupt_tail.mp4");
+
+        let meta = sample_meta(2);
+        let kf_pkt = EncodedVideoPacket {
+            data: PacketBytes::from([0, 0, 0, 1, 0x65, 0x88, 0x84, 0x11, 0x22].as_slice()),
+            pts_100ns: 0,
+            duration_100ns: 166_667,
+            is_keyframe: true,
+        };
+        let p_pkt = EncodedVideoPacket {
+            data: PacketBytes::from([0, 0, 0, 1, 0x41, 0x9A, 0x33, 0x44].as_slice()),
+            pts_100ns: 0,
+            duration_100ns: 166_667,
+            is_keyframe: false,
+        };
+        let sps_only_pkt = EncodedVideoPacket {
+            data: PacketBytes::from([0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A].as_slice()),
+            pts_100ns: 0,
+            duration_100ns: 166_667,
+            is_keyframe: false,
+        };
+        let a_pkt = EncodedAudioPacket {
+            data: PacketBytes::from([0x21u8, 0x10, 0x04, 0x60, 0x8C, 0x1C].as_slice()),
+            pts_100ns: 0,
+            duration_100ns: 213_333,
+        };
+
+        let mut last_moof_offset = 0u64;
+        {
+            let mut writer = HybridMp4Writer::create(&out, meta, &kf_pkt).expect("create");
+            // Parameter-set-only packet must be skipped cleanly without aborting recording
+            writer.push_video(&sps_only_pkt, 1000).expect("skip sps-only");
+
+            // Push 3 full GOPs (180 frames -> 3 fragments flushed when frame 180 arrives):
+            // - Track 1 audio starts at t=0s, then has a 600ms gap right across GOP 1->2 boundary!
+            // - Track 2 audio starts 500ms late (t=0.500s -> elst delay = 45,000 @ 90kHz)
+            for f in 0..181i64 {
+                let pts = ((f as u128 * 10_000_000) / 60) as i64;
+                if f == 180 {
+                    // Snapshot file offset right before fragment 3 is flushed by keyframe f=180
+                    last_moof_offset = writer.current_pos;
+                }
+                let pkt = if f % 60 == 0 { &kf_pkt } else { &p_pkt };
+                writer.push_video(pkt, pts).unwrap();
+
+                if f < 60 && f % 2 == 0 {
+                    writer.push_audio(0, &a_pkt, pts).unwrap();
+                } else if f >= 96 && f < 180 && f % 2 == 0 {
+                    // 600ms gap across GOP 1->2 boundary (f=60..96)
+                    writer.push_audio(0, &a_pkt, pts).unwrap();
+                }
+                if f >= 30 && f < 180 && f % 2 == 0 {
+                    // Track 2 starts at t = 0.500s
+                    writer.push_audio(1, &a_pkt, pts).unwrap();
+                }
+            }
+            // Drop without finalize -> 3 flushed fragments on disk
+        }
+
+        // Corrupt the 2nd traf's trun data_offset inside fragment 3 so traf 1 (video) is valid
+        // while traf 2 (audio) points out of bounds -> atomic rollback MUST discard fragment 3
+        // completely (including its video!) rather than leaving dangling co64 offsets!
+        let mut raw = std::fs::read(&out).unwrap();
+        let frag3_start = last_moof_offset as usize;
+        // Locate the second "trun" inside fragment 3's moof and poison its data_offset to 0x7FFF0000
+        let trun_positions: Vec<usize> = raw[frag3_start..]
+            .windows(4)
+            .enumerate()
+            .filter_map(|(i, w)| if w == b"trun" { Some(frag3_start + i) } else { None })
+            .collect();
+        assert!(trun_positions.len() >= 2, "Expected >=2 trun boxes in fragment 3");
+        let bad_trun = trun_positions[1];
+        // trun layout: [type:4][ver+flags:4][sample_count:4][data_offset:4]
+        raw[bad_trun + 12..bad_trun + 16].copy_from_slice(&0x7FFF_0000u32.to_be_bytes());
+        std::fs::write(&out, &raw).unwrap();
+
+        let rep = repair_hybrid_mp4(&out).expect("repair must succeed via atomic rollback");
+        assert_eq!(
+            rep.fragments_recovered, 2,
+            "Fragment 3 with corrupt traf 2 must be rolled back atomically"
+        );
+        assert_eq!(
+            rep.video_frames, 120,
+            "Video frames from rolled-back fragment 3 must NOT leak into repaired moov"
+        );
+
+        // Verify repaired MP4 parses cleanly with mp4_trim (which validates every sample offset <= file_len!)
+        // and verify Track 2 reconstructed ~500ms elst empty-edit delay from tfdt!
+        let summary = crate::mp4_trim::inspect_mp4_summary(&out).expect("repaired mp4 must parse cleanly");
+        assert_eq!(summary.video_frames, 120);
+        assert_eq!(summary.audio_tracks, 2);
+
+        let repaired_bytes = std::fs::read(&out).unwrap();
+        assert!(
+            repaired_bytes.windows(4).any(|w| w == b"elst"),
+            "Repaired 2-track MP4 must reconstruct elst box for 500ms-late Track 2 from tfdt"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

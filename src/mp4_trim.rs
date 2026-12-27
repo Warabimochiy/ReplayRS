@@ -62,6 +62,9 @@ struct ParsedTrack {
     sample_durs: Vec<u32>,
     /// 0-based keyframe sample indices (empty for audio / all-intra).
     keyframe_indices: Vec<usize>,
+    /// Composition time offsets (`ctts`) for external B-frame MP4s (empty for ReplayRS 0-B-frame clips).
+    ctts_version: u8,
+    sample_ctts: Vec<i32>,
 }
 
 struct ParsedMp4 {
@@ -295,6 +298,12 @@ pub fn trim_mp4_lossless(
             let mut stbl = Vec::new();
             stbl.extend_from_slice(&sl.track.stsd_box);
             stbl.extend_from_slice(&build_stts(&sl.stts));
+            if !sl.track.sample_ctts.is_empty() && sl.end <= sl.track.sample_ctts.len() {
+                stbl.extend_from_slice(&build_ctts(
+                    sl.track.ctts_version,
+                    &sl.track.sample_ctts[sl.start..sl.end],
+                ));
+            }
             if !is_audio && !sl.keyframes_1based.is_empty() {
                 stbl.extend_from_slice(&build_stss(&sl.keyframes_1based));
             }
@@ -342,62 +351,70 @@ pub fn trim_mp4_lossless(
     let final_moov = build_trimmed_moov(base_mdat_offset);
     debug_assert_eq!(trial_moov.len(), final_moov.len());
 
-    let out_file = File::create(dst_path).map_err(|e| format!("create trimmed mp4: {}", e))?;
     let total_out_bytes = base_mdat_offset + total_mdat_payload;
-    let _ = out_file.set_len(total_out_bytes);
-    let mut w = BufWriter::with_capacity(COPY_BUF_BYTES, out_file);
+    let write_res: Result<(), String> = (|| {
+        let out_file = File::create(dst_path).map_err(|e| format!("create trimmed mp4: {}", e))?;
+        let _ = out_file.set_len(total_out_bytes);
+        let mut w = BufWriter::with_capacity(COPY_BUF_BYTES, out_file);
 
-    w.write_all(&parsed.ftyp_box)
-        .map_err(|e| format!("write ftyp: {}", e))?;
-    w.write_all(&final_moov)
-        .map_err(|e| format!("write moov: {}", e))?;
+        w.write_all(&parsed.ftyp_box)
+            .map_err(|e| format!("write ftyp: {}", e))?;
+        w.write_all(&final_moov)
+            .map_err(|e| format!("write moov: {}", e))?;
 
-    if mdat_hdr_len == 8 {
-        w.write_all(&((total_mdat_payload + 8) as u32).to_be_bytes())
-            .map_err(|e| format!("write mdat hdr: {}", e))?;
-        w.write_all(b"mdat")
-            .map_err(|e| format!("write mdat tag: {}", e))?;
-    } else {
-        w.write_all(&1u32.to_be_bytes())
-            .map_err(|e| format!("write mdat64 hdr: {}", e))?;
-        w.write_all(b"mdat")
-            .map_err(|e| format!("write mdat64 tag: {}", e))?;
-        w.write_all(&(total_mdat_payload + 16).to_be_bytes())
-            .map_err(|e| format!("write mdat64 size: {}", e))?;
-    }
+        if mdat_hdr_len == 8 {
+            w.write_all(&((total_mdat_payload + 8) as u32).to_be_bytes())
+                .map_err(|e| format!("write mdat hdr: {}", e))?;
+            w.write_all(b"mdat")
+                .map_err(|e| format!("write mdat tag: {}", e))?;
+        } else {
+            w.write_all(&1u32.to_be_bytes())
+                .map_err(|e| format!("write mdat64 hdr: {}", e))?;
+            w.write_all(b"mdat")
+                .map_err(|e| format!("write mdat64 tag: {}", e))?;
+            w.write_all(&(total_mdat_payload + 16).to_be_bytes())
+                .map_err(|e| format!("write mdat64 size: {}", e))?;
+        }
 
-    // Stream contiguous runs of samples directly from src_file to dst_path (zero full-clip RAM load)
-    let mut copy_buf = vec![0u8; 256 * 1024];
-    for sl in &slices {
-        let mut idx = sl.start;
-        while idx < sl.end {
-            let run_start_off = sl.track.sample_offsets[idx];
-            let mut run_len = sl.track.sample_sizes[idx] as u64;
-            idx += 1;
-            // Coalesce adjacent samples into one sequential disk read!
-            while idx < sl.end
-                && sl.track.sample_offsets[idx] == run_start_off + run_len
-                && run_len < 4 * 1024 * 1024
-            {
-                run_len += sl.track.sample_sizes[idx] as u64;
+        // Stream contiguous runs of samples directly from src_file to dst_path (zero full-clip RAM load)
+        let mut copy_buf = vec![0u8; 256 * 1024];
+        for sl in &slices {
+            let mut idx = sl.start;
+            while idx < sl.end {
+                let run_start_off = sl.track.sample_offsets[idx];
+                let mut run_len = sl.track.sample_sizes[idx] as u64;
                 idx += 1;
-            }
-            src_file
-                .seek(SeekFrom::Start(run_start_off))
-                .map_err(|e| format!("seek src sample: {}", e))?;
-            let mut rem = run_len;
-            while rem > 0 {
-                let n = (rem as usize).min(copy_buf.len());
+                // Coalesce adjacent samples into one sequential disk read!
+                while idx < sl.end
+                    && sl.track.sample_offsets[idx] == run_start_off + run_len
+                    && run_len < 4 * 1024 * 1024
+                {
+                    run_len += sl.track.sample_sizes[idx] as u64;
+                    idx += 1;
+                }
                 src_file
-                    .read_exact(&mut copy_buf[..n])
-                    .map_err(|e| format!("read src sample: {}", e))?;
-                w.write_all(&copy_buf[..n])
-                    .map_err(|e| format!("write dst sample: {}", e))?;
-                rem -= n as u64;
+                    .seek(SeekFrom::Start(run_start_off))
+                    .map_err(|e| format!("seek src sample: {}", e))?;
+                let mut rem = run_len;
+                while rem > 0 {
+                    let n = (rem as usize).min(copy_buf.len());
+                    src_file
+                        .read_exact(&mut copy_buf[..n])
+                        .map_err(|e| format!("read src sample: {}", e))?;
+                    w.write_all(&copy_buf[..n])
+                        .map_err(|e| format!("write dst sample: {}", e))?;
+                    rem -= n as u64;
+                }
             }
         }
+        w.flush().map_err(|e| format!("flush trimmed mp4: {}", e))?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(dst_path);
+        return Err(e);
     }
-    w.flush().map_err(|e| format!("flush trimmed mp4: {}", e))?;
 
     Ok(Mp4TrimReport {
         actual_start_sec,
@@ -522,9 +539,17 @@ fn parse_mp4_moov(file: &mut File) -> Result<ParsedMp4, String> {
         make_box(b"ftyp", &b)
     });
 
-    let moov_body = &moov[8..];
+    let moov_hdr = if moov.len() >= 16 && u32::from_be_bytes(moov[0..4].try_into().unwrap()) == 1 {
+        16usize
+    } else {
+        8usize
+    };
+    if moov.len() < moov_hdr {
+        return Err("moov box truncated".to_string());
+    }
+    let moov_body = &moov[moov_hdr..];
     let mut movie_timescale = MOVIE_TIMESCALE;
-    for (k, s, e) in iter_boxes(moov_body) {
+    for (k, _bs, s, e) in iter_boxes(moov_body) {
         if &k == b"mvhd" && e - s >= 20 {
             let b = &moov_body[s..e];
             let ts_off = if b[0] == 1 { 20 } else { 12 };
@@ -536,9 +561,9 @@ fn parse_mp4_moov(file: &mut File) -> Result<ParsedMp4, String> {
     }
 
     let mut tracks = Vec::new();
-    for (k, s, e) in iter_boxes(moov_body) {
+    for (k, _bs, s, e) in iter_boxes(moov_body) {
         if &k == b"trak" {
-            if let Ok(tr) = parse_trak(&moov_body[s..e], movie_timescale) {
+            if let Ok(tr) = parse_trak(&moov_body[s..e], movie_timescale, file_len) {
                 tracks.push(tr);
             }
         }
@@ -550,7 +575,28 @@ fn parse_mp4_moov(file: &mut File) -> Result<ParsedMp4, String> {
     })
 }
 
-fn iter_boxes(slice: &[u8]) -> Vec<([u8; 4], usize, usize)> {
+fn build_ctts(version: u8, offsets: &[i32]) -> Vec<u8> {
+    let mut runs: Vec<(u32, i32)> = Vec::new();
+    for &off in offsets {
+        if let Some(last) = runs.last_mut() {
+            if last.1 == off {
+                last.0 += 1;
+                continue;
+            }
+        }
+        runs.push((1, off));
+    }
+    let mut b = Vec::with_capacity(4 + runs.len() * 8);
+    b.extend_from_slice(&(runs.len() as u32).to_be_bytes());
+    for &(cnt, off) in &runs {
+        b.extend_from_slice(&cnt.to_be_bytes());
+        b.extend_from_slice(&off.to_be_bytes());
+    }
+    make_full_box(b"ctts", version, 0, &b)
+}
+
+/// Returns `(kind, box_start, body_start, box_end)`.
+fn iter_boxes(slice: &[u8]) -> Vec<([u8; 4], usize, usize, usize)> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos + 8 <= slice.len() {
@@ -578,13 +624,15 @@ fn iter_boxes(slice: &[u8]) -> Vec<([u8; 4], usize, usize)> {
         if end > slice.len() {
             break;
         }
-        out.push((kind, pos + hdr, end));
+        out.push((kind, pos, pos + hdr, end));
         pos = end;
     }
     out
 }
 
-fn parse_trak(trak_body: &[u8], movie_timescale: u32) -> Result<ParsedTrack, String> {
+const MAX_PARSED_SAMPLES: usize = 20_000_000;
+
+fn parse_trak(trak_body: &[u8], movie_timescale: u32, file_len: u64) -> Result<ParsedTrack, String> {
     let mut track_id = 0u32;
     let mut tkhd_flags = 0x03u32;
     let mut alternate_group = 0u16;
@@ -596,12 +644,14 @@ fn parse_trak(trak_body: &[u8], movie_timescale: u32) -> Result<ParsedTrack, Str
     let mut handler_name = b"Handler\0".to_vec();
     let mut stsd_box = Vec::new();
     let mut stts_runs: Vec<(u32, u32)> = Vec::new();
+    let mut ctts_version: u8 = 0;
+    let mut ctts_runs: Vec<(u32, i32)> = Vec::new();
     let mut stsc_runs: Vec<(u32, u32)> = Vec::new();
     let mut chunk_offsets: Vec<u64> = Vec::new();
     let mut sample_sizes: Vec<u32> = Vec::new();
     let mut keyframe_indices: Vec<usize> = Vec::new();
 
-    for (ck, cs, ce) in iter_boxes(trak_body) {
+    for (ck, _cstart, cs, ce) in iter_boxes(trak_body) {
         let cb = &trak_body[cs..ce];
         if &ck == b"tkhd" && cb.len() >= 84 {
             let ver = cb[0];
@@ -614,7 +664,7 @@ fn parse_trak(trak_body: &[u8], movie_timescale: u32) -> Result<ParsedTrack, Str
                 height = u32::from_be_bytes(cb[w_off + 4..w_off + 8].try_into().unwrap()) >> 16;
             }
         } else if &ck == b"edts" {
-            for (ek, es, ee) in iter_boxes(cb) {
+            for (ek, _estart, es, ee) in iter_boxes(cb) {
                 if &ek == b"elst" && ee - es >= 8 {
                     let eb = &cb[es..ee];
                     let ver = eb[0];
@@ -637,7 +687,7 @@ fn parse_trak(trak_body: &[u8], movie_timescale: u32) -> Result<ParsedTrack, Str
                 }
             }
         } else if &ck == b"mdia" {
-            for (mk, ms, me) in iter_boxes(cb) {
+            for (mk, _mstart, ms, me) in iter_boxes(cb) {
                 let mb = &cb[ms..me];
                 if &mk == b"mdhd" && mb.len() >= 20 {
                     let ts_off = if mb[0] == 1 { 20 } else { 12 };
@@ -653,23 +703,23 @@ fn parse_trak(trak_body: &[u8], movie_timescale: u32) -> Result<ParsedTrack, Str
                         b"Handler\0".to_vec()
                     };
                 } else if &mk == b"minf" {
-                    for (ik, is, ie) in iter_boxes(mb) {
+                    for (ik, _istart, is, ie) in iter_boxes(mb) {
                         if &ik == b"stbl" {
                             let stbl = &mb[is..ie];
-                            for (sk, ss, se) in iter_boxes(stbl) {
+                            for (sk, s_box_start, ss, se) in iter_boxes(stbl) {
                                 let sb = &stbl[ss..se];
                                 match &sk {
                                     b"stsd" => {
-                                        stsd_box = stbl[ss - 8..se].to_vec();
+                                        stsd_box = stbl[s_box_start..se].to_vec();
                                     }
                                     b"stts" if sb.len() >= 8 => {
                                         let cnt =
                                             u32::from_be_bytes(sb[4..8].try_into().unwrap()) as usize;
-                                        for i in 0..cnt {
+                                        let max_cnt = (sb.len() - 8) / 8;
+                                        let safe_cnt = cnt.min(max_cnt);
+                                        stts_runs.reserve(safe_cnt);
+                                        for i in 0..safe_cnt {
                                             let p = 8 + i * 8;
-                                            if p + 8 > sb.len() {
-                                                break;
-                                            }
                                             let sc = u32::from_be_bytes(
                                                 sb[p..p + 4].try_into().unwrap(),
                                             );
@@ -679,14 +729,32 @@ fn parse_trak(trak_body: &[u8], movie_timescale: u32) -> Result<ParsedTrack, Str
                                             stts_runs.push((sc, sd));
                                         }
                                     }
+                                    b"ctts" if sb.len() >= 8 => {
+                                        ctts_version = sb[0];
+                                        let cnt =
+                                            u32::from_be_bytes(sb[4..8].try_into().unwrap()) as usize;
+                                        let max_cnt = (sb.len() - 8) / 8;
+                                        let safe_cnt = cnt.min(max_cnt);
+                                        ctts_runs.reserve(safe_cnt);
+                                        for i in 0..safe_cnt {
+                                            let p = 8 + i * 8;
+                                            let sc = u32::from_be_bytes(
+                                                sb[p..p + 4].try_into().unwrap(),
+                                            );
+                                            let off = i32::from_be_bytes(
+                                                sb[p + 4..p + 8].try_into().unwrap(),
+                                            );
+                                            ctts_runs.push((sc, off));
+                                        }
+                                    }
                                     b"stsc" if sb.len() >= 8 => {
                                         let cnt =
                                             u32::from_be_bytes(sb[4..8].try_into().unwrap()) as usize;
-                                        for i in 0..cnt {
+                                        let max_cnt = (sb.len() - 8) / 12;
+                                        let safe_cnt = cnt.min(max_cnt);
+                                        stsc_runs.reserve(safe_cnt);
+                                        for i in 0..safe_cnt {
                                             let p = 8 + i * 12;
-                                            if p + 12 > sb.len() {
-                                                break;
-                                            }
                                             let fc = u32::from_be_bytes(
                                                 sb[p..p + 4].try_into().unwrap(),
                                             );
@@ -701,15 +769,19 @@ fn parse_trak(trak_body: &[u8], movie_timescale: u32) -> Result<ParsedTrack, Str
                                             u32::from_be_bytes(sb[4..8].try_into().unwrap());
                                         let cnt = u32::from_be_bytes(sb[8..12].try_into().unwrap())
                                             as usize;
+                                        if cnt > MAX_PARSED_SAMPLES {
+                                            return Err("stsz sample count exceeds sanity limit".to_string());
+                                        }
                                         if fixed > 0 {
                                             sample_sizes = vec![fixed; cnt];
                                         } else {
+                                            let max_cnt = (sb.len() - 12) / 4;
+                                            if cnt > max_cnt {
+                                                return Err("stsz truncated sample table".to_string());
+                                            }
                                             sample_sizes.reserve(cnt);
                                             for i in 0..cnt {
                                                 let p = 12 + i * 4;
-                                                if p + 4 > sb.len() {
-                                                    break;
-                                                }
                                                 sample_sizes.push(u32::from_be_bytes(
                                                     sb[p..p + 4].try_into().unwrap(),
                                                 ));
@@ -719,12 +791,13 @@ fn parse_trak(trak_body: &[u8], movie_timescale: u32) -> Result<ParsedTrack, Str
                                     b"stco" if sb.len() >= 8 => {
                                         let cnt =
                                             u32::from_be_bytes(sb[4..8].try_into().unwrap()) as usize;
+                                        let max_cnt = (sb.len() - 8) / 4;
+                                        if cnt > max_cnt || cnt > MAX_PARSED_SAMPLES {
+                                            return Err("stco truncated or oversized chunk table".to_string());
+                                        }
                                         chunk_offsets.reserve(cnt);
                                         for i in 0..cnt {
                                             let p = 8 + i * 4;
-                                            if p + 4 > sb.len() {
-                                                break;
-                                            }
                                             chunk_offsets.push(u32::from_be_bytes(
                                                 sb[p..p + 4].try_into().unwrap(),
                                             )
@@ -734,12 +807,13 @@ fn parse_trak(trak_body: &[u8], movie_timescale: u32) -> Result<ParsedTrack, Str
                                     b"co64" if sb.len() >= 8 => {
                                         let cnt =
                                             u32::from_be_bytes(sb[4..8].try_into().unwrap()) as usize;
+                                        let max_cnt = (sb.len() - 8) / 8;
+                                        if cnt > max_cnt || cnt > MAX_PARSED_SAMPLES {
+                                            return Err("co64 truncated or oversized chunk table".to_string());
+                                        }
                                         chunk_offsets.reserve(cnt);
                                         for i in 0..cnt {
                                             let p = 8 + i * 8;
-                                            if p + 8 > sb.len() {
-                                                break;
-                                            }
                                             chunk_offsets.push(u64::from_be_bytes(
                                                 sb[p..p + 8].try_into().unwrap(),
                                             ));
@@ -748,12 +822,11 @@ fn parse_trak(trak_body: &[u8], movie_timescale: u32) -> Result<ParsedTrack, Str
                                     b"stss" if sb.len() >= 8 => {
                                         let cnt =
                                             u32::from_be_bytes(sb[4..8].try_into().unwrap()) as usize;
-                                        keyframe_indices.reserve(cnt);
-                                        for i in 0..cnt {
+                                        let max_cnt = (sb.len() - 8) / 4;
+                                        let safe_cnt = cnt.min(max_cnt).min(MAX_PARSED_SAMPLES);
+                                        keyframe_indices.reserve(safe_cnt);
+                                        for i in 0..safe_cnt {
                                             let p = 8 + i * 4;
-                                            if p + 4 > sb.len() {
-                                                break;
-                                            }
                                             let one_based = u32::from_be_bytes(
                                                 sb[p..p + 4].try_into().unwrap(),
                                             );
@@ -776,8 +849,13 @@ fn parse_trak(trak_body: &[u8], movie_timescale: u32) -> Result<ParsedTrack, Str
         return Err("Incomplete track tables".to_string());
     }
 
-    // Expand sample DTS and durations from stts
+    // Sanitize keyframe indices so out-of-range stss entries can never panic
     let sample_count = sample_sizes.len();
+    keyframe_indices.retain(|&kf| kf < sample_count);
+    keyframe_indices.sort_unstable();
+    keyframe_indices.dedup();
+
+    // Expand sample DTS and durations from stts
     let mut sample_dts = Vec::with_capacity(sample_count);
     let mut sample_durs = Vec::with_capacity(sample_count);
     let mut cur_t = 0u64;
@@ -797,17 +875,40 @@ fn parse_trak(trak_body: &[u8], movie_timescale: u32) -> Result<ParsedTrack, Str
         cur_t += 1;
     }
 
-    // Expand per-sample file offsets from stsc + chunk_offsets
+    // Expand optional composition time offsets (`ctts`) for B-frame external MP4s
+    let mut sample_ctts = Vec::new();
+    if !ctts_runs.is_empty() {
+        sample_ctts.reserve(sample_count);
+        for (cnt, off) in ctts_runs {
+            for _ in 0..cnt {
+                if sample_ctts.len() >= sample_count {
+                    break;
+                }
+                sample_ctts.push(off);
+            }
+        }
+        while sample_ctts.len() < sample_count {
+            sample_ctts.push(0);
+        }
+    }
+
+    // Expand per-sample file offsets from stsc + chunk_offsets with strict bounds checks
     let mut sample_offsets = Vec::with_capacity(sample_count);
     let total_chunks = chunk_offsets.len();
     for run_i in 0..stsc_runs.len() {
         let first_chunk_1 = stsc_runs[run_i].0.max(1) as usize;
+        if first_chunk_1 > total_chunks {
+            return Err("stsc first_chunk exceeds chunk table length".to_string());
+        }
         let spc = stsc_runs[run_i].1 as usize;
         let next_chunk_1 = stsc_runs
             .get(run_i + 1)
             .map(|r| r.0.max(1) as usize)
             .unwrap_or(total_chunks + 1)
             .min(total_chunks + 1);
+        if next_chunk_1 < first_chunk_1 {
+            return Err("stsc first_chunk is not monotonic".to_string());
+        }
         for chunk_1 in first_chunk_1..next_chunk_1 {
             let mut off = chunk_offsets[chunk_1 - 1];
             for _ in 0..spc {
@@ -815,8 +916,14 @@ fn parse_trak(trak_body: &[u8], movie_timescale: u32) -> Result<ParsedTrack, Str
                 if s_idx >= sample_count {
                     break;
                 }
+                let end_off = off
+                    .checked_add(sample_sizes[s_idx] as u64)
+                    .ok_or("Sample file offset overflow")?;
+                if end_off > file_len {
+                    return Err("Sample data range exceeds file length".to_string());
+                }
                 sample_offsets.push(off);
-                off = off.saturating_add(sample_sizes[s_idx] as u64);
+                off = end_off;
             }
         }
     }
@@ -844,6 +951,8 @@ fn parse_trak(trak_body: &[u8], movie_timescale: u32) -> Result<ParsedTrack, Str
         sample_dts,
         sample_durs,
         keyframe_indices,
+        ctts_version,
+        sample_ctts,
     })
 }
 
@@ -926,6 +1035,135 @@ mod tests {
         assert_eq!(dst_sum.video_frames, 180);
         assert_eq!(dst_sum.keyframe_count, 3);
         assert_eq!(dst_sum.audio_tracks, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mp4_trim_rejects_malformed_stsc_stsz_and_preserves_ctts_bframes() {
+        let dir = std::env::temp_dir().join("replayrs_mp4_trim_harden_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. Malformed stsz with absurd count (0x7FFF_FFFF) must return Err without OOM or panic
+        let bad_stsz_path = dir.join("bad_stsz.mp4");
+        {
+            let ftyp = make_box(b"ftyp", b"mp42\0\0\0\0isom");
+            let stsd = make_full_box(b"stsd", 0, 0, &1u32.to_be_bytes());
+            let mut bad_stsz = Vec::new();
+            bad_stsz.extend_from_slice(&0u32.to_be_bytes());
+            bad_stsz.extend_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
+            let stbl = make_box(
+                b"stbl",
+                &[stsd, make_full_box(b"stsz", 0, 0, &bad_stsz)].concat(),
+            );
+            let minf = make_box(b"minf", &stbl);
+            let mdia = make_box(
+                b"mdia",
+                &[build_mdhd(MOVIE_TIMESCALE, 100), build_hdlr(b"vide", b"V\0"), minf].concat(),
+            );
+            let trak = make_box(
+                b"trak",
+                &[build_tkhd(1, 100, false, 640, 480, 3, 0), mdia].concat(),
+            );
+            let moov = make_box(b"moov", &[build_mvhd(100, 2), trak].concat());
+            std::fs::write(&bad_stsz_path, [ftyp, moov].concat()).unwrap();
+        }
+        assert!(inspect_mp4_summary(&bad_stsz_path).is_err());
+
+        // 2. Malformed stsc with first_chunk > total_chunks must return Err without OOB panic
+        let bad_stsc_path = dir.join("bad_stsc.mp4");
+        {
+            let ftyp = make_box(b"ftyp", b"mp42\0\0\0\0isom");
+            let stsd = make_full_box(b"stsd", 0, 0, &1u32.to_be_bytes());
+            let mut stsc_b = Vec::new();
+            stsc_b.extend_from_slice(&1u32.to_be_bytes());
+            stsc_b.extend_from_slice(&999u32.to_be_bytes()); // first_chunk = 999 > 1 chunk!
+            stsc_b.extend_from_slice(&1u32.to_be_bytes());
+            stsc_b.extend_from_slice(&1u32.to_be_bytes());
+            let stbl = make_box(
+                b"stbl",
+                &[
+                    stsd,
+                    build_stts(&[(1, 1500)]),
+                    make_full_box(b"stsc", 0, 0, &stsc_b),
+                    build_stsz(&[4]),
+                    make_full_box(b"stco", 0, 0, &[0, 0, 0, 1, 0, 0, 0, 0]),
+                ]
+                .concat(),
+            );
+            let minf = make_box(b"minf", &stbl);
+            let mdia = make_box(
+                b"mdia",
+                &[build_mdhd(MOVIE_TIMESCALE, 1500), build_hdlr(b"vide", b"V\0"), minf].concat(),
+            );
+            let trak = make_box(
+                b"trak",
+                &[build_tkhd(1, 1500, false, 640, 480, 3, 0), mdia].concat(),
+            );
+            let moov = make_box(b"moov", &[build_mvhd(1500, 2), trak].concat());
+            std::fs::write(&bad_stsc_path, [ftyp, moov].concat()).unwrap();
+        }
+        assert!(inspect_mp4_summary(&bad_stsc_path).is_err());
+
+        // 3. External B-frame MP4 with `ctts` preserves exact composition offsets after trimming
+        let bframe_src = dir.join("bframe_src.mp4");
+        let bframe_dst = dir.join("bframe_dst.mp4");
+        {
+            let ftyp = make_box(b"ftyp", b"mp42\0\0\0\0isom");
+            let stsd = make_full_box(b"stsd", 0, 0, &1u32.to_be_bytes());
+            let sample_payload = [0xAAu8; 40]; // 10 samples * 4 bytes
+            let ctts_vals = [1500i32, 3000, 0, 1500, 3000, 1500, 3000, 0, 1500, 3000];
+            let mut stsc_b = Vec::new();
+            stsc_b.extend_from_slice(&1u32.to_be_bytes());
+            stsc_b.extend_from_slice(&1u32.to_be_bytes());
+            stsc_b.extend_from_slice(&10u32.to_be_bytes());
+            stsc_b.extend_from_slice(&1u32.to_be_bytes());
+            let build_moov_at = |off: u64| {
+                let mut co64_b = Vec::new();
+                co64_b.extend_from_slice(&1u32.to_be_bytes());
+                co64_b.extend_from_slice(&off.to_be_bytes());
+                let stbl = make_box(
+                    b"stbl",
+                    &[
+                        stsd.clone(),
+                        build_stts(&[(10, 9000)]), // 0.1s per frame -> 1.0s total
+                        build_ctts(1, &ctts_vals),
+                        build_stss(&[1, 6]), // keyframes at 0.0s and 0.5s
+                        make_full_box(b"stsc", 0, 0, &stsc_b),
+                        build_stsz(&[4; 10]),
+                        make_full_box(b"co64", 0, 0, &co64_b),
+                    ]
+                    .concat(),
+                );
+                let minf = make_box(b"minf", &stbl);
+                let mdia = make_box(
+                    b"mdia",
+                    &[build_mdhd(MOVIE_TIMESCALE, 90_000), build_hdlr(b"vide", b"V\0"), minf]
+                        .concat(),
+                );
+                let trak = make_box(
+                    b"trak",
+                    &[build_tkhd(1, 90_000, false, 640, 480, 3, 0), mdia].concat(),
+                );
+                make_box(b"moov", &[build_mvhd(90_000, 2), trak].concat())
+            };
+            let trial = build_moov_at(0);
+            let mdat_off = ftyp.len() as u64 + trial.len() as u64 + 8;
+            let moov = build_moov_at(mdat_off);
+            let mdat = make_box(b"mdat", &sample_payload);
+            std::fs::write(&bframe_src, [ftyp, moov, mdat].concat()).unwrap();
+        }
+        let rep = trim_mp4_lossless(&bframe_src, &bframe_dst, 0.55, 1.0).expect("trim bframe");
+        assert_eq!(rep.video_frames, 5);
+        let mut f_dst = File::open(&bframe_dst).unwrap();
+        let parsed_dst = parse_mp4_moov(&mut f_dst).expect("re-parse trimmed bframe mp4");
+        assert_eq!(parsed_dst.tracks[0].ctts_version, 1);
+        assert_eq!(
+            parsed_dst.tracks[0].sample_ctts,
+            vec![1500, 3000, 0, 1500, 3000],
+            "Trimmed B-frame MP4 must preserve exact ctts composition offsets"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

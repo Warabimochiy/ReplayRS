@@ -395,7 +395,22 @@ impl ReplayEngine {
                                 0
                             };
 
+                            let poll_started = Instant::now();
                             let poll_res = cap.capture_nv12(cap_timeout_ms);
+
+                            // Anti-spin guard for deep DXGI static idle: if capture_nv12(40) returned
+                            // early without kernel-blocking (e.g. duplication=None during UAC/secure
+                            // desktop, cursor-only updates with capture_cursor=false, or transient error),
+                            // sleep briefly so the capture loop never spins at 100% CPU or races PTS.
+                            if deep_dxgi_idle && !matches!(poll_res, Ok(CapturePoll::Fresh(_))) {
+                                let elapsed = poll_started.elapsed();
+                                if elapsed < Duration::from_millis(12) {
+                                    let rem = Duration::from_millis(20).saturating_sub(elapsed);
+                                    if !rem.is_zero() {
+                                        thread::sleep(rem);
+                                    }
+                                }
+                            }
 
                             // Re-sync rational frame-grid PTS to wall-clock after deep DXGI idle wait
                             if deep_dxgi_idle {

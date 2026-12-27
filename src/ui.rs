@@ -362,15 +362,21 @@ impl MeterSmoothed {
 struct HotkeyConflictCache {
     lang: ResolvedLang,
     save_hk: HotkeyConfig,
+    quick_save_hk: HotkeyConfig,
+    quick_save_enabled: bool,
     rec_hk: HotkeyConfig,
     rec_enabled: bool,
     saved_save_hk: HotkeyConfig,
+    saved_quick_save_hk: HotkeyConfig,
+    saved_quick_save_enabled: bool,
     saved_rec_hk: HotkeyConfig,
     saved_rec_enabled: bool,
     live_save_ok: bool,
+    live_quick_save_ok: bool,
     live_rec_ok: bool,
     daemon_running: bool,
     save_warning: Option<String>,
+    quick_save_warning: Option<String>,
     rec_warning: Option<String>,
 }
 
@@ -1102,12 +1108,17 @@ impl eframe::App for SettingsApp {
         let cur_lang = self.lang();
         if self.hk_conflict.lang != cur_lang
             || self.hk_conflict.save_hk != self.cfg.save_hotkey
+            || self.hk_conflict.quick_save_hk != self.cfg.quick_save_hotkey
+            || self.hk_conflict.quick_save_enabled != self.cfg.enable_quick_save_hotkey
             || self.hk_conflict.rec_hk != self.cfg.record_hotkey
             || self.hk_conflict.rec_enabled != self.cfg.enable_record_hotkey
             || self.hk_conflict.saved_save_hk != self.saved_cfg.save_hotkey
+            || self.hk_conflict.saved_quick_save_hk != self.saved_cfg.quick_save_hotkey
+            || self.hk_conflict.saved_quick_save_enabled != self.saved_cfg.enable_quick_save_hotkey
             || self.hk_conflict.saved_rec_hk != self.saved_cfg.record_hotkey
             || self.hk_conflict.saved_rec_enabled != self.saved_cfg.enable_record_hotkey
             || self.hk_conflict.live_save_ok != self.live.save_hotkey_ok
+            || self.hk_conflict.live_quick_save_ok != self.live.quick_save_hotkey_ok
             || self.hk_conflict.live_rec_ok != self.live.record_hotkey_ok
             || self.hk_conflict.daemon_running != self.daemon_running
         {
@@ -2205,8 +2216,7 @@ impl SettingsApp {
         if let Some(trim_src) = clip_to_trim {
             match mp4_trim::inspect_mp4_summary(&trim_src) {
                 Ok(sum) => {
-                    let target_len = 30.0f64.min((sum.duration_sec * 0.5).max(3.0));
-                    let start = (sum.duration_sec - target_len).max(0.0);
+                    let (start, end) = compute_quick_trim_window(sum.duration_sec);
                     let stem = trim_src
                         .file_stem()
                         .and_then(|s| s.to_str())
@@ -2222,7 +2232,7 @@ impl SettingsApp {
                             }
                         }
                     }
-                    match mp4_trim::trim_mp4_lossless(&trim_src, &dst, start, sum.duration_sec) {
+                    match mp4_trim::trim_mp4_lossless(&trim_src, &dst, start, end) {
                         Ok(rep) => {
                             let _ = mp4_trim::copy_file_to_clipboard(&dst);
                             self.set_toast(
@@ -3053,6 +3063,9 @@ impl SettingsApp {
 
             hairline_divider(ui, 8.0);
 
+            if self.cfg.quick_save_duration_sec > self.cfg.replay_duration_sec {
+                self.cfg.quick_save_duration_sec = self.cfg.replay_duration_sec.max(5);
+            }
             let qs_hint = if self.cfg.enable_quick_save_hotkey {
                 format!(
                     "{}  ({}{})",
@@ -3073,16 +3086,27 @@ impl SettingsApp {
                 ui.add_space(6.0);
                 setting_row(ui, tr.ovs_quick_save_dur, "", |ui| {
                     ui.horizontal_wrapped(|ui| {
+                        let mut any_shown = false;
                         for sec in [15u32, 30, 45, 60] {
-                            let capped = sec.min(self.cfg.replay_duration_sec);
-                            if capped == sec
-                                && pill_button(
+                            if sec <= self.cfg.replay_duration_sec {
+                                any_shown = true;
+                                if pill_button(
                                     ui,
                                     &format!("{}{}", sec, tr.unit_sec),
                                     self.cfg.quick_save_duration_sec == sec,
-                                )
-                            {
-                                self.cfg.quick_save_duration_sec = sec;
+                                ) {
+                                    self.cfg.quick_save_duration_sec = sec;
+                                }
+                            }
+                        }
+                        if !any_shown {
+                            let max_s = self.cfg.replay_duration_sec.max(5);
+                            if pill_button(
+                                ui,
+                                &format!("{}{}", max_s, tr.unit_sec),
+                                self.cfg.quick_save_duration_sec == max_s,
+                            ) {
+                                self.cfg.quick_save_duration_sec = max_s;
                             }
                         }
                     });
@@ -3099,6 +3123,18 @@ impl SettingsApp {
                             } else {
                                 self.arm_hotkey_capture(HotkeyCaptureTarget::QuickSave);
                             }
+                        }
+                        if capturing {
+                            ui.add_space(3.0);
+                            ui.label(
+                                egui::RichText::new(tr.ovs_hk_supported_hint)
+                                    .size(10.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                        if let Some(ref warn) = self.hk_conflict.quick_save_warning {
+                            ui.add_space(5.0);
+                            warning_banner(ui, warn);
                         }
                     });
                 });
@@ -4671,6 +4707,19 @@ fn compute_hotkey_conflicts(
     compute_hotkey_conflicts_with_probe(cfg, saved, live, daemon_running, lang, probe_hotkey_occupied)
 }
 
+/// Compute the `[start_sec, end_sec]` window for the inline "Last 30s" lossless trim button.
+/// Clips longer than 31 s trim cleanly to the last 30.0 s; shorter clips trim to their second half
+/// (at least 3.0 s) so the action still produces a useful shorter clip.
+fn compute_quick_trim_window(duration_sec: f64) -> (f64, f64) {
+    let dur = duration_sec.max(0.0);
+    let target_len = if dur > 31.0 {
+        30.0
+    } else {
+        (dur * 0.5).max(3.0).min(dur)
+    };
+    ((dur - target_len).max(0.0), dur)
+}
+
 fn compute_hotkey_conflicts_with_probe(
     cfg: &AppConfig,
     saved: &AppConfig,
@@ -4681,10 +4730,18 @@ fn compute_hotkey_conflicts_with_probe(
 ) -> HotkeyConflictCache {
     let tr = i18n::strings(lang);
     let mut save_warn = None;
+    let mut qs_warn = None;
     let mut rec_warn = None;
 
     if !cfg.save_hotkey.ctrl && !cfg.save_hotkey.alt && !cfg.save_hotkey.shift {
         save_warn = Some(tr.hk_warn_no_mod_save.to_string());
+    }
+    if cfg.enable_quick_save_hotkey
+        && !cfg.quick_save_hotkey.ctrl
+        && !cfg.quick_save_hotkey.alt
+        && !cfg.quick_save_hotkey.shift
+    {
+        qs_warn = Some(tr.hk_warn_no_mod_save.to_string());
     }
     if cfg.enable_record_hotkey
         && !cfg.record_hotkey.ctrl
@@ -4699,51 +4756,74 @@ fn compute_hotkey_conflicts_with_probe(
         save_warn = Some(msg.clone());
         rec_warn = Some(msg);
     }
-
-    if save_warn.is_none() {
-        if daemon_running && cfg.save_hotkey == saved.save_hotkey {
-            if !live.save_hotkey_ok {
-                save_warn = Some(tr.hk_warn_reg_failed.to_string());
-            }
-        } else if daemon_running
-            && saved.enable_record_hotkey
-            && cfg.save_hotkey == saved.record_hotkey
-        {
-            if !live.record_hotkey_ok {
-                save_warn = Some(tr.hk_warn_reg_failed.to_string());
-            }
-        } else if probe_occupied(&cfg.save_hotkey) {
-            save_warn = Some(tr.hk_warn_in_use.to_string());
-        }
+    if cfg.enable_quick_save_hotkey && cfg.save_hotkey == cfg.quick_save_hotkey {
+        let msg = tr.hk_warn_duplicate.to_string();
+        save_warn = Some(msg.clone());
+        qs_warn = Some(msg);
+    }
+    if cfg.enable_quick_save_hotkey
+        && cfg.enable_record_hotkey
+        && cfg.quick_save_hotkey == cfg.record_hotkey
+    {
+        let msg = tr.hk_warn_duplicate.to_string();
+        qs_warn = Some(msg.clone());
+        rec_warn = Some(msg);
     }
 
-    if cfg.enable_record_hotkey && rec_warn.is_none() {
-        if daemon_running && saved.enable_record_hotkey && cfg.record_hotkey == saved.record_hotkey
-        {
-            if !live.record_hotkey_ok {
-                rec_warn = Some(tr.hk_warn_reg_failed.to_string());
-            }
-        } else if daemon_running && cfg.record_hotkey == saved.save_hotkey {
+    // Check whether a candidate hotkey matches one already registered by our own running daemon
+    let check_live_or_probe = |hk: &HotkeyConfig| -> Option<String> {
+        if daemon_running && *hk == saved.save_hotkey {
             if !live.save_hotkey_ok {
-                rec_warn = Some(tr.hk_warn_reg_failed.to_string());
+                return Some(tr.hk_warn_reg_failed.to_string());
             }
-        } else if probe_occupied(&cfg.record_hotkey) {
-            rec_warn = Some(tr.hk_warn_in_use.to_string());
+            return None;
         }
+        if daemon_running && saved.enable_quick_save_hotkey && *hk == saved.quick_save_hotkey {
+            if !live.quick_save_hotkey_ok {
+                return Some(tr.hk_warn_reg_failed.to_string());
+            }
+            return None;
+        }
+        if daemon_running && saved.enable_record_hotkey && *hk == saved.record_hotkey {
+            if !live.record_hotkey_ok {
+                return Some(tr.hk_warn_reg_failed.to_string());
+            }
+            return None;
+        }
+        if probe_occupied(hk) {
+            return Some(tr.hk_warn_in_use.to_string());
+        }
+        None
+    };
+
+    if save_warn.is_none() {
+        save_warn = check_live_or_probe(&cfg.save_hotkey);
+    }
+    if cfg.enable_quick_save_hotkey && qs_warn.is_none() {
+        qs_warn = check_live_or_probe(&cfg.quick_save_hotkey);
+    }
+    if cfg.enable_record_hotkey && rec_warn.is_none() {
+        rec_warn = check_live_or_probe(&cfg.record_hotkey);
     }
 
     HotkeyConflictCache {
         lang,
         save_hk: cfg.save_hotkey.clone(),
+        quick_save_hk: cfg.quick_save_hotkey.clone(),
+        quick_save_enabled: cfg.enable_quick_save_hotkey,
         rec_hk: cfg.record_hotkey.clone(),
         rec_enabled: cfg.enable_record_hotkey,
         saved_save_hk: saved.save_hotkey.clone(),
+        saved_quick_save_hk: saved.quick_save_hotkey.clone(),
+        saved_quick_save_enabled: saved.enable_quick_save_hotkey,
         saved_rec_hk: saved.record_hotkey.clone(),
         saved_rec_enabled: saved.enable_record_hotkey,
         live_save_ok: live.save_hotkey_ok,
+        live_quick_save_ok: live.quick_save_hotkey_ok,
         live_rec_ok: live.record_hotkey_ok,
         daemon_running,
         save_warning: save_warn,
+        quick_save_warning: qs_warn,
         rec_warning: rec_warn,
     }
 }
@@ -5405,5 +5485,60 @@ mod tests {
         let ctx = egui::Context::default();
         configure_apple_theme(&ctx);
         assert!(!ctx.style().interaction.selectable_labels);
+    }
+
+    #[test]
+    fn quick_trim_window_uses_exact_30s_for_longer_clips_and_half_for_short_clips() {
+        assert_eq!(compute_quick_trim_window(45.0), (15.0, 45.0));
+        assert_eq!(compute_quick_trim_window(120.0), (90.0, 120.0));
+        assert_eq!(compute_quick_trim_window(32.0), (2.0, 32.0));
+        assert_eq!(compute_quick_trim_window(20.0), (10.0, 20.0));
+        assert_eq!(compute_quick_trim_window(4.0), (1.0, 4.0));
+        assert_eq!(compute_quick_trim_window(2.0), (0.0, 2.0));
+    }
+
+    #[test]
+    fn quick_save_hotkey_conflicts_and_swaps_are_detected_accurately() {
+        let mut saved = AppConfig::default();
+        saved.enable_quick_save_hotkey = true;
+        saved.enable_record_hotkey = true;
+        let mut live = TelemetrySnapshot::default();
+        live.save_hotkey_ok = true;
+        live.quick_save_hotkey_ok = true;
+        live.record_hotkey_ok = true;
+
+        // Swapping Save <-> Quick Save must produce zero false positives
+        let mut swapped = saved.clone();
+        std::mem::swap(&mut swapped.save_hotkey, &mut swapped.quick_save_hotkey);
+        let res = compute_hotkey_conflicts_with_probe(
+            &swapped,
+            &saved,
+            &live,
+            true,
+            ResolvedLang::En,
+            |hk| {
+                *hk == saved.save_hotkey
+                    || *hk == saved.quick_save_hotkey
+                    || *hk == saved.record_hotkey
+            },
+        );
+        assert!(res.save_warning.is_none());
+        assert!(res.quick_save_warning.is_none());
+        assert!(res.rec_warning.is_none());
+
+        // Duplicate Quick Save == Record must warn on both
+        let mut dup = saved.clone();
+        dup.quick_save_hotkey = dup.record_hotkey.clone();
+        let res_dup = compute_hotkey_conflicts_with_probe(
+            &dup,
+            &saved,
+            &live,
+            true,
+            ResolvedLang::En,
+            |_| false,
+        );
+        assert!(res_dup.quick_save_warning.is_some());
+        assert!(res_dup.rec_warning.is_some());
+        assert!(res_dup.save_warning.is_none());
     }
 }

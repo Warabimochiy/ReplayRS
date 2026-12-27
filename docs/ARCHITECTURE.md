@@ -21,7 +21,7 @@ ReplayRS splits responsibilities across two separate OS processes compiled into 
    - Hosts zero-daemon-overhead clip utilities: pure-Rust 1-second GOP lossless MP4 trimmer (`src/mp4_trim.rs`), `CF_HDROP` clipboard file copy for instant Discord `Ctrl+V`, 2-step Recycle Bin clip deletion, and in-place Hybrid MP4 crash repair (`src/hybrid_mp4.rs`).
    - Communicates with the daemon through:
      - **Win32 IPC Messages (`WM_APP + *`)**: `WM_RELOAD_CONFIG`, `WM_SAVE_REPLAY_IPC`, `WM_TOGGLE_RECORD_IPC`, `WM_TOGGLE_PAUSE_IPC`, `WM_TEST_OVERLAY_IPC`, `WM_REDETECT_DEVICES_IPC`, etc.
-     - **Lock-Free Shared Memory (`Local\ReplayRS_Telemetry_V3`, `magic = 0x5250_5253`)**: Sequence-locked telemetry snapshot + real-time L/R stereo audio peak levels (with `is_finite()` NaN/Inf sanitization) + UI heartbeat timestamp, protected by an explicit current-user-SID SDDL DACL (`D:P(A;;GA;;;<user_sid>)(A;;GA;;;BA)(A;;GA;;;SY)`).
+     - **Lock-Free Shared Memory (`Local\ReplayRS_Telemetry_V4`, `magic = 0x5250_5253`)**: Sequence-locked telemetry snapshot + real-time L/R stereo audio peak levels (with `is_finite()` NaN/Inf sanitization) + UI heartbeat timestamp, protected by an explicit current-user-SID SDDL DACL (`D:P(A;;GA;;;<user_sid>)(A;;GA;;;BA)(A;;GA;;;SY)`).
 
 ---
 
@@ -144,7 +144,7 @@ All icons (`.ico`, titlebar, sidebar, and DPI-aware 3-state tray icons) are gene
 | `src/region_select.rs` | Multi-monitor virtual-screen interactive drag-to-select overlay for Region capture |
 | `src/config.rs` | `AppConfig` schema (`EncoderQualityPreset`, `low_vram_dpb`, `gpu_priority_boost`), defaults, sanitization, `requires_engine_restart`, atomic TOML persistence, portable mode, autostart, legacy migration |
 | `src/compat.rs` | `RtlGetVersion` OS probe, `is_current_process_elevated()` UIPI check, DXGI GPU & HDR enumeration, Media Foundation MFT encoder matrix, disk free check, formatted compatibility reports |
-| `src/telemetry.rs` | Lock-free sequence-locked Windows Shared Memory (`Local\ReplayRS_Telemetry_V3`) for live metrics & stereo VU peaks |
+| `src/telemetry.rs` | Lock-free sequence-locked Windows Shared Memory (`Local\ReplayRS_Telemetry_V4`) for live metrics & stereo VU peaks |
 | `src/diag.rs` | Panic hook and UTF-8 char-boundary-safe rotating `diagnostic.log` (512 KB cap) |
 | `src/tray.rs` | Background daemon window, EcoQoS opt-out, dedicated `hotkey_listener` thread (`HWND_MESSAGE`) with fast direct `Arc<[u8]>` snapshot trigger, DPI-aware 3-state tray icon, context menu, IPC dispatch |
 | `src/ui.rs` | Isolated `eframe`/`egui` 7-page settings UI (Overview Bento Grid + Basic/Advanced), `Speed`/`Balanced`, `DPB=1`, opt-in GPU priority, `Ctrl+K` search, VU meters, recent clips, logs, updater |

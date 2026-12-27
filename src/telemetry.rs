@@ -17,9 +17,9 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-const SHM_NAME: &str = "Local\\ReplayRS_Telemetry_V3";
+const SHM_NAME: &str = "Local\\ReplayRS_Telemetry_V4";
 const SHM_MAGIC: u32 = 0x5250_5253; // "RPRS"
-const SHM_VERSION: u32 = 3;
+const SHM_VERSION: u32 = 4;
 
 const STR_TINY: usize = 64;
 const STR_SMALL: usize = 160;
@@ -36,7 +36,9 @@ struct SharedTelemetryLayout {
     recovery_count: AtomicU32,
     audio_switch_count: AtomicU32,
     save_hotkey_ok: AtomicU32,
+    quick_save_hotkey_ok: AtomicU32,
     record_hotkey_ok: AtomicU32,
+    _reserved_pad: AtomicU32,
     sys_peak_l_bits: AtomicU32,
     sys_peak_r_bits: AtomicU32,
     mic_peak_l_bits: AtomicU32,
@@ -72,6 +74,7 @@ pub struct TelemetrySnapshot {
     pub recovery_count: u32,
     pub audio_switch_count: u32,
     pub save_hotkey_ok: bool,
+    pub quick_save_hotkey_ok: bool,
     pub record_hotkey_ok: bool,
     pub target: String,
     pub message: String,
@@ -99,6 +102,7 @@ impl Default for TelemetrySnapshot {
             recovery_count: 0,
             audio_switch_count: 0,
             save_hotkey_ok: true,
+            quick_save_hotkey_ok: true,
             record_hotkey_ok: true,
             target: String::new(),
             message: String::new(),
@@ -259,6 +263,7 @@ impl SharedTelemetry {
             {
                 std::ptr::write_bytes(view.Value as *mut u8, 0, size as usize);
                 layout.save_hotkey_ok.store(1, Ordering::Relaxed);
+                layout.quick_save_hotkey_ok.store(1, Ordering::Relaxed);
                 layout.record_hotkey_ok.store(1, Ordering::Relaxed);
                 layout.version.store(SHM_VERSION, Ordering::Relaxed);
                 layout.magic.store(SHM_MAGIC, Ordering::Release);
@@ -368,6 +373,8 @@ impl SharedTelemetry {
                 .store(snap.audio_switch_count, Ordering::Relaxed);
             (*p).save_hotkey_ok
                 .store(snap.save_hotkey_ok as u32, Ordering::Relaxed);
+            (*p).quick_save_hotkey_ok
+                .store(snap.quick_save_hotkey_ok as u32, Ordering::Relaxed);
             (*p).record_hotkey_ok
                 .store(snap.record_hotkey_ok as u32, Ordering::Relaxed);
 
@@ -421,6 +428,7 @@ impl SharedTelemetry {
                 recovery_count: (*p).recovery_count.load(Ordering::Relaxed),
                 audio_switch_count: (*p).audio_switch_count.load(Ordering::Relaxed),
                 save_hotkey_ok: (*p).save_hotkey_ok.load(Ordering::Relaxed) != 0,
+                quick_save_hotkey_ok: (*p).quick_save_hotkey_ok.load(Ordering::Relaxed) != 0,
                 record_hotkey_ok: (*p).record_hotkey_ok.load(Ordering::Relaxed) != 0,
                 ..Default::default()
             };
