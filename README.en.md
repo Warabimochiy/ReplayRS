@@ -32,21 +32,25 @@ Frames travel from capture through NV12 conversion and hardware encoding entirel
   <img src="assets/benchmark_en.svg" alt="ReplayRS v2.3.0 vs AMDRSServ Performance Benchmark Chart" width="100%" />
 </div>
 
-> **Testbed (same host, 10-second profiling)**: Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / Dual DisplayPort (`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` Portrait)  
-> **Capture Profile**: `2560×1440@60fps`, HEVC `30 Mbps`, `1 s` GOP, `360 s` RAM buffer, System Audio ON
+> **Testbed (same host)**: Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / Dual DisplayPort (`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` Portrait)  
+> **Identical Capture Profile**: `2560×1440@60fps`, HEVC `30 Mbps`, `360 s` RAM buffer, `192 kbps` audio (AMD `HKCU:\Software\AMD\DVR` sampled live for 31.40 s on `2026-12-27`; ReplayRS 10 s sample + saved clip analysis)
 
-| Metric | Conventional (`AMDRSServ`) | `ReplayRS v2.3.0` (UI Closed) | `ReplayRS v2.3.0` (UI Visible-Silent) |
+| Metric | Conventional (`AMDRSServ` / Adrenalin) | `ReplayRS v2.3.0` (UI Closed) | `ReplayRS v2.3.0` (UI Visible-Silent) |
 | --- | :---: | :---: | :---: |
-| **Daemon CPU (1-Core Equiv.)** | `~55.6%` | **`3.42%`** (~16× lighter) | `5.43%` |
-| **Daemon CPU (Total 16T)** | `~3.5%` | **`0.214%`** | `0.339%` |
-| **Dedicated VRAM (1440p60 HEVC)** | — | **`93.89 MB`** (**`-26.6%`** vs `v2.2.0` `127.88 MB`) | Software D2D HUD leak: **`0.00 MB`** |
-| **GPU `Video Codec Engine` (1440p60 HEVC)** | — | **`13.03%`** (Active) / **`0.72–1.34%`** (5 s Static ref.) | **`-66%` to `-97%`** vs. `v2.0.0` (`38.9%`) |
-| **GPU `3D` Engine Overhead** | — | **`0.52%`** (Active desktop sample) | `0.01%` in `v2.1.1` static measurement |
-| **360 s / 1.35 GiB FastStart Save Time** | — | **`408.7 ms` (`3,375.3 MiB/s`)** | **~10× faster** vs. `v2.1.1` (`4.2–4.7 s`) |
-| **MP4 Pacing (`stts`) / AAC Drift** | — | **`stts=1` (`16.667 ms`) / `0.000 ms/hr`** | `pasp` · `colr` · `hvcC` · `esds` verified |
-| **Win11 EcoQoS / Runtime Dependency** | — | **`StateMask=0x0` (opt-out) / Zero `VCRUNTIME140`** | Static CRT (`+crt-static`) standalone binary |
-| **Idle SSD Writes (10 s)** | — | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
-| **Settings UI CPU / Working Set** | — | **`0.000%` / `0 MB`** (not running) | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
+| **Daemon CPU (1-Core Equiv.)** | `37.76–55.6%` (`38.71%` w/ `AMDRSSrcExt`) | **`3.42%`** (~11×–16× lighter) | `5.43%` |
+| **Daemon CPU (Total 16T)** | `2.36–3.5%` | **`0.214%`** | `0.339%` |
+| **Dedicated VRAM (1440p60 HEVC)** | `1,855.09 MB` (full suite **`2,365.32 MB`**) | **`93.89 MB`** (**~20×–25× less**) | Software D2D HUD leak: **`0.00 MB`** |
+| **GPU `Video Codec Engine` (1440p60 HEVC)** | `68.26%` avg (max `69.56%`) | **`13.03%`** (Active) / **`0.72–1.34%`** (5 s Static ref.) | **~5×–95× lower** than AMD |
+| **GPU `3D` / `Compute` Engine** | `Compute`: `1.90%` (`3D`: `0.00%`) | `3D`: **`0.52%`** (Active desktop) | `0.01%` in `v2.1.1` static measurement |
+| **360 s / 1.35 GiB FastStart Save Time** | Non-FastStart (`moov` at EOF, unmeasured) | **`408.7 ms` (`3,375.3 MiB/s`)** | **~10× faster** vs. `v2.1.1` (`4.2–4.7 s`) |
+| **MP4 Container / `stts` / AAC Drift** | `moov` at EOF · no `colr`/`pasp` · `stts=5`\* | **`moov@32` · `stts=1` (`10,814f`) · `0.000 ms/hr`**\*\* | `pasp` · `colr` · `hvcC` · `esds` verified |
+| **Win11 EcoQoS / Runtime Dependency** | `Ctrl=0x0` (default) · `VCRUNTIME140` + `80` Qt6 + WebEngine | **`StateMask=0x0` (opt-out) / Zero `VCRUNTIME140`** | Static CRT (`+crt-static`) standalone binary |
+| **Idle SSD Writes** | `0 ops / 0 B` (RAM buffer mode) | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
+| **Settings UI CPU / Memory** | `0.000%` / `502.86 MB` WS (`992.78 MB` Priv + `404.76 MB` VRAM, always resident) | **`0.000%` / `0 MB`** (closed) | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
+| **Private RAM / Handles / Threads** | `854.4 MB` / `2,147` / `112` (suite `2.10 GB` / `8,428` / `297`) | `~82–87 MB` WS / **`1,333` handles** | — |
+| **Install / Binary Size** | `559.6 MB` (`CNext` dir, `258` DLLs in UI) | **`~5.7 MB`** single `.exe` (`5.74 MiB` installer) | **~98× smaller** |
+
+<sub>\* AMD sample: `unknown_replay_2026.12.27-21.02.mp4` (720p H.264 / 17.95 s, max delta 4.1 s). \*\* ReplayRS clip: `VALORANT_2026-12-26_22-28-14.mp4` (1440p60 HEVC / 180.23 s, `>17.5 ms = 0`). Full 4-process breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).</sub>
 
 <details>
 <summary><strong>Expand version-by-version optimization history (Prototype → v1.0 → v2.0.0 → v2.3.0)</strong></summary>

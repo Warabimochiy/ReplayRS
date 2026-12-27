@@ -19,7 +19,9 @@ All measurements below were captured on the **same physical Windows PC**:
 
 ---
 
-## 2. Conventional Instant Replay vs. ReplayRS v2.0.0
+## 2. Conventional Instant Replay (`AMDRSServ` / Adrenalin) vs. ReplayRS
+
+### Initial Head-to-Head Baseline (`v2.0.0`, 10 s sample)
 
 | Measurement | `AMDRSServ` (AMD Software: Adrenalin Edition) | `ReplayRS v2.0.0` (Daemon, UI Closed) | `ReplayRS v2.0.0` (Daemon, UI Visible-Silent) | Delta / Notes |
 | --- | :---: | :---: | :---: | --- |
@@ -31,6 +33,38 @@ All measurements below were captured on the **same physical Windows PC**:
 | **Settings UI Working Set** | — | **`0 MB`** (process exited) | **`88.7 – 98.0 MB`** (JA) / **`91.1 MB`** (ZH-CN) | Zero-copy mmap system fonts |
 
 > **Why `1-Core Equiv.` is reported alongside Total CPU**: On a 16-thread CPU, total CPU percentage divides single-thread work by 16. Reporting both total CPU (`0.214%`) and 1-core equivalent (`3.42%` vs `~55.6%`) makes single-thread overhead transparent and comparable across CPUs with different core counts.
+
+### Comprehensive Live Head-to-Head (`2026-12-27`, Same Host & Profile, 31.40 s Sample)
+
+Measured with AMD Adrenalin Instant Replay re-enabled under the **exact same capture profile** (`HKCU:\Software\AMD\DVR`: `FileEncoderType = HEVC`, `FileCustomResolution = InGame` [`2560×1440`], `FileCustomFrameRate = 60`, `FileCustomBitrate = 30000` kbps, `InstantReplayDuration = 360` s, `InstantReplayBufferLocation = 1` [RAM], `FileAudioBitRate = 192` kbps, `DesktopRecordingEnabled = 1`):
+
+| Measurement | AMD Adrenalin (`AMDRSServ` / Full Suite) | `ReplayRS v2.3.0` (UI Closed) | Delta / Notes |
+| --- | :---: | :---: | --- |
+| **Daemon CPU (1-Core / 16T)** | `37.76%` / `2.360%` (`38.71%` / `2.419%` w/ `AMDRSSrcExt`; `~55.6%` in earlier 10 s sample) | **`3.42%`** / **`0.214%`** | **~11×–16× lighter** |
+| **Dedicated VRAM (1440p60 HEVC)** | `1,855.09 MB` (`AMDRSServ`; `2,365.32 MB` full suite, + `130.22 MB` shared) | **`93.89 MB`** | **~20×–25× less VRAM** (`-1,761 MB` to `-2,271 MB`) |
+| **GPU `Video Codec Engine` (1440p60 HEVC)** | `68.26%` avg (max `69.56%`) | **`13.03%`** active / **`0.72–1.34%`** 5 s static ref. | **~5.2× lower active / ~51–95× lower static** |
+| **GPU `3D` / `Compute` Engine** | `Compute 0`: `1.90%` avg (max `1.91%`), `3D`: `0.00%` | `3D`: **`0.52%`** (active desktop) / **`0.01%`** (static ref.) | No compute shader overhead in ReplayRS |
+| **360 s / 1.35 GiB FastStart Save Time** | `—` (unmeasured; Non-FastStart `moov` at EOF) | **`408.7 ms` (`3,375.3 MiB/s`)** | Pure-Rust 1-pass `mp4_fast` |
+| **MP4 Container / `stts` / AAC Drift** | Non-FastStart (`ftyp→free→mdat→moov@EOF`), no `colr`/`pasp`, `stts=5` (`16.602–4,100 ms`), video `17.87 s` / audio `13.63 s`\* | **FastStart (`moov@32`)**, `hvcC`+`esds`+`colr`+`pasp`, **`stts=1` (`10,814 × 16.667 ms`)**, **`0.000 ms/hr`** AAC drift\*\* | Read-only inspection of saved clips |
+| **Win11 EcoQoS (`ProcessPowerThrottling`)** | `ControlMask=0x0 StateMask=0x0` (default OS policy) | **`ControlMask=0x5 StateMask=0x0`** (explicit opt-out) | Prevents E-core / timer throttling on hybrid CPUs |
+| **External Runtime Dependencies** | `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`, `MSVCP140.dll`, **80 Qt6 DLLs**, Chromium WebEngine (`Qt6WebEngineCore.dll`), `avcodec-62.dll` | **Zero** (`+crt-static` standalone exe) | No VC++ Redistributable required |
+| **Idle SSD Writes** | `0 ops / 0 B` (RAM buffer mode) | **`0 ops / 0 B`** | Both keep ring buffer in RAM |
+| **Settings UI CPU / Resident Memory** | `RadeonSoftware`: `0.000%` / `502.86 MB` WS (`992.78 MB` Priv + `404.76 MB` VRAM, stays resident when closed) | **`0.000%` / `0 MB`** (closed) · `88.7–98.0 MB` WS (open) | Fully isolated child process |
+| **Private RAM / Handles / Threads** | `AMDRSServ`: `854.36 MB` Priv / `2,147` handles / `112` threads (suite: **`2,102.40 MB` Priv / `8,428` handles / `297` threads**) | Daemon `~82–87 MB` WS / **`1,333` handles** | Orders of magnitude fewer OS resources |
+| **Install / Binary Footprint** | `559.6 MB` (`CNext` dir; `RadeonSoftware.exe` `27.96 MB`, `AMDRSServ.exe` `2.55 MB`) | **`~5.7 MB`** single `.exe` (`5.74 MiB` installer) | **~98× smaller** footprint |
+
+\* *AMD clip sample*: `unknown_replay_2026.12.27-21.02.mp4` (`1280×720` H.264 Main, `17.95 s`, `0.93 MB`, saved directly by AMD ReLive; `>17.5 ms = 1` gap of `4,100 ms`).  
+\*\* *ReplayRS clip sample*: `VALORANT_2026-12-26_22-28-14.mp4` (`2560×1440@60fps` HEVC Main, `180.23 s`, `749.79 MB`, real-world gameplay; `>17.5 ms = 0`, AAC `stts=1` `8,443 × 21.333 ms`).
+
+#### Breakdown of Resident AMD Adrenalin Processes (`2026-12-27`, 31.40 s)
+
+| Process | CPU (1C / 16T) | WS / Private RAM | Dedicated / Shared VRAM | Handles / Threads | GPU Engines | Loaded Modules / Notable |
+| --- | :---: | :---: | :---: | :---: | :---: | --- |
+| `AMDRSServ` | `37.76%` / `2.360%` | `56.25` / `854.36 MB` | `1,855.09` / `106.43 MB` | `2,147` / `112` | VCN `68.26%` (max `69.56%`), Compute `1.90%` | Elevated/protected (`d3d11`/`d3d12`/`dxgi`) |
+| `AMDRSSrcExt` | `0.95%` / `0.059%` | `49.56` / `250.80 MB` | `105.47` / `5.18 MB` | `1,308` / `28` | `0.00%` | `154` DLLs (Qt6, WebEngine, VC++ 140) |
+| `RadeonSoftware` | `0.00%` / `0.000%` | `502.86` / `992.78 MB` | `404.76` / `18.61 MB` | `4,749` / `133` | `0.00%` | `258` DLLs (Qt6, WebEngine, `avcodec-62`, VC++ 140) |
+| `amdow` | `0.00%` / `0.000%` | `4.81` / `4.46 MB` | `0.00` / `0.00 MB` | `224` / `24` | `0.00%` | Elevated/protected |
+| **Total (Suite)** | **`38.71%` / `2.419%`** | **`613.48` / `2,102.40 MB`** | **`2,365.32` / `130.22 MB`** | **`8,428` / `297`** | **VCN `68.26%`, Compute `1.90%`** | **`559.6 MB` install (`80` Qt6 DLLs)** |
 
 ---
 
