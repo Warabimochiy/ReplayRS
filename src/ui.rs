@@ -472,6 +472,7 @@ struct SettingsApp {
     native_hwnd: Option<HWND>,
     applied_exclude_affinity: Option<bool>,
     cli_allow_capture: bool,
+    custom_sound_exists_cache: std::collections::HashMap<String, (bool, Instant)>,
 }
 
 impl SettingsApp {
@@ -575,6 +576,7 @@ impl SettingsApp {
             native_hwnd: None,
             applied_exclude_affinity: None,
             cli_allow_capture,
+            custom_sound_exists_cache: std::collections::HashMap::new(),
         };
         app.trigger_recent_clips_scan();
         if app.cfg.auto_check_updates {
@@ -1532,6 +1534,7 @@ impl SettingsApp {
                     egui::ComboBox::from_id_salt("sidebar_lang_combo")
                         .selected_text(cur_lbl)
                         .width(136.0)
+                        .truncate()
                         .show_ui(ui, |ui| {
                             for &opt in Language::ALL {
                                 ui.selectable_value(
@@ -1554,11 +1557,23 @@ impl SettingsApp {
         let tr = i18n::strings(self.lang());
         ui.horizontal_centered(|ui| {
             if self.confirm_reset {
-                draw_dot(ui, ACCENT_AMBER, 3.8);
-                ui.label(
-                    egui::RichText::new(tr.reset_confirm_prompt)
-                        .size(12.0)
-                        .color(TEXT_PRIMARY),
+                let prompt_max_w = (ui.available_width() - 210.0).max(160.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(prompt_max_w, 33.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.shrink_clip_rect(ui.max_rect());
+                        draw_dot(ui, ACCENT_AMBER, 3.8);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(tr.reset_confirm_prompt)
+                                    .size(12.0)
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(tr.reset_confirm_prompt);
+                    },
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let yes_btn =
@@ -2630,6 +2645,7 @@ impl SettingsApp {
                         egui::ComboBox::from_id_salt("mon_combo_v3")
                             .selected_text(cur_mon_label)
                             .width(cb_w)
+                            .truncate()
                             .show_ui(ui, |ui| {
                                 for m in &self.monitors {
                                     ui.selectable_value(
@@ -2644,47 +2660,49 @@ impl SettingsApp {
                 CaptureTargetMode::Window => {
                     setting_row(ui, tr.cap_target_win, tr.cap_target_win_hint, |ui| {
                         ui.vertical(|ui| {
-                            let row_w = ui.available_width();
-                            ui.horizontal(|ui| {
-                                let matched = self
-                                    .windows
-                                    .iter()
-                                    .find(|w| matches_target_window(&self.cfg, w));
-                                let cur_win_label = if let Some(w) = matched {
-                                    w.display_label()
-                                } else if !self.cfg.target_window_title.is_empty() {
-                                    self.cfg.target_window_title.clone()
-                                } else {
-                                    tr.cap_select_win.to_string()
-                                };
-                                let cb_w = (row_w - 72.0).clamp(140.0, 276.0);
-                                egui::ComboBox::from_id_salt("win_combo_v3")
-                                    .selected_text(cur_win_label)
-                                    .width(cb_w)
-                                    .show_ui(ui, |ui| {
-                                        if self.windows.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new(tr.cap_no_win)
-                                                    .color(TEXT_MUTED),
-                                            );
-                                        }
-                                        for w in &self.windows {
-                                            let selected = matches_target_window(&self.cfg, w);
-                                            if ui
-                                                .selectable_label(selected, w.display_label())
-                                                .clicked()
-                                            {
-                                                self.cfg.target_window_hwnd = w.hwnd;
-                                                self.cfg.target_window_exe = w.exe_stem.clone();
-                                                self.cfg.target_window_title = w.title.clone();
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if subtle_chip_button(ui, tr.cap_btn_update).clicked() {
+                                        self.windows = enumerate_capturable_windows();
+                                    }
+                                    let matched = self
+                                        .windows
+                                        .iter()
+                                        .find(|w| matches_target_window(&self.cfg, w));
+                                    let cur_win_label = if let Some(w) = matched {
+                                        w.display_label()
+                                    } else if !self.cfg.target_window_title.is_empty() {
+                                        self.cfg.target_window_title.clone()
+                                    } else {
+                                        tr.cap_select_win.to_string()
+                                    };
+                                    let cb_w = ui.available_width().clamp(110.0, 276.0);
+                                    egui::ComboBox::from_id_salt("win_combo_v3")
+                                        .selected_text(cur_win_label)
+                                        .width(cb_w)
+                                        .truncate()
+                                        .show_ui(ui, |ui| {
+                                            if self.windows.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(tr.cap_no_win)
+                                                        .color(TEXT_MUTED),
+                                                );
                                             }
-                                        }
-                                    });
-
-                                if subtle_chip_button(ui, tr.cap_btn_update).clicked() {
-                                    self.windows = enumerate_capturable_windows();
-                                }
-                            });
+                                            for w in &self.windows {
+                                                let selected = matches_target_window(&self.cfg, w);
+                                                if ui
+                                                    .selectable_label(selected, w.display_label())
+                                                    .clicked()
+                                                {
+                                                    self.cfg.target_window_hwnd = w.hwnd;
+                                                    self.cfg.target_window_exe = w.exe_stem.clone();
+                                                    self.cfg.target_window_title = w.title.clone();
+                                                }
+                                            }
+                                        });
+                                },
+                            );
 
                             ui.add_space(4.0);
                             if !self.cfg.target_window_exe.is_empty() {
@@ -2779,6 +2797,7 @@ impl SettingsApp {
                         egui::ComboBox::from_id_salt("reg_mon_combo_v3")
                             .selected_text(cur_mon_label)
                             .width(cb_w)
+                            .truncate()
                             .show_ui(ui, |ui| {
                                 for m in &self.monitors {
                                     ui.selectable_value(
@@ -3051,6 +3070,7 @@ impl SettingsApp {
                     egui::ComboBox::from_id_salt("sys_audio_combo_v3")
                         .selected_text(cur_name)
                         .width(cb_w)
+                        .truncate()
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
                                 &mut self.cfg.system_audio_device_id,
@@ -3174,6 +3194,7 @@ impl SettingsApp {
                     egui::ComboBox::from_id_salt("mic_audio_combo_v3")
                         .selected_text(cur_name)
                         .width(cb_w)
+                        .truncate()
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
                                 &mut self.cfg.mic_audio_device_id,
@@ -3558,73 +3579,84 @@ impl SettingsApp {
                                                 lang,
                                             );
                                             let combo_w = (right_reserve - 44.0).clamp(155.0, 236.0);
-                                            ui.add_enabled_ui(trig.enabled, |ui| {
-                                                egui::ComboBox::from_id_salt(("snd_ev_cb", idx))
-                                                    .selected_text(truncate_chars(&cur_name, 26))
-                                                    .width(combo_w)
-                                                    .show_ui(ui, |ui| {
-                                                        ui.label(semibold_text(
-                                                            tr.snd_group_builtin,
-                                                            10.5,
-                                                            TEXT_MUTED,
-                                                        ));
-                                                        for meta in sound::BUILTIN_SOUNDS {
-                                                            let lbl = sound::builtin_display_name(
-                                                                meta.id, lang,
-                                                            )
-                                                            .unwrap_or(meta.id);
-                                                            if ui
-                                                                .selectable_value(
-                                                                    &mut trig.sound_id,
-                                                                    meta.id.to_string(),
-                                                                    lbl,
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                let _ = sound::preview_sound(
-                                                                    meta.id,
-                                                                    &custom_snapshot,
-                                                                    vol,
-                                                                );
-                                                            }
-                                                        }
-                                                        if !custom_snapshot.is_empty() {
-                                                            ui.separator();
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(combo_w, 24.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add_enabled_ui(trig.enabled, |ui| {
+                                                        egui::ComboBox::from_id_salt((
+                                                            "snd_ev_cb",
+                                                            idx,
+                                                        ))
+                                                        .selected_text(&cur_name)
+                                                        .width(combo_w)
+                                                        .truncate()
+                                                        .show_ui(ui, |ui| {
                                                             ui.label(semibold_text(
-                                                                tr.snd_group_custom,
+                                                                tr.snd_group_builtin,
                                                                 10.5,
-                                                                ACCENT_BLUE,
+                                                                TEXT_MUTED,
                                                             ));
-                                                            for cs in &custom_snapshot {
+                                                            for meta in sound::BUILTIN_SOUNDS {
+                                                                let lbl =
+                                                                    sound::builtin_display_name(
+                                                                        meta.id, lang,
+                                                                    )
+                                                                    .unwrap_or(meta.id);
                                                                 if ui
                                                                     .selectable_value(
                                                                         &mut trig.sound_id,
-                                                                        cs.id.clone(),
-                                                                        &cs.name,
+                                                                        meta.id.to_string(),
+                                                                        lbl,
                                                                     )
                                                                     .clicked()
                                                                 {
-                                                                    if let Err(e) =
-                                                                        sound::preview_sound(
-                                                                            &cs.id,
-                                                                            &custom_snapshot,
-                                                                            vol,
+                                                                    let _ = sound::preview_sound(
+                                                                        meta.id,
+                                                                        &custom_snapshot,
+                                                                        vol,
+                                                                    );
+                                                                }
+                                                            }
+                                                            if !custom_snapshot.is_empty() {
+                                                                ui.separator();
+                                                                ui.label(semibold_text(
+                                                                    tr.snd_group_custom,
+                                                                    10.5,
+                                                                    ACCENT_BLUE,
+                                                                ));
+                                                                for cs in &custom_snapshot {
+                                                                    if ui
+                                                                        .selectable_value(
+                                                                            &mut trig.sound_id,
+                                                                            cs.id.clone(),
+                                                                            &cs.name,
                                                                         )
+                                                                        .clicked()
                                                                     {
-                                                                        sound_toast = Some((
-                                                                            format!(
-                                                                                "{}: {}",
-                                                                                tr.snd_toast_play_err,
-                                                                                e
-                                                                            ),
-                                                                            true,
-                                                                        ));
+                                                                        if let Err(e) =
+                                                                            sound::preview_sound(
+                                                                                &cs.id,
+                                                                                &custom_snapshot,
+                                                                                vol,
+                                                                            )
+                                                                        {
+                                                                            sound_toast = Some((
+                                                                                format!(
+                                                                                    "{}: {}",
+                                                                                    tr.snd_toast_play_err,
+                                                                                    e
+                                                                                ),
+                                                                                true,
+                                                                            ));
+                                                                        }
                                                                     }
                                                                 }
                                                             }
-                                                        }
+                                                        });
                                                     });
-                                            });
+                                                },
+                                            );
                                         },
                                     );
                                 });
@@ -3662,8 +3694,15 @@ impl SettingsApp {
                                 .pick_files()
                             {
                                 let mut added_count = 0usize;
+                                let cfg_dir = config::config_dir();
                                 for p in files {
-                                    let path_str = p.to_string_lossy().to_string();
+                                    let path_str = if self.is_portable {
+                                        p.strip_prefix(&cfg_dir)
+                                            .map(|rel| rel.to_string_lossy().to_string())
+                                            .unwrap_or_else(|_| p.to_string_lossy().to_string())
+                                    } else {
+                                        p.to_string_lossy().to_string()
+                                    };
                                     let stem = p
                                         .file_stem()
                                         .map(|s| s.to_string_lossy().to_string())
@@ -3672,6 +3711,8 @@ impl SettingsApp {
                                     let id = sound::make_unique_custom_sound_id(
                                         &self.cfg.custom_sounds,
                                     );
+                                    self.custom_sound_exists_cache
+                                        .insert(path_str.clone(), (p.is_file(), Instant::now()));
                                     self.cfg.custom_sounds.push(CustomSoundEntry {
                                         id,
                                         name: stem,
@@ -3721,12 +3762,21 @@ impl SettingsApp {
                         .inner_margin(Margin::symmetric(10.0, 8.0))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            let exists_cache = &mut self.custom_sound_exists_cache;
                             let mut draw_list = |ui: &mut egui::Ui| {
                                 for (idx, entry) in self.cfg.custom_sounds.iter_mut().enumerate() {
                                     if idx > 0 {
                                         hairline_divider(ui, 4.0);
                                     }
-                                    let exists = Path::new(&entry.path).is_file();
+                                    let exists = match exists_cache.get(&entry.path) {
+                                        Some(&(ok, ts)) if ts.elapsed() < Duration::from_secs(3) => ok,
+                                        _ => {
+                                            let resolved = sound::resolve_custom_sound_path(&entry.path);
+                                            let ok = resolved.is_file();
+                                            exists_cache.insert(entry.path.clone(), (ok, Instant::now()));
+                                            ok
+                                        }
+                                    };
                                     let fname = Path::new(&entry.path)
                                         .file_name()
                                         .map(|f| f.to_string_lossy().to_string())
@@ -4474,6 +4524,7 @@ impl SettingsApp {
                                 };
                                 egui::ComboBox::from_id_salt("prof_codec")
                                     .width(68.0)
+                                    .truncate()
                                     .selected_text(cur_codec_lbl)
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(&mut prof.codec, None, tr.prv_prof_auto);
@@ -4508,6 +4559,7 @@ impl SettingsApp {
                                 };
                                 egui::ComboBox::from_id_salt("prof_res")
                                     .width(74.0)
+                                    .truncate()
                                     .selected_text(cur_res_lbl)
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(
@@ -5176,9 +5228,11 @@ fn bento_card(
 
 fn setting_row(ui: &mut egui::Ui, label: &str, hint: &str, control: impl FnOnce(&mut egui::Ui)) {
     let total_w = ui.available_width();
-    let label_w = (total_w * 0.36).clamp(160.0, 224.0);
-    let ctrl_w = (total_w - label_w - 12.0).max(180.0);
+    let label_w = (total_w * 0.36).clamp(150.0, 224.0);
+    let gap = 12.0f32;
+    let ctrl_w = (total_w - label_w - gap).max(160.0);
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
         ui.allocate_ui_with_layout(
             Vec2::new(label_w, 0.0),
             egui::Layout::top_down(egui::Align::LEFT),
@@ -5193,7 +5247,6 @@ fn setting_row(ui: &mut egui::Ui, label: &str, hint: &str, control: impl FnOnce(
                 }
             },
         );
-        ui.add_space(12.0);
         ui.allocate_ui_with_layout(
             Vec2::new(ctrl_w, 0.0),
             egui::Layout::top_down(egui::Align::LEFT),
@@ -5213,10 +5266,13 @@ fn toggle_setting_row(ui: &mut egui::Ui, label: &str, hint: &str, on: &mut bool)
             Vec2::new(text_w, 0.0),
             egui::Layout::top_down(egui::Align::LEFT),
             |ui| {
-                ui.label(semibold_text(label, 12.8, TEXT_PRIMARY));
+                ui.add(egui::Label::new(semibold_text(label, 12.8, TEXT_PRIMARY)).wrap());
                 if !hint.is_empty() {
                     ui.add_space(2.0);
-                    ui.label(egui::RichText::new(hint).size(11.2).color(TEXT_MUTED));
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(hint).size(11.2).color(TEXT_MUTED))
+                            .wrap(),
+                    );
                 }
             },
         );
@@ -6911,5 +6967,298 @@ mod tests {
                 .expect("adv_audio_tracks search entry");
             assert_eq!(aud_entry.page, NavPage::BasicAudio);
         }
+    }
+
+    #[test]
+    fn all_pages_modes_and_footer_fit_min_860px_across_all_locales() {
+        let ctx = egui::Context::default();
+        configure_apple_theme(&ctx);
+        let brand_img = egui::ColorImage::new([8, 8], Color32::WHITE);
+        let brand_icon = ctx.load_texture("test_brand", brand_img, egui::TextureOptions::LINEAR);
+
+        let mut cfg = AppConfig::default();
+        cfg.capture_target = CaptureTargetMode::Window;
+        cfg.resolution_preset = ResolutionPreset::Custom;
+        cfg.target_window_title = "VALORANT - Competitive Match (2560x1440 Borderless Fullscreen Window)".to_string();
+        cfg.target_window_exe = "VALORANT-Win64-Shipping".to_string();
+        cfg.audio_track_mode = AudioTrackMode::MixedPlusSeparateThreeTracks;
+        cfg.process_loopback_mode = ProcessLoopbackMode::ExcludeProcess;
+        cfg.process_loopback_target_exe = "Discord".to_string();
+        cfg.mic_dsp_enabled = true;
+        cfg.mic_rnnoise_enabled = true;
+        cfg.play_save_sound = true;
+        cfg.enable_quick_save_hotkey = true;
+        cfg.enable_record_hotkey = true;
+        cfg.enable_bookmark_hotkey = true;
+        cfg.enable_gamepad_hotkey = true;
+        cfg.privacy_auto_pause = true;
+        cfg.app_profiles = vec![
+            AppProfile {
+                enabled: true,
+                name: "Valorant".to_string(),
+                process_exe: "VALORANT-Win64-Shipping.exe".to_string(),
+                resolution_preset: Some(ResolutionPreset::P1080),
+                fps: Some(120),
+                video_bitrate_mbps: Some(40),
+                replay_duration_sec: Some(90),
+                codec: Some(VideoCodec::H264),
+            },
+            AppProfile {
+                enabled: true,
+                name: "Cyberpunk".to_string(),
+                process_exe: "Cyberpunk2077.exe".to_string(),
+                resolution_preset: Some(ResolutionPreset::P1440),
+                fps: Some(60),
+                video_bitrate_mbps: Some(50),
+                replay_duration_sec: Some(120),
+                codec: Some(VideoCodec::Av1),
+            },
+        ];
+        for i in 0..6 {
+            cfg.custom_sounds.push(CustomSoundEntry {
+                id: format!("custom:test_{}", i),
+                name: format!("My Very Long Custom Notification SFX Name Number {}", i),
+                path: format!("C:\\Users\\Test\\Sounds\\custom_notification_sound_file_{}.mp3", i),
+            });
+        }
+        cfg.sound_events.on_save.sound_id = "custom:test_0".to_string();
+        cfg.sound_events.on_pause.enabled = true;
+        cfg.sound_events.on_resume.enabled = true;
+        cfg.sound_events.on_profile_switch.enabled = true;
+
+        let mut saved_cfg = cfg.clone();
+        saved_cfg.fps = 30; // Force unsaved changes state for footer test
+
+        let mut app = SettingsApp {
+            cfg: cfg.clone(),
+            saved_cfg,
+            loaded_font_lang: ResolvedLang::Ja,
+            config_mtime: None,
+            page: NavPage::Overview,
+            search_query: String::new(),
+            focus_search_next: false,
+            highlight_card: None,
+            scroll_to_highlight: false,
+            monitors: vec![MonitorInfo {
+                index: 0,
+                adapter_index: 0,
+                output_index: 0,
+                gdi_name: "\\\\.\\DISPLAY1".to_string(),
+                adapter_name: "AMD Radeon RX 9070 XT (ROG Swift OLED PG27AQDM 2560x1440 240Hz HDR)".to_string(),
+                left: 0,
+                top: 0,
+                right: 2560,
+                bottom: 1440,
+                width: 2560,
+                height: 1440,
+            }],
+            windows: vec![WindowInfo {
+                hwnd: 0x1000,
+                pid: 1234,
+                title: "VALORANT - Competitive Match (2560x1440 Borderless Fullscreen Window)".to_string(),
+                exe_stem: "VALORANT-Win64-Shipping".to_string(),
+                app_name: "VALORANT".to_string(),
+                width: 2560,
+                height: 1440,
+                is_minimized: false,
+            }],
+            render_devices: vec![AudioDeviceInfo {
+                id: "dev1".to_string(),
+                name: "Headphones (2- SteelSeries Arctis Nova Pro Wireless Game DAC)".to_string(),
+            }],
+            capture_devices: vec![AudioDeviceInfo {
+                id: "mic1".to_string(),
+                name: "Microphone (Shure MV7X USB Audio Interface Professional)".to_string(),
+            }],
+            is_portable: false,
+            compat: Some(compat::probe_system_compat(&cfg.output_dir)),
+            brand_icon,
+            total_system_ram_mb: 32768.0,
+            telemetry: None,
+            live: TelemetrySnapshot::default(),
+            daemon_running: true,
+            last_poll: Instant::now(),
+            last_frame_time: Instant::now(),
+            meter_sys_l: MeterSmoothed::default(),
+            meter_sys_r: MeterSmoothed::default(),
+            meter_mic_l: MeterSmoothed::default(),
+            meter_mic_r: MeterSmoothed::default(),
+            recent_clips: vec![RecentClip {
+                path: PathBuf::from("F:\\Video\\Street Fighter 6\\StreetFighter6_2026-12-27_04-22-18_replay.mp4"),
+                app_name: "Street Fighter 6".to_string(),
+                file_name: "StreetFighter6_2026-12-27_04-22-18_replay.mp4".to_string(),
+                size_mb: 245.3,
+                modified_label: "12/27 04:22".to_string(),
+                modified_time: SystemTime::now(),
+                has_chapters: true,
+            }],
+            clips_rx: None,
+            pending_delete_clip: None,
+            last_seen_saved: String::new(),
+            diag_logs: vec!["2026-12-27 [INFO] daemon: ready".to_string()],
+            last_log_refresh: Instant::now(),
+            toast_msg: Some(("Custom sound added (+6) with a very long status message".to_string(), false, Instant::now())),
+            confirm_reset: false,
+            capture_target: HotkeyCaptureTarget::None,
+            capture_armed_at: Instant::now(),
+            capture_latches_flushed: false,
+            hk_conflict: compute_hotkey_conflicts_with_probe(
+                &cfg,
+                &cfg,
+                &TelemetrySnapshot::default(),
+                true,
+                ResolvedLang::Ja,
+                |_| false,
+            ),
+            region_rx: None,
+            discord_job: None,
+            update_check_rx: None,
+            update_dl_rx: None,
+            update_checking: false,
+            update_info: None,
+            update_error: None,
+            update_dl_progress: None,
+            update_dl_verifying: false,
+            update_dl_done_msg: None,
+            native_hwnd: None,
+            applied_exclude_affinity: None,
+            cli_allow_capture: true,
+            custom_sound_exists_cache: std::collections::HashMap::new(),
+        };
+        app.cfg.system_audio_device_id = "dev1".to_string();
+        app.cfg.mic_audio_device_id = "mic1".to_string();
+
+        const WIN_W: f32 = 860.0;
+        const WIN_H: f32 = 580.0;
+        let pages = [
+            NavPage::Overview,
+            NavPage::BasicCapture,
+            NavPage::BasicAudio,
+            NavPage::BasicOverlaySave,
+            NavPage::AdvEncode,
+            NavPage::AdvPrivacyBehavior,
+            NavPage::AdvDiagnostics,
+        ];
+
+        let mut failures: Vec<String> = Vec::new();
+        for (lang_enum, resolved) in [
+            (Language::Ja, ResolvedLang::Ja),
+            (Language::En, ResolvedLang::En),
+            (Language::ZhCn, ResolvedLang::ZhCn),
+            (Language::Ko, ResolvedLang::Ko),
+        ] {
+            app.cfg.language = lang_enum;
+            app.loaded_font_lang = resolved;
+            install_fonts_for_lang(&ctx, resolved);
+
+            for &page in &pages {
+                let capture_modes: &[CaptureTargetMode] = if page == NavPage::BasicCapture {
+                    &[
+                        CaptureTargetMode::Monitor,
+                        CaptureTargetMode::Window,
+                        CaptureTargetMode::Region,
+                    ]
+                } else {
+                    &[CaptureTargetMode::Window]
+                };
+                for &cap_mode in capture_modes {
+                    app.cfg.capture_target = cap_mode;
+                    app.confirm_reset = page == NavPage::AdvDiagnostics;
+                    app.page = page;
+                    let mut raw = egui::RawInput::default();
+                    raw.screen_rect =
+                        Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(WIN_W, WIN_H)));
+                    let mut content_max_x = 0.0f32;
+                    let mut footer_max_x = 0.0f32;
+
+                    let _ = ctx.run(raw, |ctx| {
+                        egui::SidePanel::left("test_sidebar")
+                            .exact_width(240.0)
+                            .resizable(false)
+                            .frame(
+                                egui::Frame::none()
+                                    .fill(BG_SIDEBAR)
+                                    .inner_margin(Margin::symmetric(14.0, 14.0)),
+                            )
+                            .show(ctx, |ui| {
+                                app.draw_sidebar(ui);
+                            });
+
+                        egui::TopBottomPanel::bottom("test_footer")
+                            .exact_height(56.0)
+                            .frame(
+                                egui::Frame::none()
+                                    .fill(BG_SIDEBAR)
+                                    .inner_margin(Margin::symmetric(22.0, 10.0)),
+                            )
+                            .show(ctx, |ui| {
+                                app.draw_footer(ui);
+                                footer_max_x = ui.min_rect().right();
+                            });
+
+                        egui::CentralPanel::default()
+                            .frame(
+                                egui::Frame::none()
+                                    .fill(BG_CANVAS)
+                                    .inner_margin(Margin::symmetric(26.0, 20.0)),
+                            )
+                            .show(ctx, |ui| {
+                                let scroll_out = egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let r = ui
+                                            .scope(|ui| match app.page {
+                                                NavPage::Overview => app.draw_overview_bento(ui),
+                                                NavPage::BasicCapture => {
+                                                    app.draw_basic_capture(ui)
+                                                }
+                                                NavPage::BasicAudio => app.draw_basic_audio(ui),
+                                                NavPage::BasicOverlaySave => {
+                                                    app.draw_basic_overlay_save(ui)
+                                                }
+                                                NavPage::AdvEncode => app.draw_adv_encode(ui),
+                                                NavPage::AdvPrivacyBehavior => {
+                                                    app.draw_adv_privacy_behavior(ui)
+                                                }
+                                                NavPage::AdvDiagnostics => {
+                                                    app.draw_adv_diagnostics(ui)
+                                                }
+                                            })
+                                            .response
+                                            .rect;
+                                        content_max_x = r.right();
+                                    });
+                                let _ = scroll_out;
+                            });
+                    });
+
+                    // Central panel right edge is WIN_W - 26.0 (margin) = 834.0
+                    if content_max_x > WIN_W - 20.0 {
+                        failures.push(format!(
+                            "{:?} / {:?} ({:?}): content overflowed right={:.1} (max allowed {:.1})",
+                            resolved,
+                            page,
+                            cap_mode,
+                            content_max_x,
+                            WIN_W - 20.0
+                        ));
+                    }
+                    if footer_max_x > WIN_W - 18.0 {
+                        failures.push(format!(
+                            "{:?} / {:?} footer: overflowed right={:.1} (max allowed {:.1})",
+                            resolved,
+                            page,
+                            footer_max_x,
+                            WIN_W - 18.0
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "860px layout overflows detected:\n{}",
+            failures.join("\n")
+        );
     }
 }

@@ -91,6 +91,15 @@ pub fn make_unique_custom_sound_id(existing: &[CustomSoundEntry]) -> String {
     }
 }
 
+pub fn resolve_custom_sound_path(raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        crate::config::config_dir().join(p)
+    }
+}
+
 /// Self-contained snapshot of everything needed to fire a notification sound outside any lock/RefCell.
 #[derive(Debug, Clone)]
 pub struct SoundPlaybackSnapshot {
@@ -109,7 +118,7 @@ impl SoundPlaybackSnapshot {
             .custom_sounds
             .iter()
             .find(|c| c.id == trig.sound_id)
-            .map(|c| PathBuf::from(&c.path));
+            .map(|c| resolve_custom_sound_path(&c.path));
         Self {
             master_enabled: cfg.play_save_sound,
             event_enabled: trig.enabled,
@@ -237,20 +246,25 @@ pub fn preview_sound(
     let Some(entry) = custom_sounds.iter().find(|c| c.id == sound_id) else {
         return Err("Sound not found".to_string());
     };
-    let path = PathBuf::from(&entry.path);
+    let path = resolve_custom_sound_path(&entry.path);
     let pcm = load_or_decode_custom_pcm(&path)?;
     play_scaled_pcm(&pcm, vol, gen);
     Ok(())
 }
 
-/// Preview a custom sound file directly by path.
+/// Preview a custom sound file directly by raw config path (resolves portable relative paths too).
 pub fn preview_custom_file(path: &Path, volume: f32) -> Result<(), String> {
     let vol = volume.clamp(0.0, 2.0);
     if vol <= 0.001 {
         return Ok(());
     }
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        crate::config::config_dir().join(path)
+    };
     let gen = PLAYBACK_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    let pcm = load_or_decode_custom_pcm(path)?;
+    let pcm = load_or_decode_custom_pcm(&resolved)?;
     play_scaled_pcm(&pcm, vol, gen);
     Ok(())
 }
@@ -390,6 +404,7 @@ pub fn decode_wav_bytes_to_stereo_48k(bytes: &[u8]) -> Result<Vec<f32>, String> 
     }
 
     let mut pos = 12usize;
+    let mut fmt_found = false;
     let mut format_tag: u16 = 0;
     let mut channels: u16 = 0;
     let mut sample_rate: u32 = 0;
@@ -417,9 +432,15 @@ pub fn decode_wav_bytes_to_stereo_48k(bytes: &[u8]) -> Result<Vec<f32>, String> 
             if format_tag == 0xFFFE && actual_size >= 26 {
                 format_tag = u16::from_le_bytes([c[24], c[25]]);
             }
-        } else if chunk_id == b"data" {
+            fmt_found = true;
+            if data_slice.is_some() {
+                break;
+            }
+        } else if chunk_id == b"data" && data_slice.is_none() {
             data_slice = Some(&bytes[pos..pos + actual_size]);
-            break;
+            if fmt_found {
+                break;
+            }
         }
 
         // RIFF chunks are word-aligned (padded to even size)
@@ -428,16 +449,19 @@ pub fn decode_wav_bytes_to_stereo_48k(bytes: &[u8]) -> Result<Vec<f32>, String> 
     }
 
     let data = data_slice.ok_or_else(|| "WAV missing data chunk".to_string())?;
-    if channels == 0 || sample_rate == 0 || sample_rate > 384_000 {
+    if !fmt_found || channels == 0 || sample_rate == 0 || sample_rate > 384_000 {
         return Err("Invalid WAV format parameters".to_string());
     }
-    let bytes_per_sample = (bits_per_sample as usize) / 8;
-    if bytes_per_sample == 0 || !(format_tag == 1 || format_tag == 3) {
+    if !matches!(
+        (format_tag, bits_per_sample),
+        (1, 8 | 16 | 24 | 32) | (3, 32 | 64)
+    ) {
         return Err(format!(
             "Unsupported WAV encoding (tag={}, bits={})",
             format_tag, bits_per_sample
         ));
     }
+    let bytes_per_sample = (bits_per_sample as usize) / 8;
     let frame_bytes = bytes_per_sample * (channels as usize);
     if frame_bytes == 0 || data.len() < frame_bytes {
         return Err("WAV contains no audio frames".to_string());
@@ -1182,5 +1206,64 @@ mod tests {
         // Unknown/deleted ID falls back safely to default preset name
         let fb = resolve_sound_display_name("custom:deleted_999", &custom, ResolvedLang::En);
         assert!(!fb.is_empty());
+    }
+
+    #[test]
+    fn wav_edge_cases_portable_paths_and_media_foundation_decode() {
+        // 1) WAV with `data` chunk BEFORE `fmt ` chunk (valid RIFF/WAVE)
+        let mut p16 = Vec::new();
+        for i in 0..480 {
+            let v = ((i as f32 * 0.1).sin() * 16000.0) as i16;
+            p16.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut wav_data_first = Vec::new();
+        wav_data_first.extend_from_slice(b"RIFF");
+        wav_data_first.extend_from_slice(&0u32.to_le_bytes());
+        wav_data_first.extend_from_slice(b"WAVE");
+        wav_data_first.extend_from_slice(b"data");
+        wav_data_first.extend_from_slice(&(p16.len() as u32).to_le_bytes());
+        wav_data_first.extend_from_slice(&p16);
+        wav_data_first.extend_from_slice(b"fmt ");
+        wav_data_first.extend_from_slice(&16u32.to_le_bytes());
+        wav_data_first.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav_data_first.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav_data_first.extend_from_slice(&48_000u32.to_le_bytes());
+        wav_data_first.extend_from_slice(&(48_000u32 * 2).to_le_bytes());
+        wav_data_first.extend_from_slice(&2u16.to_le_bytes());
+        wav_data_first.extend_from_slice(&16u16.to_le_bytes());
+        let rl = (wav_data_first.len() - 8) as u32;
+        wav_data_first[4..8].copy_from_slice(&rl.to_le_bytes());
+
+        let r1 = decode_wav_bytes_to_stereo_48k(&wav_data_first)
+            .expect("data-before-fmt WAV must decode");
+        assert_eq!(r1.len(), 480 * 2);
+        assert!(r1.iter().any(|&s| s.abs() > 0.1));
+
+        // 2) Unsupported (format_tag=3, bits=16) and (format_tag=1, bits=12) must return Err
+        let wav_bad_f16 = make_test_wav(3, 1, 48_000, 16, &p16, false);
+        assert!(decode_wav_bytes_to_stereo_48k(&wav_bad_f16).is_err());
+        let wav_bad_p12 = make_test_wav(1, 1, 48_000, 12, &p16, false);
+        assert!(decode_wav_bytes_to_stereo_48k(&wav_bad_p12).is_err());
+
+        // 3) Portable relative custom sound path resolves against config_dir(); absolute stays intact
+        let rel = resolve_custom_sound_path("sounds\\chime.wav");
+        assert_eq!(rel, crate::config::config_dir().join("sounds\\chime.wav"));
+        let abs = resolve_custom_sound_path("C:\\Custom\\chime.mp3");
+        assert_eq!(abs, PathBuf::from("C:\\Custom\\chime.mp3"));
+
+        // 4) Exercise real Windows Media Foundation decoder end-to-end on a temp audio file
+        let tmp_path = std::env::temp_dir().join(format!(
+            "replayrs_mf_decode_test_{}.wav",
+            std::process::id()
+        ));
+        let wav_ok = make_test_wav(1, 1, 24_000, 16, &p16, false);
+        fs::write(&tmp_path, &wav_ok).expect("write temp wav");
+        let mf_res = decode_via_media_foundation_to_stereo_48k(&tmp_path);
+        let _ = fs::remove_file(&tmp_path);
+        let mf_pcm = mf_res.expect("Media Foundation source reader must decode temp audio");
+        assert!(mf_pcm.len() >= 960, "MF decoded PCM too short: {}", mf_pcm.len());
+        assert_eq!(mf_pcm.len() % 2, 0);
+        assert!(mf_pcm.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        assert!(mf_pcm.iter().any(|&s| s.abs() > 0.05));
     }
 }
