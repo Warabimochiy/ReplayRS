@@ -29,13 +29,13 @@
 Frames travel from capture through NV12 conversion and hardware encoding entirely inside GPU memory (VRAM), storing only encoded bitstreams in a chunked slab (`Arc<SlabChunk>`) RAM ring buffer. Because the settings UI runs in an isolated child process, the background daemon runs at **0.214% total CPU** when the UI is closed—**~16× lighter** than AMD Adrenalin's conventional `AMDRSServ` background replay service on the same PC.
 
 <div align="center">
-  <img src="assets/benchmark_en.svg" alt="ReplayRS v2.4.0 vs AMDRSServ Performance Benchmark Chart" width="100%" />
+  <img src="assets/benchmark_en.svg" alt="ReplayRS v2.4.1 vs AMDRSServ Performance Benchmark Chart" width="100%" />
 </div>
 
 > **Testbed (same host)**: Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / Dual DisplayPort (`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` Portrait)  
 > **Identical Capture Profile**: `2560×1440@60fps`, HEVC `30 Mbps`, `360 s` RAM buffer, `192 kbps` audio (AMD `HKCU:\Software\AMD\DVR` sampled live for 31.40 s on `2026-12-27`; ReplayRS 10 s sample + saved clip analysis)
 
-| Metric | Conventional (`AMDRSServ` / Adrenalin) | `ReplayRS v2.4.0` (UI Closed) | `ReplayRS v2.4.0` (UI Visible-Silent) |
+| Metric | Conventional (`AMDRSServ` / Adrenalin) | `ReplayRS v2.4.1` (UI Closed) | `ReplayRS v2.4.1` (UI Visible-Silent) |
 | --- | :---: | :---: | :---: |
 | **Daemon CPU (1-Core Equiv.)** | `37.76–55.6%` (`38.71%` w/ `AMDRSSrcExt`) | **`3.42%`** (~11×–16× lighter) | `5.43%` |
 | **Daemon CPU (Total 16T)** | `2.36–3.5%` | **`0.214%`** | `0.339%` |
@@ -54,13 +54,13 @@ Frames travel from capture through NV12 conversion and hardware encoding entirel
 <sub>\* AMD sample: `unknown_replay_2026.12.27-21.45.mp4` (`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB, `>17.5 ms = 0`, 361 IDR). \*\* ReplayRS clip: `VALORANT_2026-12-26_22-28-14.mp4` (1440p60 HEVC / 180.23 s, `>17.5 ms = 0`). Full 4-process breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).</sub>
 
 <details>
-<summary><strong>Expand version-by-version optimization history (Prototype → v1.0 → v2.0.0 → v2.4.0)</strong></summary>
+<summary><strong>Expand version-by-version optimization history (Prototype → v1.0 → v2.0.0 → v2.4.1)</strong></summary>
 
-| Metric | Previous / Baseline | `ReplayRS v2.4.0` | Improvement |
+| Metric | Previous / Baseline | `ReplayRS v2.4.1` | Improvement |
 | --- | :---: | :---: | :---: |
-| Capture Daemon CPU (Spin-loop → `v1.0` → `v2.4.0`) | `~20%` (1C) → `7.20%` (`0.45%` total) | **`3.42%`** (`0.214%` total) | **`-52.4%` vs. `v1.0`** |
-| Idle Disk Writes (`v1.0` initial → `v2.4.0`) | `5 ops / 5 s` (status file writes) | **`0 ops / 0 B`** | **Zero idle SSD writes** |
-| Dedicated VRAM (`v2.2.0` → `v2.4.0`) | `127.88 MB` (NV12 12–16 / WGC 3) | **`93.89 MB`** (NV12 6–8 / WGC 2) | **`-33.99 MB` (`-26.6%`)** |
+| Capture Daemon CPU (Spin-loop → `v1.0` → `v2.4.1`) | `~20%` (1C) → `7.20%` (`0.45%` total) | **`3.42%`** (`0.214%` total) | **`-52.4%` vs. `v1.0`** |
+| Idle Disk Writes (`v1.0` initial → `v2.4.1`) | `5 ops / 5 s` (status file writes) | **`0 ops / 0 B`** | **Zero idle SSD writes** |
+| Dedicated VRAM (`v2.2.0` → `v2.4.1`) | `127.88 MB` (NV12 12–16 / WGC 3) | **`93.89 MB`** (NV12 6–8 / WGC 2) | **`-33.99 MB` (`-26.6%`)** |
 | 1440p60 HEVC Active / Static VCN | `38.0–38.9%` (constant) | **Active `13.03%` / Static `0.00–1.34%`** | **`-66%` to `-100%`** |
 | 360 s / 1.35 GiB FastStart Save | `4.2–4.7 s` (`IMFSinkWriter` + 2-pass rewrite) | **`402.3 ms` (`3,429.3 MiB/s`)** (1-pass `mp4_fast`) | **~10× faster (instant save)** |
 | MP4 `stts` Entries / AAC PTS Drift | `20,951` entries / `5.625 ms/hr` | **`1` entry (`16.667 ms`) / `0.000 ms/hr`** | **Exact rational PTS + SPSC audio** |
@@ -76,7 +76,7 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete benchmark methodol
 ## Installation & Quick Start
 
 ### 1. Universal Installer (Recommended)
-1. Download and run **`ReplayRS-Setup.exe`** (`~5.74 MiB`) from [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases).
+1. Download and run **`ReplayRS-Setup.exe`** (`~6.4 MiB`) from [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases).
 2. Requires no administrator privileges and automatically installs the native x64 or x86 binary for your OS.
 3. ReplayRS stays unobtrusively in the system tray—**single-click** the tray icon to open Settings.
 
@@ -174,7 +174,7 @@ We explicitly distinguish **live-verified hardware** from **implemented but not 
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ Verified Live | Tested on Windows 11 Pro 26H2 (Build 26300) |
 | **OS** | Windows 10 (1809–22H2) | 🧪 Implemented / Unverified on HW | Build checks & API fallbacks implemented; physical Win10 host untested |
-| **Arch** | x64 (`x86_64`) & x86 (`i686`) | ✅ Verified Live | CI (zero `VCRUNTIME140` gate + headless WARP/CPU-MFT E2E + Linux Miri core check) + **83/83** workspace tests (`76` root + `7` `replayrs-core`) on both targets; x64 live HW + `ffmpeg` **13/13** E2E verified (incl. Win11 24H2+ Process Loopback, 3-track MP4, RNNoise, GPU VP Discord 10 MiB, Hybrid repair, lossless trim & chapters) |
+| **Arch** | x64 (`x86_64`) & x86 (`i686`) | ✅ Verified Live | CI (zero `VCRUNTIME140` gate + headless WARP/CPU-MFT E2E + Linux Miri core check) + **84/84** workspace tests (`77` root + `7` `replayrs-core`) on both targets; x64 live HW + `ffmpeg` **13/13** E2E verified (incl. Win11 24H2+ Process Loopback, 3-track MP4, mono-fast RNNoise, GPU VP Discord 10 MiB / 64k mono CBR, Hybrid repair, lossless trim & chapters/EDL) |
 | **Arch** | ARM64 (`aarch64`) | ⚠️ Unverified | Runs under Win11 x64 emulation; native ARM64 build untested |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ Verified Live | Verified H.264 / HEVC / AV1 HW capture on Radeon RX 9070 XT (`93.89 MB` VRAM) |
 | **GPU** | NVIDIA (NVENC) | ✅ Tester Verified | Tester verification completed on NVIDIA GeForce RTX 5070 Ti |

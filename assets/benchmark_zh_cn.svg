@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 400" width="860" height="400" role="img" aria-labelledby="title-zh desc-zh">
-  <title id="title-zh">ReplayRS v2.4.0 性能、低显存与即时保存对比</title>
-  <desc id="desc-zh">AMDRSServ（CPU 37.8–55.6% / 显存 1,855 MB / VCN 68.3%）与 ReplayRS v2.4.0（CPU 3.42% / 显存 93.9 MB / VCN 13.0% / 402.3ms 保存 / 零 VCRUNTIME140）同机实测对比。</desc>
+  <title id="title-zh">ReplayRS v2.4.1 性能、低显存与即时保存对比</title>
+  <desc id="desc-zh">AMDRSServ（CPU 37.8–55.6% / 显存 1,855 MB / VCN 68.3%）与 ReplayRS v2.4.1（CPU 3.42% / 显存 93.9 MB / VCN 13.0% / 402.3ms 保存 / 零 VCRUNTIME140）同机实测对比。</desc>
   <defs>
     <linearGradient id="gradRed" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#FF453A" />
@@ -18,7 +18,7 @@
 
   <rect x="0.5" y="0.5" width="859" height="399" rx="16" fill="#131316" stroke="#2A2A31" stroke-width="1" />
 
-  <text x="28" y="40" class="sans" font-size="16" font-weight="700" fill="#F5F5F7">ReplayRS v2.4.0 — 实测性能、低显存与即时保存</text>
+  <text x="28" y="40" class="sans" font-size="16" font-weight="700" fill="#F5F5F7">ReplayRS v2.4.1 — 实测性能、低显存与即时保存</text>
   <text x="28" y="60" class="sans" font-size="11" fill="#A1A1AA">Win 11 26H2 · Ryzen 7 5700X3D · RX 9070 XT · 1440p@60fps HEVC 30 Mbps · 360秒 RAM · 系统声音开启</text>
 
   <rect x="648" y="23" width="184" height="28" rx="14" fill="#10291B" stroke="#30D158" stroke-opacity="0.55" stroke-width="1" />
@@ -39,7 +39,7 @@
   <rect x="46" y="196" width="378" height="12" rx="6" fill="#26262C" />
   <rect x="46" y="196" width="45" height="12" rx="6" fill="#FF9F0A" />
 
-  <text x="46" y="232" class="sans" font-size="11.5" font-weight="600" fill="#F5F5F7">ReplayRS v2.4.0（UI 关闭）</text>
+  <text x="46" y="232" class="sans" font-size="11.5" font-weight="600" fill="#F5F5F7">ReplayRS v2.4.1（UI 关闭）</text>
   <text x="424" y="232" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#30D158">3.42% (1C) / 0.214%</text>
   <rect x="46" y="240" width="378" height="12" rx="6" fill="#26262C" />
   <rect x="46" y="240" width="22" height="12" rx="6" fill="url(#gradGreen)" />
@@ -47,7 +47,7 @@
   <text x="46" y="270" class="sans" font-size="10.5" fill="#71717A">较 AMDRSServ 轻量约 11–16 倍 · UI 关闭 0 MB（AMD 常驻 503 MB）</text>
 
   <rect x="458" y="92" width="374" height="190" rx="12" fill="#1D1D22" stroke="#2A2A31" stroke-width="1" />
-  <text x="476" y="116" class="sans" font-size="12.5" font-weight="600" fill="#F5F5F7">AMDRSServ vs v2.4.0 同配置实测 (2026-12-27)</text>
+  <text x="476" y="116" class="sans" font-size="12.5" font-weight="600" fill="#F5F5F7">AMDRSServ vs v2.4.1 同配置实测 (2026-12-27)</text>
 
   <text x="476" y="144" class="sans" font-size="11.5" fill="#A1A1AA">常驻专用显存（整套 2,365 MB）</text>
   <text x="814" y="144" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#30D158">1,855 → 93.9 MB</text>

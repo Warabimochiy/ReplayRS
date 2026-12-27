@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 400" width="860" height="400" role="img" aria-labelledby="title-en desc-en">
-  <title id="title-en">ReplayRS v2.4.0 Performance, Low VRAM &amp; Instant Save Benchmark</title>
-  <desc id="desc-en">AMDRSServ (CPU 37.8-55.6% 1C / VRAM 1,855 MB / VCN 68.3%) vs ReplayRS v2.4.0 (CPU 3.42% 1C / VRAM 93.9 MB / VCN 13.0% / 1.35 GiB FastStart save in 402.3 ms / zero VCRUNTIME140.dll) measured on the same host.</desc>
+  <title id="title-en">ReplayRS v2.4.1 Performance, Low VRAM &amp; Instant Save Benchmark</title>
+  <desc id="desc-en">AMDRSServ (CPU 37.8-55.6% 1C / VRAM 1,855 MB / VCN 68.3%) vs ReplayRS v2.4.1 (CPU 3.42% 1C / VRAM 93.9 MB / VCN 13.0% / 1.35 GiB FastStart save in 402.3 ms / zero VCRUNTIME140.dll) measured on the same host.</desc>
   <defs>
     <linearGradient id="gradRed" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#FF453A" />
@@ -18,7 +18,7 @@
 
   <rect x="0.5" y="0.5" width="859" height="399" rx="16" fill="#131316" stroke="#2A2A31" stroke-width="1" />
 
-  <text x="28" y="40" class="sans" font-size="16" font-weight="700" fill="#F5F5F7">ReplayRS v2.4.0 — Measured CPU, Low VRAM &amp; Instant Save</text>
+  <text x="28" y="40" class="sans" font-size="16" font-weight="700" fill="#F5F5F7">ReplayRS v2.4.1 — Measured CPU, Low VRAM &amp; Instant Save</text>
   <text x="28" y="60" class="sans" font-size="11" fill="#A1A1AA">Win 11 26H2 · Ryzen 7 5700X3D · RX 9070 XT · 1440p@60fps HEVC 30 Mbps · 360s RAM · System Audio ON</text>
 
   <rect x="646" y="23" width="186" height="28" rx="14" fill="#10291B" stroke="#30D158" stroke-opacity="0.55" stroke-width="1" />
@@ -40,7 +40,7 @@
   <rect x="46" y="196" width="378" height="12" rx="6" fill="#26262C" />
   <rect x="46" y="196" width="45" height="12" rx="6" fill="#FF9F0A" />
 
-  <text x="46" y="232" class="sans" font-size="11.5" font-weight="600" fill="#F5F5F7">ReplayRS v2.4.0 (UI Closed)</text>
+  <text x="46" y="232" class="sans" font-size="11.5" font-weight="600" fill="#F5F5F7">ReplayRS v2.4.1 (UI Closed)</text>
   <text x="424" y="232" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#30D158">3.42% (1C) / 0.214%</text>
   <rect x="46" y="240" width="378" height="12" rx="6" fill="#26262C" />
   <rect x="46" y="240" width="22" height="12" rx="6" fill="url(#gradGreen)" />
@@ -49,7 +49,7 @@
 
   <!-- Right Card: v2.2.0 GPU, Save Latency & Audio Gains -->
   <rect x="458" y="92" width="374" height="190" rx="12" fill="#1D1D22" stroke="#2A2A31" stroke-width="1" />
-  <text x="476" y="116" class="sans" font-size="12.5" font-weight="600" fill="#F5F5F7">AMDRSServ vs v2.4.0 Same-Profile (2026-12-27)</text>
+  <text x="476" y="116" class="sans" font-size="12.5" font-weight="600" fill="#F5F5F7">AMDRSServ vs v2.4.1 Same-Profile (2026-12-27)</text>
 
   <text x="476" y="144" class="sans" font-size="11.5" fill="#A1A1AA">Dedicated VRAM (suite: 2,365 MB)</text>
   <text x="814" y="144" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#30D158">1,855 → 93.9 MB</text>

@@ -1,6 +1,6 @@
 # ReplayRS Architecture & Module Reference
 
-This document details the internal architecture, zero-copy synchronization mechanisms, IPC design, and responsibilities of the Rust workspace (`crates/replayrs-core` + 27 source modules) in `ReplayRS v2.4.0`.
+This document details the internal architecture, zero-copy synchronization mechanisms, IPC design, and responsibilities of the Rust workspace (`crates/replayrs-core` + 27 source modules) in `ReplayRS v2.4.1`.
 
 ---
 

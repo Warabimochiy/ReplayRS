@@ -1934,6 +1934,23 @@ mod hw_e2e_tests {
                 let (dvf, _, _, _, _, _, _) = inspect_mp4(&disc_path)?;
                 assert!(dvf >= 15, "Compressed Discord MP4 must decode cleanly ({} frames)", dvf);
 
+                // 5. Long-clip / retry 64 kbps MONO + CBR Discord transcode path (regression guard
+                //    against Microsoft AAC MFT 0xC00D36B4 rejection of 64 kbps stereo!)
+                let mono_plan = discord_compress::plan_discord_compression(w, h, 30.0, 200.0, true, 10);
+                assert_eq!(mono_plan.audio_bitrate_bps, 64_000);
+                assert_eq!(mono_plan.audio_channels, 1);
+                let disc_mono_path = out_dir.join("headless_discord_64k_mono_cbr.mp4");
+                let mono_bytes = discord_compress::transcode_with_plan_for_test(
+                    &snap_path,
+                    &disc_mono_path,
+                    mono_plan,
+                    true,
+                )?;
+                assert!(mono_bytes > 1024, "64k mono CBR output must be non-empty");
+                assert!(muxer::verify_mp4_is_faststart(&disc_mono_path)?);
+                let (mvf, _, _, _, _, _, _) = inspect_mp4(&disc_mono_path)?;
+                assert!(mvf >= 15, "64k mono CBR MP4 must decode cleanly ({} frames)", mvf);
+
                 Ok(())
             })();
 

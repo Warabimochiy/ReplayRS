@@ -29,13 +29,13 @@
 从画面采集、NV12 转换到硬件编码均在 GPU 显存（VRAM）内以零拷贝方式全程完成，仅将编码后的码流保存在分块 Slab（`Arc<SlabChunk>`）内存环形缓冲区中。设置 UI 运行在完全隔离的独立子进程内，关闭 UI 后后台守护进程的总 CPU 占用仅为 **0.214%**（在相同 PC 上较 AMD Adrenalin 的 `AMDRSServ` **轻量约 16 倍**）。
 
 <div align="center">
-  <img src="assets/benchmark_zh_cn.svg" alt="ReplayRS v2.4.0 与 AMDRSServ 性能基准对比图" width="100%" />
+  <img src="assets/benchmark_zh_cn.svg" alt="ReplayRS v2.4.1 与 AMDRSServ 性能基准对比图" width="100%" />
 </div>
 
 > **测试环境（同一台 PC）**：Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / 双 DisplayPort（`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` 竖屏）  
 > **相同录制配置**：`2560×1440@60fps` · HEVC `30 Mbps` · `360 秒` RAM 缓冲 · 音频 `192 kbps`（AMD `HKCU:\Software\AMD\DVR` 于 `2026-12-27` 连续采样 31.40 秒；ReplayRS 10 秒采样＋实录视频解析）
 
-| 指标 | 传统方案 (`AMDRSServ` / Adrenalin) | `ReplayRS v2.4.0`（UI 关闭） | `ReplayRS v2.4.0`（UI 打开·静音） |
+| 指标 | 传统方案 (`AMDRSServ` / Adrenalin) | `ReplayRS v2.4.1`（UI 关闭） | `ReplayRS v2.4.1`（UI 打开·静音） |
 | --- | :---: | :---: | :---: |
 | **常驻守护进程 CPU（单核等效）** | `37.76–55.6%`（含 `AMDRSSrcExt` `38.71%`） | **`3.42%`**（约 11～16 倍轻量） | `5.43%` |
 | **常驻守护进程 CPU（总计 16 线程）** | `2.36–3.5%` | **`0.214%`** | `0.339%` |
@@ -54,13 +54,13 @@
 <sub>\* AMD 样本：`unknown_replay_2026.12.27-21.45.mp4`（`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB，`>17.5 ms = 0`，361 IDR）。\*\* ReplayRS 实录：`VALORANT_2026-12-26_22-28-14.mp4`（1440p60 HEVC / 180.23 s，`>17.5 ms = 0`）。完整 4 进程明细请参阅 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。</sub>
 
 <details>
-<summary><strong>展开各版本优化历程（原型 → v1.0 → v2.0.0 → v2.4.0）</strong></summary>
+<summary><strong>展开各版本优化历程（原型 → v1.0 → v2.0.0 → v2.4.1）</strong></summary>
 
-| 项目 | 传统 / 旧版本 | `ReplayRS v2.4.0` | 提升幅度 |
+| 项目 | 传统 / 旧版本 | `ReplayRS v2.4.1` | 提升幅度 |
 | --- | :---: | :---: | :---: |
-| 采集常驻 CPU（自旋原型 → `v1.0` → `v2.4.0`） | `~20%` (1C) → `7.20%` (`0.45%` 总) | **`3.42%`** (`0.214%` 总) | **较 `v1.0` `-52.4%`** |
-| 空闲时磁盘写入（`v1.0` 初期 → `v2.4.0`） | `5 ops / 5 s`（状态文件写入） | **`0 ops / 0 B`** | **空闲写入完全清零** |
-| 常驻专用显存（`v2.2.0` → `v2.4.0`） | `127.88 MB`（NV12 12–16 / WGC 3） | **`93.89 MB`**（NV12 6–8 / WGC 2） | **`-33.99 MB` (`-26.6%`)** |
+| 采集常驻 CPU（自旋原型 → `v1.0` → `v2.4.1`） | `~20%` (1C) → `7.20%` (`0.45%` 总) | **`3.42%`** (`0.214%` 总) | **较 `v1.0` `-52.4%`** |
+| 空闲时磁盘写入（`v1.0` 初期 → `v2.4.1`） | `5 ops / 5 s`（状态文件写入） | **`0 ops / 0 B`** | **空闲写入完全清零** |
+| 常驻专用显存（`v2.2.0` → `v2.4.1`） | `127.88 MB`（NV12 12–16 / WGC 3） | **`93.89 MB`**（NV12 6–8 / WGC 2） | **`-33.99 MB` (`-26.6%`)** |
 | 1440p60 HEVC 活跃 / 静止 VCN | `38.0–38.9%`（常驻） | **活跃 `13.03%` / 完全静止 `0.00–1.34%`** | **`-66%` ～ `-100%`** |
 | 360 秒 / 1.35 GiB FastStart 保存 | `4.2–4.7 s`（`IMFSinkWriter` + 双遍重写） | **`402.3 ms` (`3,429.3 MiB/s`)**（单遍 `mp4_fast`） | **提速约 10 倍（消除保存延迟）** |
 | MP4 `stts` 条目 / AAC PTS 漂移 | `20,951` 条 / `5.625 ms/hr` | **`1` 条（`16.667 ms`）/ `0.000 ms/hr`** | **有理数网格 PTS + SPSC 音频** |
@@ -76,7 +76,7 @@
 ## 安装与快速上手
 
 ### 1. 通用安装版（推荐）
-1. 前往 [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) 下载并运行 **`ReplayRS-Setup.exe`**（约 `5.74 MiB`）。
+1. 前往 [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) 下载并运行 **`ReplayRS-Setup.exe`**（约 `6.4 MiB`）。
 2. 无需管理员权限，安装程序会根据系统自动部署原生 64 位或 32 位可执行文件。
 3. 启动后静默常驻系统托盘，**左键单击** 托盘图标即可打开设置界面。
 
@@ -174,7 +174,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **操作系统** | Windows 11 (x64) | ✅ 实机已验证 | 已在 Windows 11 Pro 26H2 (Build 26300) 完成全功能与性能采样验证 |
 | **操作系统** | Windows 10 (1809–22H2) | 🧪 已实现 · 实机未验证 | 已实现 Build 检测与 API 回退；尚未在物理 Win10 主机上全面测试 |
-| **架构** | x64 (`x86_64`) & x86 (`i686`) | ✅ 实机已验证 | 双目标 CI（零 `VCRUNTIME140` + 无头 WARP/CPU MFT E2E + Linux Miri 核心验证）与 **83/83** 工作区测试（根包 76 + `replayrs-core` 7）；x64 实机 HW + `ffmpeg` **13/13** E2E 已验证（含 Process Loopback、3 轨 MP4、RNNoise、GPU VP Discord 10MB 压缩、Hybrid 修复、无损剪辑与章节） |
+| **架构** | x64 (`x86_64`) & x86 (`i686`) | ✅ 实机已验证 | 双目标 CI（零 `VCRUNTIME140` + 无头 WARP/CPU MFT E2E + Linux Miri 核心验证）与 **84/84** 工作区测试（根包 77 + `replayrs-core` 7）；x64 实机 HW + `ffmpeg` **13/13** E2E 已验证（含 Process Loopback、3 轨 MP4、单声道加速 RNNoise、GPU VP Discord 10MB / 64k 单声道 CBR、Hybrid 修复、无损剪辑与章节/EDL） |
 | **架构** | ARM64 (`aarch64`) | ⚠️ 未验证 | 可在 Win11 ARM64 上通过 x64 模拟运行；原生 ARM64 构建未测试 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 实机已验证 | 已在 Radeon RX 9070 XT 上验证 H.264 / HEVC / AV1 硬件录制与回放（显存 `93.89 MB`） |
 | **GPU** | NVIDIA (NVENC) | ✅ 测试者已验证 | 已完成 NVIDIA GeForce RTX 5070 Ti 环境实机测试验证 |

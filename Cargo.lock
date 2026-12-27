@@ -2140,7 +2140,7 @@ dependencies = [
 
 [[package]]
 name = "replay_rs"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "chrono",
  "eframe",
@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "replayrs-core"
-version = "2.4.0"
+version = "2.4.1"
 
 [[package]]
 name = "rfd"

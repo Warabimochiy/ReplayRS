@@ -39,11 +39,11 @@ use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
     eAVEncH264VProfile_Main, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
-    CODECAPI_AVEncMPVGOPSize, ICodecAPI, IMF2DBuffer, IMFAttributes, IMFMediaType, IMFSample,
-    IMFSinkWriter, IMFSourceReader, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL, MFMediaType_Audio,
-    MFMediaType_Video, MFNominalRange_16_235, MFShutdown, MFStartup,
-    MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_NV12,
+    CODECAPI_AVEncMPVGOPSize, ICodecAPI, IMF2DBuffer, IMF2DBuffer2, IMFAttributes, IMFMediaType,
+    IMFSample, IMFSinkWriter, IMFSourceReader, MF2DBuffer_LockFlags_Read, MFCreateAttributes,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+    MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
+    MFShutdown, MFStartup, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_NV12,
     MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransferMatrix_BT709,
     MFAudioFormat_AAC, MFAudioFormat_PCM, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
     MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
@@ -68,6 +68,9 @@ pub struct DiscordCompressPlan {
     pub out_fps: u32,
     pub video_bitrate_bps: u32,
     pub audio_bitrate_bps: u32,
+    /// AAC channel count matching Microsoft AAC MFT's supported bitrate table:
+    /// `2` (stereo) for 96/128/160/192 kbps; `1` (mono) for 64 kbps (64k stereo fails `0xC00D36B4`!).
+    pub audio_channels: u16,
 }
 
 #[derive(Debug, Clone)]
@@ -99,19 +102,22 @@ pub fn plan_discord_compression(
     let safe_dur = duration_sec.max(0.5);
     let total_bps = ((budget_bytes as f64 * 8.0) / safe_dur).floor() as u64;
 
-    let audio_bitrate_bps = if !has_audio {
-        0
+    // Microsoft's Windows AAC Encoder MFT supports 96/128/160/192 kbps for 48 kHz stereo (2ch)
+    // and 48/64/96/128/160/192 kbps for 48 kHz mono (1ch). Requesting 64 kbps stereo fails with
+    // MF_E_INVALIDMEDIATYPE (0xC00D36B4), so low-budget long clips cleanly switch to 64 kbps mono!
+    let (audio_bitrate_bps, audio_channels) = if !has_audio {
+        (0, 0)
     } else if total_bps >= 1_200_000 {
-        128_000
+        (128_000, AUDIO_CHANNELS)
     } else if total_bps >= 550_000 {
-        96_000
+        (96_000, AUDIO_CHANNELS)
     } else {
-        64_000
+        (64_000, 1)
     };
 
     let video_bitrate_bps = total_bps
         .saturating_sub(audio_bitrate_bps as u64)
-        .clamp(160_000, 18_000_000) as u32;
+        .clamp(64_000, 18_000_000) as u32;
 
     let clean_src_fps = if src_fps.is_finite() && src_fps >= 10.0 {
         src_fps.min(120.0)
@@ -120,6 +126,8 @@ pub fn plan_discord_compression(
     };
     let out_fps = if clean_src_fps > 45.0 && video_bitrate_bps >= 2_400_000 {
         60
+    } else if video_bitrate_bps < 220_000 {
+        clean_src_fps.round().clamp(15.0, 20.0) as u32
     } else if clean_src_fps > 26.0 {
         30
     } else {
@@ -139,8 +147,10 @@ pub fn plan_discord_compression(
         540
     } else if video_bitrate_bps >= 320_000 {
         480
-    } else {
+    } else if video_bitrate_bps >= 180_000 {
         360
+    } else {
+        240
     };
 
     let sw = src_width.max(64);
@@ -162,6 +172,7 @@ pub fn plan_discord_compression(
         out_fps,
         video_bitrate_bps,
         audio_bitrate_bps,
+        audio_channels,
     }
 }
 
@@ -183,6 +194,50 @@ pub fn make_discord_output_path(src_path: &Path, target_mib: u32) -> PathBuf {
         }
     }
     dst
+}
+
+#[cfg(test)]
+pub fn transcode_with_plan_for_test(
+    src_path: &Path,
+    dst_path: &Path,
+    plan: DiscordCompressPlan,
+    force_cbr: bool,
+) -> Result<u64, String> {
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let mf_ok = MFStartup(MF_VERSION, 0).is_ok();
+        if !mf_ok {
+            if com_ok {
+                CoUninitialize();
+            }
+            return Err("MFStartup failed".to_string());
+        }
+        let res = (|| -> Result<u64, String> {
+            let probe = probe_source_media(src_path)?;
+            transcode_once(
+                src_path,
+                dst_path,
+                probe.width,
+                probe.height,
+                probe.has_audio,
+                probe.duration_sec.max(1.0),
+                plan,
+                force_cbr,
+                false,
+                None,
+                |_| {},
+            )?;
+            let _ = apply_mp4_faststart_safe(dst_path);
+            Ok(fs::metadata(dst_path)
+                .map_err(|e| format!("stat: {e}"))?
+                .len())
+        })();
+        let _ = MFShutdown();
+        if com_ok {
+            CoUninitialize();
+        }
+        res
+    }
 }
 
 /// Compress `src_path` to fit cleanly inside `target_mib` MiB (e.g. 10 or 20 MiB) for Discord.
@@ -224,8 +279,24 @@ where
 
         let result = (|| -> Result<DiscordCompressReport, String> {
             let probe = probe_source_media(src_path)?;
-            let src_w = probe.width.max(summary.as_ref().map(|s| s.width).unwrap_or(1280));
-            let src_h = probe.height.max(summary.as_ref().map(|s| s.height).unwrap_or(720));
+            // Prefer MP4 display dimensions (capped by decoded frame size) so 1080p clips whose
+            // SPS reports macroblock-aligned 1088px crop cleanly, while smaller clips (e.g. 640x360)
+            // never get inflated when summary metadata is unavailable.
+            let (src_w, src_h) = match summary.as_ref().filter(|s| s.width >= 2 && s.height >= 2) {
+                Some(s) => (
+                    if probe.width >= 2 {
+                        s.width.min(probe.width)
+                    } else {
+                        s.width
+                    },
+                    if probe.height >= 2 {
+                        s.height.min(probe.height)
+                    } else {
+                        s.height
+                    },
+                ),
+                None => (probe.width.max(2), probe.height.max(2)),
+            };
             let eff_dur = if probe.duration_sec > 0.05 {
                 probe.duration_sec
             } else {
@@ -300,7 +371,7 @@ where
                     .map_err(|e| format!("stat compressed mp4: {}", e))?
                     .len();
 
-                if out_bytes <= plan.target_limit_bytes || attempt == 1 {
+                if out_bytes <= plan.target_limit_bytes {
                     on_progress(1.0);
                     return Ok(DiscordCompressReport {
                         output_path: dst_path.to_path_buf(),
@@ -312,13 +383,22 @@ where
                         retried_for_size: retried,
                     });
                 }
+                if attempt == 1 {
+                    return Err(format!(
+                        "Compressed clip ({:.2} MiB) still exceeds {} MiB Discord limit (trim clip shorter first)",
+                        out_bytes as f64 / (1024.0 * 1024.0),
+                        target_mib
+                    ));
+                }
 
                 // VBR overshoot above hard MiB ceiling: recalculate tighter CBR bitrate and retry once
+                // (dropping audio to 64 kbps MONO — supported by Windows AAC MFT, unlike 64k stereo!)
                 retried = true;
                 let ratio = (plan.budget_bytes as f64 / out_bytes.max(1) as f64) * 0.90;
-                plan.video_bitrate_bps = ((plan.video_bitrate_bps as f64 * ratio) as u32).max(120_000);
+                plan.video_bitrate_bps = ((plan.video_bitrate_bps as f64 * ratio) as u32).max(48_000);
                 if plan.audio_bitrate_bps > 64_000 {
                     plan.audio_bitrate_bps = 64_000;
+                    plan.audio_channels = 1;
                 }
                 let _ = fs::remove_file(dst_path);
             }
@@ -581,23 +661,25 @@ impl D3d11Nv12Scaler {
             .map_err(|e| format!("Map in_staging: {e}"))?;
         let in_pitch = mapped_in.RowPitch as usize;
         let in_ptr = mapped_in.pData as *mut u8;
-        if !in_ptr.is_null() && in_pitch >= sw {
-            for y in 0..sh {
-                std::ptr::copy_nonoverlapping(
-                    src.as_ptr().add(y * src_stride),
-                    in_ptr.add(y * in_pitch),
-                    sw,
-                );
-            }
-            let src_uv = src.as_ptr().add(src_stride * sh);
-            let dst_uv = in_ptr.add(in_pitch * sh);
-            for y in 0..(sh / 2) {
-                std::ptr::copy_nonoverlapping(
-                    src_uv.add(y * src_stride),
-                    dst_uv.add(y * in_pitch),
-                    sw,
-                );
-            }
+        if in_ptr.is_null() || in_pitch < sw {
+            self.ctx.Unmap(&self.in_staging, 0);
+            return Err("Map in_staging returned invalid pointer/pitch".to_string());
+        }
+        for y in 0..sh {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr().add(y * src_stride),
+                in_ptr.add(y * in_pitch),
+                sw,
+            );
+        }
+        let src_uv = src.as_ptr().add(src_stride * sh);
+        let dst_uv = in_ptr.add(in_pitch * sh);
+        for y in 0..(sh / 2) {
+            std::ptr::copy_nonoverlapping(
+                src_uv.add(y * src_stride),
+                dst_uv.add(y * in_pitch),
+                sw,
+            );
         }
         self.ctx.Unmap(&self.in_staging, 0);
 
@@ -625,23 +707,25 @@ impl D3d11Nv12Scaler {
             .map_err(|e| format!("Map out_staging: {e}"))?;
         let out_pitch = mapped_out.RowPitch as usize;
         let out_ptr = mapped_out.pData as *const u8;
-        if !out_ptr.is_null() && out_pitch >= dw {
-            for y in 0..dh {
-                std::ptr::copy_nonoverlapping(
-                    out_ptr.add(y * out_pitch),
-                    dst.as_mut_ptr().add(y * dw),
-                    dw,
-                );
-            }
-            let src_uv = out_ptr.add(out_pitch * dh);
-            let dst_uv = dst.as_mut_ptr().add(dw * dh);
-            for y in 0..(dh / 2) {
-                std::ptr::copy_nonoverlapping(
-                    src_uv.add(y * out_pitch),
-                    dst_uv.add(y * dw),
-                    dw,
-                );
-            }
+        if out_ptr.is_null() || out_pitch < dw {
+            self.ctx.Unmap(&self.out_staging, 0);
+            return Err("Map out_staging returned invalid pointer/pitch".to_string());
+        }
+        for y in 0..dh {
+            std::ptr::copy_nonoverlapping(
+                out_ptr.add(y * out_pitch),
+                dst.as_mut_ptr().add(y * dw),
+                dw,
+            );
+        }
+        let src_uv = out_ptr.add(out_pitch * dh);
+        let dst_uv = dst.as_mut_ptr().add(dw * dh);
+        for y in 0..(dh / 2) {
+            std::ptr::copy_nonoverlapping(
+                src_uv.add(y * out_pitch),
+                dst_uv.add(y * dw),
+                dw,
+            );
         }
         self.ctx.Unmap(&self.out_staging, 0);
         Ok(())
@@ -694,32 +778,44 @@ where
     let mut vis_w = src_w.min(dec_w).max(2);
     let mut vis_h = src_h.min(dec_h).max(2);
 
-    // Configure audio stream -> 48kHz stereo 16-bit PCM (if audio exists & planned)
-    let encode_audio = has_audio && plan.audio_bitrate_bps > 0;
+    // Configure audio stream -> 48kHz 16-bit PCM matching planned channel count (1ch mono for 64k,
+    // 2ch stereo for 96k/128k). If the source decoder declines 1ch directly, decode 2ch PCM and
+    // fold stereo -> mono cleanly in Rust before feeding the AAC MFT!
+    let target_a_ch = plan.audio_channels.clamp(1, AUDIO_CHANNELS) as u32;
+    let encode_audio = has_audio && plan.audio_bitrate_bps > 0 && plan.audio_channels > 0;
+    let mut downmix_stereo_to_mono = false;
     let audio_stream_sel = if encode_audio {
-        let a_dec_type: IMFMediaType = MFCreateMediaType().map_err(|e| format!("{e}"))?;
-        a_dec_type
-            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
-            .map_err(|e| format!("{e}"))?;
-        a_dec_type
-            .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)
-            .map_err(|e| format!("{e}"))?;
-        a_dec_type
-            .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
-            .map_err(|e| format!("{e}"))?;
-        a_dec_type
-            .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)
-            .map_err(|e| format!("{e}"))?;
-        a_dec_type
-            .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AUDIO_CHANNELS as u32)
-            .map_err(|e| format!("{e}"))?;
-        reader
-            .SetCurrentMediaType(
-                MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
-                None,
-                &a_dec_type,
-            )
-            .is_ok()
+        let try_set_audio_ch = |ch: u32| -> bool {
+            let Ok(a_dec_type) = MFCreateMediaType() else {
+                return false;
+            };
+            a_dec_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+                .is_ok()
+                && a_dec_type
+                    .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)
+                    .is_ok()
+                && a_dec_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).is_ok()
+                && a_dec_type
+                    .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)
+                    .is_ok()
+                && a_dec_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, ch).is_ok()
+                && reader
+                    .SetCurrentMediaType(
+                        MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
+                        None,
+                        &a_dec_type,
+                    )
+                    .is_ok()
+        };
+        if try_set_audio_ch(target_a_ch) {
+            true
+        } else if target_a_ch == 1 && try_set_audio_ch(AUDIO_CHANNELS as u32) {
+            downmix_stereo_to_mono = true;
+            true
+        } else {
+            false
+        }
     } else {
         false
     };
@@ -840,7 +936,7 @@ where
         );
     }
 
-    // Audio stream (AAC output <- 48kHz stereo PCM input)
+    // Audio stream (AAC output <- 48kHz 1ch/2ch PCM input)
     let a_stream_idx = if audio_stream_sel {
         let a_out: IMFMediaType = MFCreateMediaType().map_err(|e| format!("{e}"))?;
         a_out
@@ -856,7 +952,7 @@ where
             .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)
             .map_err(|e| format!("{e}"))?;
         a_out
-            .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AUDIO_CHANNELS as u32)
+            .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, target_a_ch)
             .map_err(|e| format!("{e}"))?;
         a_out
             .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, plan.audio_bitrate_bps / 8)
@@ -881,13 +977,13 @@ where
             .map_err(|e| format!("{e}"))?;
         a_in.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)
             .map_err(|e| format!("{e}"))?;
-        a_in.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, AUDIO_CHANNELS as u32)
+        a_in.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, target_a_ch)
             .map_err(|e| format!("{e}"))?;
-        a_in.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, (AUDIO_CHANNELS * 2) as u32)
+        a_in.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, target_a_ch * 2)
             .map_err(|e| format!("{e}"))?;
         a_in.SetUINT32(
             &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-            AUDIO_SAMPLE_RATE * (AUDIO_CHANNELS as u32) * 2,
+            AUDIO_SAMPLE_RATE * target_a_ch * 2,
         )
         .map_err(|e| format!("{e}"))?;
 
@@ -1039,9 +1135,16 @@ where
             on_progress((ts.max(0) as f64 / dur_100ns_total) as f32);
         } else if let Some(a_idx) = a_stream_idx {
             next_a_ts = ts;
-            writer
-                .WriteSample(a_idx, &sample)
-                .map_err(|e| format!("WriteSample(audio): {}", e))?;
+            if downmix_stereo_to_mono {
+                let mono_sample = fold_stereo_pcm_sample_to_mono(&sample, ts)?;
+                writer
+                    .WriteSample(a_idx, &mono_sample)
+                    .map_err(|e| format!("WriteSample(audio mono): {}", e))?;
+            } else {
+                writer
+                    .WriteSample(a_idx, &sample)
+                    .map_err(|e| format!("WriteSample(audio): {}", e))?;
+            }
             wrote_any_audio = true;
         }
     }
@@ -1102,7 +1205,49 @@ unsafe fn scale_nv12_sample(
         );
     };
 
-    if let Ok(buf2d) = mb.cast::<IMF2DBuffer>() {
+    if let Ok(buf2d2) = mb.cast::<IMF2DBuffer2>() {
+        let mut scan0 = std::ptr::null_mut();
+        let mut pitch = 0i32;
+        let mut buf_start = std::ptr::null_mut();
+        let mut buf_len = 0u32;
+        buf2d2
+            .Lock2DSize(
+                MF2DBuffer_LockFlags_Read,
+                &mut scan0,
+                &mut pitch,
+                &mut buf_start,
+                &mut buf_len,
+            )
+            .map_err(|e| format!("Lock2DSize: {}", e))?;
+        let stride_ok = !scan0.is_null()
+            && !buf_start.is_null()
+            && pitch > 0
+            && (pitch as usize) >= dec_w as usize
+            && (scan0 as usize) >= (buf_start as usize);
+        if stride_ok {
+            let stride = pitch as usize;
+            let total_needed = stride * (dec_h as usize) * 3 / 2;
+            let avail_from_scan0 =
+                (buf_len as usize).saturating_sub((scan0 as usize) - (buf_start as usize));
+            if total_needed <= avail_from_scan0 {
+                let slice = std::slice::from_raw_parts(scan0, total_needed);
+                do_scale(slice, stride, dst_buf);
+                let _ = buf2d2.Unlock2D();
+                return make_nv12_sample(dst_buf, ts_100ns, dur_100ns);
+            }
+        }
+        let _ = buf2d2.Unlock2D();
+        let tight_len = (dec_w as usize) * (dec_h as usize) * 3 / 2;
+        if contig_scratch.len() < tight_len {
+            contig_scratch.resize(tight_len, 0);
+        }
+        if buf2d2
+            .ContiguousCopyTo(&mut contig_scratch[..tight_len])
+            .is_ok()
+        {
+            do_scale(&contig_scratch[..tight_len], dec_w as usize, dst_buf);
+        }
+    } else if let Ok(buf2d) = mb.cast::<IMF2DBuffer>() {
         let mut scan0 = std::ptr::null_mut();
         let mut pitch = 0i32;
         buf2d
@@ -1197,6 +1342,48 @@ unsafe fn repack_nv12_if_padded(
         }
     }
     Ok(src_sample.clone())
+}
+
+/// Downmix a 16-bit stereo interleaved PCM `IMFSample` to 16-bit mono PCM for 64 kbps mono AAC.
+unsafe fn fold_stereo_pcm_sample_to_mono(
+    src_sample: &IMFSample,
+    ts_100ns: i64,
+) -> Result<IMFSample, String> {
+    let mb = src_sample
+        .ConvertToContiguousBuffer()
+        .map_err(|e| format!("PCM ConvertToContiguousBuffer: {}", e))?;
+    let mut ptr = std::ptr::null_mut();
+    let mut cur_len = 0u32;
+    mb.Lock(&mut ptr, None, Some(&mut cur_len))
+        .map_err(|e| format!("PCM Lock: {}", e))?;
+    let frames = (cur_len as usize) / 4;
+    let out_bytes = (frames * 2) as u32;
+    let out_buf = MFCreateMemoryBuffer(out_bytes.max(2))
+        .map_err(|e| format!("MFCreateMemoryBuffer(mono PCM): {}", e))?;
+    let mut out_ptr = std::ptr::null_mut();
+    if out_buf.Lock(&mut out_ptr, None, None).is_ok() {
+        if !ptr.is_null() && !out_ptr.is_null() && frames > 0 {
+            let src_i16 = std::slice::from_raw_parts(ptr as *const i16, frames * 2);
+            let dst_i16 = std::slice::from_raw_parts_mut(out_ptr as *mut i16, frames);
+            for i in 0..frames {
+                let avg = (src_i16[i * 2] as i32 + src_i16[i * 2 + 1] as i32) >> 1;
+                dst_i16[i] = avg.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            }
+        }
+        let _ = out_buf.Unlock();
+    }
+    let _ = mb.Unlock();
+    let _ = out_buf.SetCurrentLength(out_bytes);
+
+    let sample = MFCreateSample().map_err(|e| format!("MFCreateSample(mono PCM): {}", e))?;
+    sample
+        .AddBuffer(&out_buf)
+        .map_err(|e| format!("AddBuffer(mono PCM): {}", e))?;
+    let _ = sample.SetSampleTime(ts_100ns);
+    if let Ok(dur) = src_sample.GetSampleDuration() {
+        let _ = sample.SetSampleDuration(dur);
+    }
+    Ok(sample)
 }
 
 unsafe fn make_nv12_sample(
@@ -1350,16 +1537,25 @@ mod tests {
         assert_eq!(p60.out_fps, 30);
         assert!(p60.video_bitrate_bps > 1_100_000 && p60.video_bitrate_bps < 1_300_000);
 
-        // 180s 1080p60 clip into 10 MiB (~447 kbps budget) -> 480p30 with 64k audio
+        // 180s 1080p60 clip into 10 MiB (~447 kbps budget) -> 480p30 with 64k MONO audio (Windows AAC MFT safe!)
         let p180 = plan_discord_compression(1920, 1080, 60.0, 180.0, true, 10);
         assert_eq!(p180.out_height, 480);
         assert_eq!(p180.out_width % 2, 0);
         assert_eq!(p180.out_fps, 30);
         assert_eq!(p180.audio_bitrate_bps, 64_000);
+        assert_eq!(p180.audio_channels, 1, "64 kbps must use mono (1ch) for Windows AAC MFT!");
 
-        // 60s 1440p60 clip into 20 MiB (~2.68 Mbps budget) -> 1080p30 or 720p60
+        // 400s (~6.7m) clip into 10 MiB (~201 kbps budget) -> drops cleanly to 240p/15-20fps with 64k mono
+        let p400 = plan_discord_compression(1920, 1080, 60.0, 400.0, true, 10);
+        assert_eq!(p400.audio_bitrate_bps, 64_000);
+        assert_eq!(p400.audio_channels, 1);
+        assert!(p400.out_fps <= 20);
+        assert!(p400.video_bitrate_bps < 160_000);
+
+        // 60s 1440p60 clip into 20 MiB (~2.68 Mbps budget) -> 1080p30 or 720p60 with 128k stereo
         let p60_20 = plan_discord_compression(2560, 1440, 60.0, 60.0, true, 20);
         assert_eq!(p60_20.target_limit_bytes, 20 * 1024 * 1024);
+        assert_eq!(p60_20.audio_channels, 2);
         assert!(p60_20.video_bitrate_bps > 2_400_000);
 
         // Never upscales a 720p source
@@ -1393,6 +1589,75 @@ mod tests {
         let dst_uv = &dst[dw * dh..];
         for pair in dst_uv.chunks_exact(2) {
             assert_eq!(pair, &[90, 170]);
+        }
+    }
+
+    #[test]
+    fn windows_aac_mft_accepts_all_planned_discord_audio_profiles_including_64k_mono() {
+        unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let mf_ok = MFStartup(MF_VERSION, 0).is_ok();
+            assert!(mf_ok);
+            let tmp = std::env::temp_dir().join(format!(
+                "replayrs_aac_profiles_{}.mp4",
+                std::process::id()
+            ));
+            for dur in [15.0, 90.0, 180.0, 400.0] {
+                let plan = plan_discord_compression(1920, 1080, 60.0, dur, true, 10);
+                let ch = plan.audio_channels as u32;
+                let br = plan.audio_bitrate_bps;
+                let _ = fs::remove_file(&tmp);
+                let mut attrs: Option<IMFAttributes> = None;
+                MFCreateAttributes(&mut attrs, 2).expect("MFCreateAttributes");
+                let attrs = attrs.unwrap();
+                let _ = attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4);
+                let wide: Vec<u16> = tmp
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let writer =
+                    MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None, &attrs).expect("writer");
+                let a_out: IMFMediaType = MFCreateMediaType().unwrap();
+                a_out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).unwrap();
+                a_out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC).unwrap();
+                a_out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).unwrap();
+                a_out
+                    .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)
+                    .unwrap();
+                a_out.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, ch).unwrap();
+                a_out
+                    .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, br / 8)
+                    .unwrap();
+                a_out.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0).unwrap();
+                a_out
+                    .SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)
+                    .unwrap();
+                let idx = writer
+                    .AddStream(&a_out)
+                    .unwrap_or_else(|e| panic!("AddStream(dur={dur}s {br}bps/{ch}ch): {e}"));
+                let a_in: IMFMediaType = MFCreateMediaType().unwrap();
+                a_in.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).unwrap();
+                a_in.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).unwrap();
+                a_in.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).unwrap();
+                a_in.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)
+                    .unwrap();
+                a_in.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, ch).unwrap();
+                a_in.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, ch * 2).unwrap();
+                a_in.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AUDIO_SAMPLE_RATE * ch * 2)
+                    .unwrap();
+                writer
+                    .SetInputMediaType(idx, &a_in, None)
+                    .unwrap_or_else(|e| {
+                        panic!("SetInputMediaType(dur={dur}s {br}bps/{ch}ch): {e}")
+                    });
+                drop(writer);
+                let _ = fs::remove_file(&tmp);
+            }
+            let _ = MFShutdown();
+            if com_ok {
+                CoUninitialize();
+            }
         }
     }
 }

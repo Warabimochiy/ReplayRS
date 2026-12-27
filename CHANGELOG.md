@@ -2,6 +2,35 @@
 
 All notable changes to **ReplayRS** are documented in this file.
 
+## [2.4.1] - 2026-12-27
+
+Post-release audit hardening, fatal bug fixes, and CPU/UI polish release on top of `v2.4.0`.
+
+### Critical Bug Fixes
+- **Discord 10/20 MiB Compressor — Fixed Windows AAC MFT `0xC00D36B4` Crash on Long Clips (`>146 s`) & Overshoot Retry (`src/discord_compress.rs`)**:
+  - Microsoft's built-in Windows AAC Encoder MFT supports `96/128/160/192 kbps` at 48 kHz stereo and rejects `64 kbps` stereo with `MF_E_INVALIDMEDIATYPE (0xC00D36B4)` (which previously crashed every 10 MiB clip longer than ~2m 26s and every CBR overshoot retry).
+  - Updated `DiscordCompressPlan` to switch cleanly to **64 kbps mono (`1 ch`, verified `Ok(())` on Windows AAC MFT)** for low-budget long clips and retries (with automatic Rust stereo-to-mono PCM fold fallback if a decoder rejects 1-ch PCM), lowered the video bitrate floor to `64 kbps` (`48 kbps` on retry) + `15–20 fps / 240p` for very long clips, and made retry return an explicit actionable error if a clip physically cannot fit inside the hard MiB ceiling.
+  - Fixed source dimension resolution so 1080p clips whose SPS reports macroblock-aligned `1088px` crop cleanly to display `1080px` while small clips (`640×360`) without MP4 summary metadata are never inflated to `1280×720`.
+  - Added `IMF2DBuffer2::Lock2DSize` buffer-length bounds checks before NV12 slice reads and explicit `Unmap` + `Err` fallback in `D3d11Nv12Scaler::scale_nv12` on null/invalid `Map()` pitches.
+- **Process Loopback — Eliminated 1 Hz Reconnect Storm on Activation Failure + Pre-24H2 Zero-Packet Silence Guard (`src/audio.rs`)**:
+  - Tracked `failed_pl_pid` when `ActivateAudioInterfaceAsync` or `Initialize()` fails for a target process so fallback to standard system loopback stays completely stable instead of tearing down and reopening WASAPI every 1.0 second.
+  - Switched pre-24H2 OBS #8064 silent session recycling to track `last_non_silent_at: Instant` so recycling triggers cleanly during BOTH `AUDCLNT_BUFFERFLAGS_SILENT` packets AND zero-packet (`GetNextPacketSize() == 0`) idle silence.
+  - Improved multi-process Electron/Chromium root selection (`select_root_process_pid`) to pick the root with the largest matching descendant subtree (preventing attachment to a stray singleton crashpad/updater process over the real Discord/Spotify root).
+  - Replaced mismatched 20 ms-vs-31.25 ms `IncludeProcess` waiting zero-pushes with a clean 500 ms wait leaving the SPSC ring naturally silent (zero drift, 25× fewer wakeups, 2× faster launch pickup).
+- **Multi-Device RawInput Gamepad Isolation & Power State Hardening (`src/tray.rs`)**:
+  - Keyed `GamepadChordTracker` hold state per HID device handle (`chord_held_by_dev: HashMap<usize, bool>`) so a second idle HID gamepad, flight stick, or analog keyboard can never reset hold state while holding a chord on Controller A, and replaced the 256-byte fixed stack report buffer with a reusable `Vec<u8>` up to 4 KiB.
+  - Fixed `PBT_APMRESUME*` to include `auto_paused_for_privacy` alongside `auto_paused_for_lock` so waking onto DC battery from a privacy-paused state latches `auto_paused_for_battery` cleanly.
+  - Added dedicated 4-language localized toast title (`ov_title_profile_changed`) when Per-App Auto Profiles switch instead of reusing `"Capture Target Changed"`.
+- **Settings UI Robustness & Workflow Polish (`src/ui.rs`, `src/mp4_trim.rs`, `src/i18n.rs`)**:
+  - Handled `TryRecvError::Disconnected` and thread-spawn errors on background Discord compression jobs so the UI can never permanently lock out Discord buttons.
+  - Extended the Mic Noise Gate slider to `-80 (Off) .. -18 dBFS` so users can bypass the noise gate while keeping 80 Hz HPF + RNNoise + Compressor/Limiter active.
+  - Added `ui.push_id(idx, ...)` isolation + Codec/Resolution selectors to Per-App Auto Profile rows and wired CMX 3600 **EDL** chapter marker export right next to **Chapters** on Recent Clips.
+
+### Performance & DSP Optimizations
+- **~50% Lower RNNoise CPU on Mono Mics (`src/audio.rs`)**: Added automatic mono detection (`L == R`) in `RnnoiseStereoProcessor` to run a single neural network pass mirrored to both channels (eliminating L/R stereo gain drift on standard mono mics while seamlessly engaging dual-channel mode on true stereo mics).
+- **Subnormal Hygiene (`crates/replayrs-core/src/mic_dsp.rs`)**: Flushed `< 1e-25` denormals in `gate_env` / `comp_env` and sanitized trailing odd-length samples.
+- **Expanded Verification**: `84/84` workspace unit + headless CPU-MFT CI E2E tests (now including 64 kbps mono CBR Discord transcoding and Windows AAC MFT bitrate/channel validation) on BOTH x64 & x86 + `13/13` live RX 9070 XT E2E tests + Linux Miri & Clippy (`-D warnings`).
+
 ## [2.4.0] - 2026-12-27
 
 Next-generation reliability, crash-resilience, long-running memory hygiene, zero-daemon-overhead clip workflow, and Miri/SLSA supply-chain hardening release.

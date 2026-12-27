@@ -270,6 +270,9 @@ pub struct Strings {
     pub prv_profiles_add: &'static str,
     pub ov_btn_chapters: &'static str,
     pub toast_chapters_copied: &'static str,
+    pub ov_btn_edl: &'static str,
+    pub toast_edl_exported: &'static str,
+    pub ov_title_profile_changed: &'static str,
 
     // Capture page
     pub cap_subtitle: &'static str,
@@ -700,6 +703,9 @@ static JA: Strings = Strings {
     prv_profiles_add: "+ プロファイル追加",
     ov_btn_chapters: "チャプター",
     toast_chapters_copied: "YouTube 形式のチャプター一覧をクリップボードへコピーしました",
+    ov_btn_edl: "EDL",
+    toast_edl_exported: "編集ソフト向け EDL チャプターファイルを保存しました",
+    ov_title_profile_changed: "自動プロファイル切替",
 
     cap_subtitle: "録画対象（モニター・ウィンドウ・範囲）、出力解像度、FPS、キャプチャ互換性、リプレイ保持時間を設定します。",
     cap_card_target: "録画対象",
@@ -1120,6 +1126,9 @@ static EN: Strings = Strings {
     prv_profiles_add: "+ Add Profile",
     ov_btn_chapters: "Chapters",
     toast_chapters_copied: "Copied YouTube chapter timestamps to clipboard",
+    ov_btn_edl: "EDL",
+    toast_edl_exported: "Saved EDL chapter markers next to clip",
+    ov_title_profile_changed: "Auto Profile Switched",
 
     cap_subtitle: "Configure capture source (monitor, window, region), output resolution, FPS, capture compatibility, and replay buffer duration.",
     cap_card_target: "Capture Target",
@@ -1540,6 +1549,9 @@ static ZH_CN: Strings = Strings {
     prv_profiles_add: "+ 添加配置",
     ov_btn_chapters: "章节",
     toast_chapters_copied: "已将 YouTube 格式章节时间戳复制到剪贴板",
+    ov_btn_edl: "EDL",
+    toast_edl_exported: "已在视频同目录保存 EDL 章节标记文件",
+    ov_title_profile_changed: "已自动切换配置",
 
     cap_subtitle: "设置采集目标（显示器、窗口、区域）、输出分辨率、帧率、采集兼容模式及回放缓冲时长。",
     cap_card_target: "采集目标",
@@ -1960,6 +1972,9 @@ static KO: Strings = Strings {
     prv_profiles_add: "+ 프로필 추가",
     ov_btn_chapters: "챕터",
     toast_chapters_copied: "YouTube 형식 챕터 타임스탬프를 클립보드에 복사했습니다",
+    ov_btn_edl: "EDL",
+    toast_edl_exported: "클립 폴더에 EDL 챕터 마커 파일을 저장했습니다",
+    ov_title_profile_changed: "자동 프로필 전환",
 
     cap_subtitle: "캡처 대상(모니터·창·영역), 출력 해상도, FPS, 캡처 호환성 및 리플레이 버퍼 길이를 설정합니다.",
     cap_card_target: "캡처 대상",
@@ -2450,6 +2465,9 @@ mod tests {
             assert!(!s.ovs_gamepad_toggle.is_empty());
             assert!(!s.prv_card_profiles.is_empty());
             assert!(!s.ov_btn_chapters.is_empty());
+            assert!(!s.ov_btn_edl.is_empty());
+            assert!(!s.toast_edl_exported.is_empty());
+            assert!(!s.ov_title_profile_changed.is_empty());
             let (font, locale) = lang.directwrite_font_and_locale();
             assert!(!font.is_empty() && !locale.is_empty());
             assert!(!fmt_search_matches(lang, 1).is_empty());

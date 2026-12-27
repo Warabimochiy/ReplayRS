@@ -29,13 +29,13 @@
 キャプチャ〜NV12 変換〜HW エンコードを GPU メモリ（VRAM）上でゼロコピー完結させ、符号化ビットストリームのみをチャンクドスラブ (`Arc<SlabChunk>`) RAM リングバッファに保持。設定 UI は別プロセスへ完全分離しているため、UI 終了時の常駐 CPU は **0.214%**（同一 PC 上の AMD Adrenalin `AMDRSServ` 比で **約 16 倍軽量**）に抑えています。
 
 <div align="center">
-  <img src="assets/benchmark_ja.svg" alt="ReplayRS v2.4.0 vs AMDRSServ パフォーマンス比較チャート" width="100%" />
+  <img src="assets/benchmark_ja.svg" alt="ReplayRS v2.4.1 vs AMDRSServ パフォーマンス比較チャート" width="100%" />
 </div>
 
 > **測定環境（同一 PC）**: Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / Dual DisplayPort (`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` 縦画面)  
 > **録画プロファイル（双方同一設定）**: `2560×1440@60fps`・HEVC `30 Mbps`・`360 秒` RAM バッファ・音声 192 kbps（AMD 側 `HKCU:\Software\AMD\DVR` は `2026-12-27` に 31.40 秒間実測、`ReplayRS` は 10 秒間サンプリング＋実機保存クリップ解析）
 
-| 計測項目 | 従来 (`AMDRSServ` / Adrenalin) | `ReplayRS v2.4.0` (UI クローズ) | `ReplayRS v2.4.0` (UI 表示・無音) |
+| 計測項目 | 従来 (`AMDRSServ` / Adrenalin) | `ReplayRS v2.4.1` (UI クローズ) | `ReplayRS v2.4.1` (UI 表示・無音) |
 | --- | :---: | :---: | :---: |
 | **常駐デーモン CPU（1 コア換算）** | `37.76–55.6%`（`AMDRSSrcExt` 込 `38.71%`） | **`3.42%`**（約 11〜16 倍軽量） | `5.43%` |
 | **常駐デーモン CPU（全 16 スレッド）** | `2.36–3.5%` | **`0.214%`** | `0.339%` |
@@ -54,13 +54,13 @@
 <sub>\* AMD サンプル: `unknown_replay_2026.12.27-21.45.mp4`（`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB、`>17.5 ms = 0`、361 IDR）。 \*\* ReplayRS 実録画: `VALORANT_2026-12-26_22-28-14.mp4`（1440p60 HEVC / 180.23 s、`>17.5 ms = 0`）。全 4 プロセス内訳は [docs/BENCHMARKS.md](docs/BENCHMARKS.md) を参照。</sub>
 
 <details>
-<summary><strong>バージョン別の最適化推移を見る（プロトタイプ → v1.0 → v2.0.0 → v2.4.0）</strong></summary>
+<summary><strong>バージョン別の最適化推移を見る（プロトタイプ → v1.0 → v2.0.0 → v2.4.1）</strong></summary>
 
-| 項目 | 従来 / 旧バージョン | `ReplayRS v2.4.0` | 改善幅 |
+| 項目 | 従来 / 旧バージョン | `ReplayRS v2.4.1` | 改善幅 |
 | --- | :---: | :---: | :---: |
-| キャプチャ常駐 CPU（スピンループ試作 → `v1.0` → `v2.4.0`） | `~20%` (1C) → `7.20%` (`0.45%` 全) | **`3.42%`** (`0.214%` 全) | **`v1.0` 比 `-52.4%`** |
-| アイドル時ディスク書き込み（`v1.0` 初期 → `v2.4.0`） | `5 ops / 5 s`（ステータス書込） | **`0 ops / 0 B`** | **書き込み完全ゼロ化** |
-| 常駐専用 VRAM（`v2.2.0` → `v2.4.0`） | `127.88 MB`（NV12 12–16 / WGC 3） | **`93.89 MB`**（NV12 6–8 / WGC 2） | **`-33.99 MB` (`-26.6%`)** |
+| キャプチャ常駐 CPU（スピンループ試作 → `v1.0` → `v2.4.1`） | `~20%` (1C) → `7.20%` (`0.45%` 全) | **`3.42%`** (`0.214%` 全) | **`v1.0` 比 `-52.4%`** |
+| アイドル時ディスク書き込み（`v1.0` 初期 → `v2.4.1`） | `5 ops / 5 s`（ステータス書込） | **`0 ops / 0 B`** | **書き込み完全ゼロ化** |
+| 常駐専用 VRAM（`v2.2.0` → `v2.4.1`） | `127.88 MB`（NV12 12–16 / WGC 3） | **`93.89 MB`**（NV12 6–8 / WGC 2） | **`-33.99 MB` (`-26.6%`)** |
 | 1440p60 HEVC アクティブ / 静止時 VCN | `38.0–38.9%`（常時） | **アクティブ `13.03%` / 完全静止 `0.00–1.34%`** | **`-66%` 〜 `-100%`** |
 | 360 秒 / 1.35 GiB FastStart 保存 | `4.2–4.7 s` (`IMFSinkWriter` + 2 パス書換) | **`402.3 ms` (`3,429.3 MiB/s`)**（1 パス `mp4_fast`） | **約 10 倍高速（保存遅延解消）** |
 | MP4 `stts` エントリ / AAC PTS ドリフト | `20,951` 件 / `5.625 ms/hr` | **`1` 件（`16.667 ms` 固定）/ `0.000 ms/hr`** | **有理数グリッド PTS ＋ SPSC 音声** |
@@ -76,7 +76,7 @@
 ## インストールとクイックスタート
 
 ### 1. インストーラー版（推奨）
-1. [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) から **`ReplayRS-Setup.exe`**（約 `5.74 MiB`）をダウンロードして実行します。
+1. [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) から **`ReplayRS-Setup.exe`**（約 `6.4 MiB`）をダウンロードして実行します。
 2. 管理者権限不要で導入でき、OS に合わせて 64-bit / 32-bit バイナリを自動選択します。
 3. 起動後はシステムトレイに常駐し、トレイアイコンを **左クリック 1 回** で設定画面が開きます。
 
@@ -174,7 +174,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ 実機検証済 | Windows 11 Pro 26H2 (Build 26300) で全機能・プロファイリング確認 |
 | **OS** | Windows 10 (1809–22H2) | 🧪 実装済・実機未検証 | Build 判定・API フォールバック実装済。実機 Win10 総合検証は未実施 |
-| **アーキテクチャ** | x64 (`x86_64`) & x86 (`i686`) | ✅ 実機検証済 | 両ターゲット CI（`VCRUNTIME140` ゼロ確認 + ヘッドレス WARP+CPU MFT E2E + Linux Miri コア検証）＆ ユニットテスト **83/83**（ルート 76 + `replayrs-core` 7）、x64 実機 E2E **13/13**（Process Loopback・3 トラック MP4・RNNoise・GPU VP Discord 10MB 圧縮・Hybrid 修復・無劣化トリム・MP4 チャプター `ffmpeg` 検証） |
+| **アーキテクチャ** | x64 (`x86_64`) & x86 (`i686`) | ✅ 実機検証済 | 両ターゲット CI（`VCRUNTIME140` ゼロ確認 + ヘッドレス WARP+CPU MFT E2E + Linux Miri コア検証）＆ ユニットテスト **84/84**（ルート 77 + `replayrs-core` 7）、x64 実機 E2E **13/13**（Process Loopback・3 トラック MP4・モノラル高速 RNNoise・GPU VP Discord 10MB 圧縮/64k モノラル CBR・Hybrid 修復・無劣化トリム・MP4 チャプター/EDL `ffmpeg` 検証） |
 | **アーキテクチャ** | ARM64 (`aarch64`) | ⚠️ 未検証 | Win11 ARM64 で x64 エミュレーション導入可。ネイティブビルド未検証 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 実機検証済 | Radeon RX 9070 XT で H.264 / HEVC / AV1 HW 録画・リプレイ確認（VRAM `93.89 MB`） |
 | **GPU** | NVIDIA (NVENC) | ✅ テスター検証済 | NVIDIA GeForce RTX 5070 Ti 環境でのテスター動作チェック完了 |

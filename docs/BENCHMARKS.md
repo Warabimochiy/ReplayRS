@@ -1,6 +1,6 @@
 # ReplayRS Benchmarks & Optimization Log
 
-This document records all live hardware measurements collected during the development of **ReplayRS v2.0.0 – v2.4.0**, including direct head-to-head comparisons against conventional instant replay (`AMDRSServ`) and the version-by-version CPU, GPU/VCN, VRAM, frame-pacing, audio-continuity, and save-latency optimization progression.
+This document records all live hardware measurements collected during the development of **ReplayRS v2.0.0 – v2.4.1**, including direct head-to-head comparisons against conventional instant replay (`AMDRSServ`) and the version-by-version CPU, GPU/VCN, VRAM, frame-pacing, audio-continuity, and save-latency optimization progression.
 
 ---
 
@@ -38,7 +38,7 @@ All measurements below were captured on the **same physical Windows PC**:
 
 Measured with AMD Adrenalin Instant Replay re-enabled under the **exact same capture profile** (`HKCU:\Software\AMD\DVR`: `FileEncoderType = HEVC`, `FileCustomResolution = InGame` [`2560×1440`], `FileCustomFrameRate = 60`, `FileCustomBitrate = 30000` kbps, `InstantReplayDuration = 360` s, `InstantReplayBufferLocation = 1` [RAM], `FileAudioBitRate = 192` kbps, `DesktopRecordingEnabled = 1`):
 
-| Measurement | AMD Adrenalin (`AMDRSServ` / Full Suite) | `ReplayRS v2.4.0` (UI Closed) | Delta / Notes |
+| Measurement | AMD Adrenalin (`AMDRSServ` / Full Suite) | `ReplayRS v2.4.1` (UI Closed) | Delta / Notes |
 | --- | :---: | :---: | --- |
 | **Daemon CPU (1-Core / 16T)** | `37.76%` / `2.360%` (`38.71%` / `2.419%` w/ `AMDRSSrcExt`; `~55.6%` in earlier 10 s sample) | **`3.42%`** / **`0.214%`** | **~11×–16× lighter** |
 | **Dedicated VRAM (1440p60 HEVC)** | `1,855.09 MB` (`AMDRSServ`; `2,365.32 MB` full suite, + `130.22 MB` shared) | **`93.89 MB`** | **~20×–25× less VRAM** (`-1,761 MB` to `-2,271 MB`) |
@@ -144,21 +144,21 @@ Measured on the same `2560×1440 @ 60 fps` HEVC `30 Mbps` / RX 9070 XT testbed (
 
 > **Honest measurement note**: During the `v2.3.0` 3 s desktop sampling window, the display was receiving live updates, so `eng_0_engtype_3d` measured `0.515–0.518%` and post-7 s `Video Codec Engine` measured `13.193%` (compared with the `v2.1.1` completely untouched static screen test of `0.72–1.34%` VCN and `0.01%` 3D). `WASAPI DATA_DISCONTINUITY observed (count=1)` appeared once immediately upon stream open and did not increment during continuous capture.
 
-### F. `v2.3.0` → `v2.4.0` Crash-Resilience, Slab Pool, Process Loopback, 3-Track MP4, RNNoise & GPU Discord Auto-Compression
+### F. `v2.3.0` → `v2.4.1` Crash-Resilience, Slab Pool, Process Loopback, 3-Track MP4, Mono-Fast RNNoise & GPU Discord Auto-Compression
 
-Measured on the same `2560×1440 @ 60 fps` HEVC `30 Mbps` / RX 9070 XT / Win11 Build 26300 testbed (`83/83` workspace unit + headless CPU-MFT CI E2E tests on x64 & x86, `13/13` live release E2E tests, live `v2.4.0` daemon verification, and PE import audit):
+Measured on the same `2560×1440 @ 60 fps` HEVC `30 Mbps` / RX 9070 XT / Win11 Build 26300 testbed (`84/84` workspace unit + headless CPU-MFT CI E2E tests on x64 & x86, `13/13` live release E2E tests, live `v2.4.1` daemon verification, and PE import audit):
 
-| Metric | `v2.3.0` | `v2.4.0` | Notes |
+| Metric | `v2.3.0` | `v2.4.1` | Notes |
 | --- | :---: | :---: | --- |
-| **Dedicated VRAM / Working Set (Live Daemon)** | `93.89 MB` VRAM | **`93.89 MB` VRAM · `84.23 MB` WS** | Zero VRAM regression; RNNoise = 0 B RAM when off |
-| **360 s / 1.35 GiB FastStart Save Time** | `408.7 ms` (`3,375.3 MiB/s`) | **`402.3 – 422.1 ms` (`3,268 – 3,429 MiB/s`)** | `21–30 ms` index · `0.8–0.9 ms` `moov` · `0.1 ms` `set_len` · `380–391 ms` write+flush |
+| **Dedicated VRAM / Working Set (Live Daemon)** | `93.89 MB` VRAM | **`93.89 MB` VRAM · `~84 MB` WS** | Zero VRAM regression; RNNoise = 0 B RAM when off (~50% lower CPU on mono mics) |
+| **360 s / 1.35 GiB FastStart Save Time** | `408.7 ms` (`3,375.3 MiB/s`) | **`402.3 – 409.8 ms` (`3,366 – 3,429 MiB/s`)** | `22 ms` index · `0.8 ms` `moov` · `0.2 ms` `set_len` · `386 ms` write+flush |
 | **Ring Buffer Heap Allocations (Multi-Hour)** | Per-packet `Arc<[u8]>` | **Chunked `SlabPool` (`Arc<SlabChunk>`)** | **>99% fewer heap allocations** (`2 MiB` x64 / `1 MiB` x86 slabs), Miri-verified |
 | **Live Recording Crash Resilience** | Progressive `IMFSinkWriter` | **Pure-Rust Hybrid MP4 + Repair UI (1/2/3-Track)** | 1 s GOP `moof+mdat` flush + ms-level zero-copy Soft-Remux; verified w/ HW crash truncation + `ffmpeg -v error` |
-| **1-Click Discord 10 MiB Compression (1440p60 → 1080p60)** | — | **`1.15 – 1.31 s` (`0.95 – 1.45 MiB`, FastStart)** | **GPU `ID3D11VideoProcessor` downscale** (~2.5× faster than CPU bilinear `3.12 s`), `0%` daemon impact, zero FFmpeg |
-| **Process Loopback + 3-Track MP4 + RNNoise** | — | **Verified Live on Win11 24H2+ (Build 26300)** | Handle-less `ActivateAudioInterfaceAsync`, `ffprobe`: `["1,1,Mixed Audio", "2,0,System Audio", "3,0,Microphone"]` |
-| **MP4 Chapter Markers (`tref/chap` + `text`)** | — | **Verified via `ffmpeg -i` + YouTube/EDL Export** | Zero overhead when unused; UTF-8 titles parsed cleanly by `ffmpeg` / VLC / Resolve |
-| **Release Binary Size (`llvm-mingw`, zero CRT DLL)** | x64 `5.67 MB` | **x64 `6.83 MB` (`7,163,904 B`) · x86 `6.13 MB` (`6,430,208 B`)** | Includes pure-Rust RNNoise (`+1.25 MB` x64 / `+0.60 MB` x86); zero `VCRUNTIME140.dll` / `MSVCP140.dll` |
-| **Test Suite & Static Analysis** | `49` unit / `10/10` E2E | **`83/83` unit+CI E2E (x64 & x86) · `13/13` live E2E (`64.42 s`) · Linux Miri + Clippy** | `76` root (incl. headless WARP + CPU H.264 MFT E2E) + `7` `replayrs-core`, `0` warnings, `0` drops |
+| **1-Click Discord 10 MiB Compression (1440p60 → 1080p60)** | — | **`1.14 – 1.29 s` (`0.95 – 1.45 MiB`, FastStart)** | **GPU `ID3D11VideoProcessor` downscale** (`IMF2DBuffer2` bounds-checked, 64k mono CBR long-clip/retry safe), `0%` daemon impact |
+| **Process Loopback + 3-Track MP4 + RNNoise** | — | **Verified Live on Win11 24H2+ (Build 26300)** | Handle-less `ActivateAudioInterfaceAsync`, anti-thrash fallback guard, `ffprobe`: `["1,1,Mixed Audio", "2,0,System Audio", "3,0,Microphone"]` |
+| **MP4 Chapter Markers (`tref/chap` + `text`)** | — | **Verified via `ffmpeg -i` + YouTube/EDL UI Export** | Zero overhead when unused; UTF-8 titles parsed cleanly by `ffmpeg` / VLC / Resolve |
+| **Release Binary Size (`llvm-mingw`, zero CRT DLL)** | x64 `5.67 MB` | **x64 `~6.8 MB` · x86 `~6.1 MB`** | Includes pure-Rust RNNoise (`+1.25 MB` x64 / `+0.60 MB` x86); zero `VCRUNTIME140.dll` / `MSVCP140.dll` |
+| **Test Suite & Static Analysis** | `49` unit / `10/10` E2E | **`84/84` unit+CI E2E (x64 & x86) · `13/13` live E2E (`64.27 s`) · Linux Miri + Clippy** | `77` root (incl. headless WARP + CPU H.264 MFT + 64k mono CBR E2E) + `7` `replayrs-core`, `0` warnings, `0` drops |
 
 ---
 

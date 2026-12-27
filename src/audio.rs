@@ -482,10 +482,65 @@ pub fn process_loopback_supported_build() -> (bool, bool) {
     (build >= 20348, build >= 26100)
 }
 
+/// Choose the root process PID whose subtree contains the most matching executable instances.
+/// Prevents selecting a stray singleton crashpad/updater helper over the real Chromium/Electron
+/// browser/Discord root process that spawns the audio utility subprocess.
+fn select_root_process_pid(matches: &[(u32, u32)]) -> Option<u32> {
+    if matches.is_empty() {
+        return None;
+    }
+    let mut best_root: Option<(u32, usize)> = None;
+    for &(pid, ppid) in matches {
+        let is_root = !matches.iter().any(|&(other_pid, _)| other_pid == ppid);
+        if !is_root {
+            continue;
+        }
+        // Count how many matched processes descend from `pid` (with bounded hops against PID reuse cycles)
+        let mut descendants = 0usize;
+        for &(cand_pid, mut cur_ppid) in matches {
+            if cand_pid == pid {
+                continue;
+            }
+            for _ in 0..16 {
+                if cur_ppid == pid {
+                    descendants += 1;
+                    break;
+                }
+                match matches.iter().find(|&&(p, _)| p == cur_ppid) {
+                    Some(&(_, next_ppid)) if next_ppid != cur_ppid => cur_ppid = next_ppid,
+                    _ => break,
+                }
+            }
+        }
+        if best_root.map(|(_, d)| descendants > d).unwrap_or(true) {
+            best_root = Some((pid, descendants));
+        }
+    }
+    best_root.map(|(pid, _)| pid).or_else(|| Some(matches[0].0))
+}
+
+/// Decide whether the 1 Hz Process Loopback supervisor should break and reopen the WASAPI stream.
+/// Prevents an infinite 1 Hz reconnect storm when activation/Initialize() failed for `failed_pl_pid`
+/// and ReplayRS intentionally fell back to standard system loopback (`active_pl_pid == None`).
+#[inline]
+fn should_switch_process_loopback(
+    cur_pid: Option<u32>,
+    active_pl_pid: Option<u32>,
+    failed_pl_pid: Option<u32>,
+) -> bool {
+    if cur_pid == active_pl_pid {
+        return false;
+    }
+    if active_pl_pid.is_none() && cur_pid.is_some() && cur_pid == failed_pl_pid {
+        return false;
+    }
+    true
+}
+
 /// Handle-less, anti-cheat-safe root process-tree PID lookup by executable stem using
 /// `CreateToolhelp32Snapshot` (zero `OpenProcess` calls). Skips ReplayRS's own PID.
 /// For multi-process Electron/Chromium apps (e.g. `Discord.exe`, `Spotify.exe`), prefers the
-/// root process whose parent is NOT another instance of the same executable so Windows
+/// root process with the largest matching descendant tree so Windows
 /// `INCLUDE_TARGET_PROCESS_TREE` / `EXCLUDE_TARGET_PROCESS_TREE` covers the entire app tree!
 pub fn find_process_pid_by_exe_stem(target_exe: &str) -> Option<u32> {
     let want = target_exe
@@ -527,18 +582,7 @@ pub fn find_process_pid_by_exe_stem(target_exe: &str) -> Option<u32> {
         }
         let _ = CloseHandle(snap);
     }
-    if matches.is_empty() {
-        return None;
-    }
-    // Prefer the root process whose parent PID is NOT itself in the matched executable set
-    if let Some(&(root_pid, _)) = matches
-        .iter()
-        .find(|&&(_, ppid)| !matches.iter().any(|&(pid, _)| pid == ppid))
-    {
-        Some(root_pid)
-    } else {
-        Some(matches[0].0)
-    }
+    select_root_process_pid(&matches)
 }
 
 /// Ref-counted Win32 event wrapper guaranteeing `CloseHandle` only runs after BOTH the caller
@@ -761,11 +805,15 @@ fn run_wasapi_capture(
             );
         }
 
+        let mut failed_pl_pid: Option<u32> = None;
+
         while !stop.load(Ordering::Relaxed) {
             resampler_state.reset();
             reopen_local.store(false, Ordering::SeqCst);
             if is_loopback {
-                shared.reopen_sys.store(false, Ordering::SeqCst);
+                if shared.reopen_sys.swap(false, Ordering::SeqCst) {
+                    failed_pl_pid = None;
+                }
             } else {
                 shared.reopen_mic.store(false, Ordering::SeqCst);
             }
@@ -797,102 +845,105 @@ fn run_wasapi_capture(
             // 0. Optional Handle-less Process Loopback (Include / Exclude Target Process Tree)
             if pl_wanted && pl_supported {
                 if let Some(pid) = find_process_pid_by_exe_stem(process_loopback_target_exe) {
-                    match activate_process_loopback_client(pid, process_loopback_mode) {
-                        Ok(pl_client) => {
-                            let mode_lbl = match process_loopback_mode {
-                                ProcessLoopbackMode::IncludeProcess => "Only",
-                                ProcessLoopbackMode::ExcludeProcess => "Excl",
-                                ProcessLoopbackMode::Disabled => "",
-                            };
-                            let mut pl_inited = false;
-                            if let Some(ev) = cap_event {
-                                let ev_flags = AUDCLNT_STREAMFLAGS_LOOPBACK
-                                    | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-                                if pl_client
-                                    .Initialize(
-                                        AUDCLNT_SHAREMODE_SHARED,
-                                        ev_flags,
-                                        200_000,
-                                        0,
-                                        &wfx,
-                                        None,
-                                    )
-                                    .is_ok()
-                                    && pl_client.SetEventHandle(ev).is_ok()
-                                {
-                                    use_event_mode = true;
-                                    client_opt = Some(pl_client);
-                                    pl_inited = true;
-                                }
-                            }
-                            if !pl_inited {
-                                if let Ok(pl_poll) =
-                                    activate_process_loopback_client(pid, process_loopback_mode)
-                                {
-                                    if pl_poll
+                    if failed_pl_pid != Some(pid) {
+                        match activate_process_loopback_client(pid, process_loopback_mode) {
+                            Ok(pl_client) => {
+                                let mode_lbl = match process_loopback_mode {
+                                    ProcessLoopbackMode::IncludeProcess => "Only",
+                                    ProcessLoopbackMode::ExcludeProcess => "Excl",
+                                    ProcessLoopbackMode::Disabled => "",
+                                };
+                                let mut pl_inited = false;
+                                if let Some(ev) = cap_event {
+                                    let ev_flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+                                        | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+                                    if pl_client
                                         .Initialize(
                                             AUDCLNT_SHAREMODE_SHARED,
-                                            AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                            ev_flags,
                                             200_000,
                                             0,
                                             &wfx,
                                             None,
                                         )
                                         .is_ok()
+                                        && pl_client.SetEventHandle(ev).is_ok()
                                     {
-                                        client_opt = Some(pl_poll);
+                                        use_event_mode = true;
+                                        client_opt = Some(pl_client);
                                         pl_inited = true;
                                     }
                                 }
+                                if !pl_inited {
+                                    if let Ok(pl_poll) =
+                                        activate_process_loopback_client(pid, process_loopback_mode)
+                                    {
+                                        if pl_poll
+                                            .Initialize(
+                                                AUDCLNT_SHAREMODE_SHARED,
+                                                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                                200_000,
+                                                0,
+                                                &wfx,
+                                                None,
+                                            )
+                                            .is_ok()
+                                        {
+                                            client_opt = Some(pl_poll);
+                                            pl_inited = true;
+                                        }
+                                    }
+                                }
+                                if pl_inited {
+                                    failed_pl_pid = None;
+                                    active_pl_pid = Some(pid);
+                                    actual_dev_id = format!("process-loopback:{}", pid);
+                                    friendly_name = format!(
+                                        "Process Loopback ({}: {} [PID {}])",
+                                        mode_lbl,
+                                        process_loopback_target_exe.trim(),
+                                        pid
+                                    );
+                                } else {
+                                    failed_pl_pid = Some(pid);
+                                    diag::log_warn(
+                                        tag,
+                                        &format!(
+                                            "Process Loopback Initialize() failed for PID {}; auto-falling back to system loopback",
+                                            pid
+                                        ),
+                                    );
+                                }
                             }
-                            if pl_inited {
-                                active_pl_pid = Some(pid);
-                                actual_dev_id = format!("process-loopback:{}", pid);
-                                friendly_name = format!(
-                                    "Process Loopback ({}: {} [PID {}])",
-                                    mode_lbl,
-                                    process_loopback_target_exe.trim(),
-                                    pid
-                                );
-                            } else {
+                            Err(err) => {
+                                failed_pl_pid = Some(pid);
                                 diag::log_warn(
                                     tag,
-                                    "Process Loopback Initialize() failed; auto-falling back to system loopback",
+                                    &format!(
+                                        "Process Loopback activation failed for PID {} ({}); auto-falling back to system loopback",
+                                        pid, err
+                                    ),
                                 );
                             }
                         }
-                        Err(err) => {
-                            diag::log_warn(
-                                tag,
-                                &format!(
-                                    "Process Loopback activation failed ({}); auto-falling back to system loopback",
-                                    err
-                                ),
-                            );
-                        }
                     }
-                } else if process_loopback_mode == ProcessLoopbackMode::IncludeProcess {
-                    // Target app not running yet in Include mode: fill clean silence so A/V clock
-                    // stays steady and poll every ~1s until the target process starts.
-                    set_device_name(
-                        &shared,
-                        true,
-                        format!("Process Loopback (Waiting: {})", process_loopback_target_exe.trim()),
-                    );
-                    for _ in 0..50 {
-                        if stop.load(Ordering::Relaxed)
-                            || reopen_local.load(Ordering::Relaxed)
-                            || shared.reopen_sys.load(Ordering::Relaxed)
-                        {
-                            break;
-                        }
-                        if !paused.load(Ordering::Relaxed) {
-                            // 20ms of stereo 48kHz silence = 1920 samples
-                            queue.push_zeros(960 * (AUDIO_CHANNELS as usize));
-                        }
-                        let _ = WaitForSingleObject(wake_event, 20);
+                } else {
+                    failed_pl_pid = None;
+                    if process_loopback_mode == ProcessLoopbackMode::IncludeProcess {
+                        // Target app not running yet in Include mode: leave SPSC ring cleanly silent
+                        // (zero drift, zero CPU wakeups; AudioPopState primes cleanly on launch) and
+                        // wake every 500ms or immediately on stop/reopen.
+                        set_device_name(
+                            &shared,
+                            true,
+                            format!(
+                                "Process Loopback (Waiting: {})",
+                                process_loopback_target_exe.trim()
+                            ),
+                        );
+                        let _ = WaitForSingleObject(wake_event, 500);
+                        continue;
                     }
-                    continue;
                 }
             }
 
@@ -1032,7 +1083,7 @@ fn run_wasapi_capture(
 
             let session_opened_at = Instant::now();
             let mut last_pl_pid_poll = Instant::now();
-            let mut pl_silent_frames_acc: u64 = 0;
+            let mut last_non_silent_at = Instant::now();
             let mut pl_session_disconts: u32 = 0;
 
             while !stop.load(Ordering::Relaxed) {
@@ -1041,6 +1092,9 @@ fn run_wasapi_capture(
                 } else {
                     shared.reopen_mic.swap(false, Ordering::SeqCst)
                 };
+                if ext_reopen && is_loopback {
+                    failed_pl_pid = None;
+                }
                 if reopen_local.swap(false, Ordering::SeqCst) || ext_reopen {
                     diag::log_info(
                         tag,
@@ -1053,7 +1107,10 @@ fn run_wasapi_capture(
                 if pl_wanted && pl_supported && last_pl_pid_poll.elapsed() >= Duration::from_secs(1) {
                     last_pl_pid_poll = Instant::now();
                     let cur_pid = find_process_pid_by_exe_stem(process_loopback_target_exe);
-                    if cur_pid != active_pl_pid {
+                    if cur_pid.is_none() {
+                        failed_pl_pid = None;
+                    }
+                    if should_switch_process_loopback(cur_pid, active_pl_pid, failed_pl_pid) {
                         diag::log_info(
                             tag,
                             &format!(
@@ -1066,12 +1123,13 @@ fn run_wasapi_capture(
                         break;
                     }
                     // OBS #8064 pre-24H2 crackling mitigation: proactively recycle session during
-                    // silence after 10 min or on repeated discontinuities.
+                    // silence (works for BOTH SILENT-flagged packets AND zero-packet idle silence!)
+                    // after 10 min or on repeated discontinuities.
                     if active_pl_pid.is_some()
                         && !pl_official_24h2
                         && (pl_session_disconts >= 10
                             || (session_opened_at.elapsed() >= Duration::from_secs(600)
-                                && pl_silent_frames_acc >= (AUDIO_SAMPLE_RATE as u64) * 2))
+                                && last_non_silent_at.elapsed() >= Duration::from_secs(2)))
                     {
                         diag::log_info(
                             tag,
@@ -1132,11 +1190,8 @@ fn run_wasapi_capture(
                         }
                         let is_silent = (buf_flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
                             || data_ptr.is_null();
-                        if is_silent {
-                            pl_silent_frames_acc =
-                                pl_silent_frames_acc.saturating_add(num_frames as u64);
-                        } else {
-                            pl_silent_frames_acc = 0;
+                        if !is_silent {
+                            last_non_silent_at = Instant::now();
                         }
 
                         if active_fmt.passthrough_48k_s16_stereo {
@@ -1704,16 +1759,19 @@ impl AacEncoder {
 /// Optional pure-Rust RNNoise (`nnnoiseless`) stereo 48 kHz AI speech denoiser.
 /// Instantiated ONLY when `capture_mic_audio && mic_dsp_enabled && mic_rnnoise_enabled`
 /// (zero RAM & zero CPU overhead when disabled). Uses a small overlap accumulator bridging
-/// ReplayRS's 2048-frame AAC chunks with RNNoise's fixed 480-frame (10 ms) neural blocks.
+/// ReplayRS's 2048-frame AAC chunks with RNNoise's fixed 480-frame (10 ms) neural blocks,
+/// and automatically runs a single mono RNN pass when L == R (cutting CPU by ~50% on mono mics
+/// and eliminating stereo gain drift).
 struct RnnoiseStereoProcessor {
     state_l: Box<nnnoiseless::DenoiseState<'static>>,
-    state_r: Box<nnnoiseless::DenoiseState<'static>>,
+    state_r: Option<Box<nnnoiseless::DenoiseState<'static>>>,
     in_l: VecDeque<f32>,
     in_r: VecDeque<f32>,
     out_l: VecDeque<f32>,
     out_r: VecDeque<f32>,
     blk_in: [f32; nnnoiseless::DenoiseState::FRAME_SIZE],
     blk_out: [f32; nnnoiseless::DenoiseState::FRAME_SIZE],
+    stereo_active: bool,
 }
 
 impl RnnoiseStereoProcessor {
@@ -1726,20 +1784,22 @@ impl RnnoiseStereoProcessor {
         out_r.resize(FS, 0.0);
         Self {
             state_l: nnnoiseless::DenoiseState::new(),
-            state_r: nnnoiseless::DenoiseState::new(),
+            state_r: None,
             in_l: VecDeque::with_capacity(CHUNK_FRAMES + FS),
             in_r: VecDeque::with_capacity(CHUNK_FRAMES + FS),
             out_l,
             out_r,
             blk_in: [0.0; FS],
             blk_out: [0.0; FS],
+            stereo_active: false,
         }
     }
 
     fn reset(&mut self) {
         const FS: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
         self.state_l = nnnoiseless::DenoiseState::new();
-        self.state_r = nnnoiseless::DenoiseState::new();
+        self.state_r = None;
+        self.stereo_active = false;
         self.in_l.clear();
         self.in_r.clear();
         self.out_l.clear();
@@ -1753,6 +1813,52 @@ impl RnnoiseStereoProcessor {
         const FS: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
         const SCALE_IN: f32 = 32768.0;
         const SCALE_OUT: f32 = 1.0 / 32768.0;
+
+        if !self.stereo_active {
+            let has_stereo_diff = samples.as_chunks::<2>().0.iter().any(|p| {
+                let l = if p[0].is_finite() { p[0] } else { 0.0 };
+                let r = if p[1].is_finite() { p[1] } else { 0.0 };
+                (l - r).abs() > 1e-5
+            });
+            if has_stereo_diff {
+                self.stereo_active = true;
+                self.state_r = Some(nnnoiseless::DenoiseState::new());
+                // Align R queues with L queues on mono -> stereo transition
+                self.in_r = self.in_l.clone();
+                self.out_r = self.out_l.clone();
+            }
+        }
+
+        if !self.stereo_active {
+            // Mono fast path: single RNN pass mirrored to L & R (~50% less CPU, zero L/R drift)
+            for pair in samples.as_chunks::<2>().0 {
+                let m = if pair[0].is_finite() {
+                    pair[0].clamp(-1.0, 1.0) * SCALE_IN
+                } else {
+                    0.0
+                };
+                self.in_l.push_back(m);
+            }
+            while self.in_l.len() >= FS {
+                for i in 0..FS {
+                    self.blk_in[i] = self.in_l.pop_front().unwrap_or(0.0);
+                }
+                let _vad = self.state_l.process_frame(&mut self.blk_out, &self.blk_in);
+                for &s in &self.blk_out {
+                    self.out_l.push_back(if s.is_finite() {
+                        (s * SCALE_OUT).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    });
+                }
+            }
+            for pair in samples.as_chunks_mut::<2>().0 {
+                let v = self.out_l.pop_front().unwrap_or(0.0);
+                pair[0] = v;
+                pair[1] = v;
+            }
+            return;
+        }
 
         for pair in samples.as_chunks::<2>().0 {
             let l = if pair[0].is_finite() {
@@ -1769,6 +1875,7 @@ impl RnnoiseStereoProcessor {
             self.in_r.push_back(r);
         }
 
+        let state_r = self.state_r.get_or_insert_with(nnnoiseless::DenoiseState::new);
         while self.in_l.len() >= FS {
             for i in 0..FS {
                 self.blk_in[i] = self.in_l.pop_front().unwrap_or(0.0);
@@ -1785,7 +1892,7 @@ impl RnnoiseStereoProcessor {
             for i in 0..FS {
                 self.blk_in[i] = self.in_r.pop_front().unwrap_or(0.0);
             }
-            let _vad_r = self.state_r.process_frame(&mut self.blk_out, &self.blk_in);
+            let _vad_r = state_r.process_frame(&mut self.blk_out, &self.blk_in);
             for &s in &self.blk_out {
                 self.out_r.push_back(if s.is_finite() {
                     (s * SCALE_OUT).clamp(-1.0, 1.0)
@@ -3106,9 +3213,40 @@ mod tests {
 
     #[test]
     fn rnnoise_stereo_processor_preserves_length_attenuates_noise_and_handles_nan() {
-        let mut rn = RnnoiseStereoProcessor::new();
-        // Feed 24 chunks (~1.02s) of broadband noise at -30 dBFS so RNNoise's noise estimator converges
+        // 1. Mono fast path (L == R): runs single RNN, keeps exact L == R parity, attenuates noise
+        let mut rn_mono = RnnoiseStereoProcessor::new();
         let mut seed: u32 = 0x1234_5678;
+        let mut mono_in_e = 0.0f64;
+        let mut mono_out_e = 0.0f64;
+        for chunk_i in 0..24 {
+            let mut buf = vec![0.0f32; CHUNK_SAMPLES];
+            for pair in buf.as_chunks_mut::<2>().0 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let u = (((seed >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0) * 0.03;
+                pair[0] = u;
+                pair[1] = u;
+            }
+            let in_e: f64 = buf.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            rn_mono.process_stereo_interleaved(&mut buf);
+            assert!(!rn_mono.stereo_active, "Identical L/R must stay on mono fast path");
+            for pair in buf.as_chunks::<2>().0 {
+                assert_eq!(pair[0], pair[1], "Mono fast path must mirror L == R exactly");
+            }
+            let out_e: f64 = buf.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            if chunk_i >= 16 {
+                mono_in_e += in_e;
+                mono_out_e += out_e;
+            }
+        }
+        assert!(
+            mono_out_e < mono_in_e * 0.40,
+            "Mono RNNoise should strongly attenuate steady broadband noise: in={} out={}",
+            mono_in_e,
+            mono_out_e
+        );
+
+        // 2. True stereo transition (L != R) + NaN / Inf resilience
+        let mut rn = RnnoiseStereoProcessor::new();
         let mut tail_rms_in = 0.0f64;
         let mut tail_rms_out = 0.0f64;
         for chunk_i in 0..24 {
@@ -3120,6 +3258,7 @@ mod tests {
             }
             let in_e: f64 = buf.iter().map(|&v| (v as f64) * (v as f64)).sum();
             rn.process_stereo_interleaved(&mut buf);
+            assert!(rn.stereo_active, "Distinct L/R must engage dual-channel stereo mode");
             let out_e: f64 = buf.iter().map(|&v| (v as f64) * (v as f64)).sum();
             assert!(buf.iter().all(|v| v.is_finite()), "RNNoise output must be finite");
             if chunk_i >= 16 {
@@ -3129,7 +3268,7 @@ mod tests {
         }
         assert!(
             tail_rms_out < tail_rms_in * 0.40,
-            "RNNoise should strongly attenuate steady broadband noise (>60% energy reduction): in={} out={}",
+            "Stereo RNNoise should strongly attenuate steady broadband noise (>60% energy reduction): in={} out={}",
             tail_rms_in,
             tail_rms_out
         );
@@ -3139,6 +3278,7 @@ mod tests {
         rn.process_stereo_interleaved(&mut bad);
         assert!(bad.iter().all(|v| v.is_finite()));
         rn.reset();
+        assert!(!rn.stereo_active);
     }
 
     #[test]
@@ -3155,5 +3295,29 @@ mod tests {
                 || find_process_pid_by_exe_stem("explorer").is_some(),
             "Toolhelp32 should locate standard Windows system process without OpenProcess"
         );
+
+        // Multi-root Electron process tree: stray crashpad helper (PID 100) vs real root (PID 200 w/ 3 children)
+        let electron_tree = vec![
+            (100, 1),   // singleton helper
+            (200, 1),   // real root
+            (201, 200), // renderer
+            (202, 200), // GPU
+            (203, 200), // audio service
+        ];
+        assert_eq!(
+            select_root_process_pid(&electron_tree),
+            Some(200),
+            "Must select the root with the largest matching descendant subtree"
+        );
+
+        // Fallback anti-thrash guard: when Process Loopback failed for PID 500 and fell back to
+        // system loopback (active=None), 1 Hz poll must NOT break and reconnect every second!
+        assert!(!should_switch_process_loopback(Some(500), None, Some(500)));
+        // When failed PID restarts with a new PID 600, it must retry cleanly
+        assert!(should_switch_process_loopback(Some(600), None, Some(500)));
+        // Normal transitions: None -> Some(200) or Some(200) -> None must switch
+        assert!(should_switch_process_loopback(Some(200), None, None));
+        assert!(should_switch_process_loopback(None, Some(200), None));
+        assert!(!should_switch_process_loopback(Some(200), Some(200), None));
     }
 }

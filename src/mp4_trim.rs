@@ -2,7 +2,7 @@
 //!
 //! Zero external dependencies (no FFmpeg) and zero daemon overhead (runs strictly inside the
 //! isolated `--settings` UI process). Parses any standard progressive ISO BMFF MP4 (`stco` or
-//! `co64`, FastStart or EOF `moov`, H.264 / HEVC / AV1, 0/1/2 AAC tracks), snaps the trim start
+//! `co64`, FastStart or EOF `moov`, H.264 / HEVC / AV1, 0/1/2/3 AAC tracks), snaps the trim start
 //! to the nearest preceding IDR keyframe (`stss`), and writes a clean single-pass FastStart MP4.
 
 use crate::mp4_fast::{
@@ -181,7 +181,6 @@ pub fn format_chapters_youtube(chapters: &[Mp4ChapterEntry]) -> String {
 }
 
 /// Format extracted chapters as a standard CMX 3600 `.edl` marker sheet for Premiere / DaVinci Resolve.
-#[allow(dead_code)]
 pub fn format_chapters_edl(title: &str, chapters: &[Mp4ChapterEntry], fps: u32) -> String {
     let fps_safe = fps.clamp(24, 60);
     let fmt_tc = |sec: f64| -> String {

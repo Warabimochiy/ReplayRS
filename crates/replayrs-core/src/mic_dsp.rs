@@ -171,7 +171,8 @@ impl MicDspChain {
     /// Stage 1 only: sanitize samples and apply 80 Hz 2nd-order Butterworth HPF in-place.
     /// Useful when inserting an external neural denoiser (e.g. RNNoise) between HPF and gate/dynamics.
     pub fn process_hpf_only(&mut self, samples: &mut [f32]) {
-        for pair in samples.as_chunks_mut::<2>().0 {
+        let (pairs, rem) = samples.as_chunks_mut::<2>();
+        for pair in pairs {
             let mut l = sanitize_sample(pair[0]);
             let mut r = sanitize_sample(pair[1]);
 
@@ -183,6 +184,9 @@ impl MicDspChain {
             pair[0] = l;
             pair[1] = r;
         }
+        for s in rem {
+            *s = sanitize_sample(*s);
+        }
     }
 
     /// Stages 2–4: Noise Gate (hysteresis + hold grace) -> Soft-Knee Vocal Compressor -> -1.0 dBFS Peak Limiter.
@@ -193,7 +197,8 @@ impl MicDspChain {
         const COMP_MAKEUP_LIN: f32 = 1.412_537_6; // +3.0 dB
         const LIM_CEILING: f32 = 0.891_250_9; // -1.0 dBFS
 
-        for pair in samples.as_chunks_mut::<2>().0 {
+        let (pairs, rem) = samples.as_chunks_mut::<2>();
+        for pair in pairs {
             let mut l = sanitize_sample(pair[0]);
             let mut r = sanitize_sample(pair[1]);
 
@@ -206,6 +211,9 @@ impl MicDspChain {
                     self.gate_env_release
                 };
                 self.gate_env = env_c * self.gate_env + (1.0 - env_c) * peak;
+                if self.gate_env < 1e-25 {
+                    self.gate_env = 0.0;
+                }
 
                 if self.gate_env >= self.gate_open_lin {
                     self.gate_is_open = true;
@@ -243,6 +251,9 @@ impl MicDspChain {
                     self.comp_release
                 };
                 self.comp_env = c_c * self.comp_env + (1.0 - c_c) * peak;
+                if self.comp_env < 1e-25 {
+                    self.comp_env = 0.0;
+                }
 
                 let comp_gain = if self.comp_env > 1e-6 {
                     let env_db = lin_to_db(self.comp_env);
@@ -283,6 +294,9 @@ impl MicDspChain {
 
             pair[0] = l.clamp(-1.0, 1.0);
             pair[1] = r.clamp(-1.0, 1.0);
+        }
+        for s in rem {
+            *s = sanitize_sample(*s).clamp(-1.0, 1.0);
         }
     }
 }

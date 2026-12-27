@@ -1142,13 +1142,19 @@ impl eframe::App for SettingsApp {
         // Poll active background Discord compression task (if any)
         let mut finished_discord: Option<Result<DiscordCompressReport, String>> = None;
         if let Some(ref mut job) = self.discord_job {
-            while let Ok(ev) = job.rx.try_recv() {
-                match ev {
-                    DiscordCompressEvent::Progress(p) => {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(DiscordCompressEvent::Progress(p)) => {
                         job.progress = p.clamp(0.0, 1.0);
                     }
-                    DiscordCompressEvent::Finished(res) => {
+                    Ok(DiscordCompressEvent::Finished(res)) => {
                         finished_discord = Some(res);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        finished_discord = Some(Err("Compression worker exited unexpectedly".to_string()));
+                        break;
                     }
                 }
             }
@@ -2161,6 +2167,7 @@ impl SettingsApp {
         let mut clip_to_copy: Option<PathBuf> = None;
         let mut clip_to_trim: Option<PathBuf> = None;
         let mut clip_to_chapters: Option<PathBuf> = None;
+        let mut clip_to_edl: Option<PathBuf> = None;
         let mut clip_to_discord: Option<(PathBuf, String, u32)> = None;
         let mut cancel_discord = false;
         let mut next_pending_delete: Option<Option<PathBuf>> = None;
@@ -2299,6 +2306,10 @@ impl SettingsApp {
                                     ui.add_space(4.0);
                                 }
                                 if clip.has_chapters {
+                                    if subtle_chip_button(ui, tr.ov_btn_edl).clicked() {
+                                        clip_to_edl = Some(clip.path.clone());
+                                    }
+                                    ui.add_space(4.0);
                                     if subtle_chip_button(ui, tr.ov_btn_chapters).clicked() {
                                         clip_to_chapters = Some(clip.path.clone());
                                     }
@@ -2350,7 +2361,7 @@ impl SettingsApp {
                 let cancel = Arc::new(AtomicBool::new(false));
                 let cancel_bg = cancel.clone();
                 let (tx, rx) = std::sync::mpsc::channel::<DiscordCompressEvent>();
-                std::thread::Builder::new()
+                let spawned = std::thread::Builder::new()
                     .name("discord_compress".to_string())
                     .spawn(move || {
                         let res = discord_compress::compress_mp4_for_discord(
@@ -2363,15 +2374,21 @@ impl SettingsApp {
                             },
                         );
                         let _ = tx.send(DiscordCompressEvent::Finished(res));
-                    })
-                    .ok();
-                self.discord_job = Some(ActiveDiscordJob {
-                    file_name,
-                    target_mib,
-                    progress: 0.0,
-                    cancel,
-                    rx,
-                });
+                    });
+                match spawned {
+                    Ok(_) => {
+                        self.discord_job = Some(ActiveDiscordJob {
+                            file_name,
+                            target_mib,
+                            progress: 0.0,
+                            cancel,
+                            rx,
+                        });
+                    }
+                    Err(e) => {
+                        self.set_toast(format!("{}: {}", tr.toast_discord_failed, e), true);
+                    }
+                }
             }
         }
         if let Some(copy_path) = clip_to_copy {
@@ -2387,6 +2404,34 @@ impl SettingsApp {
                     match mp4_trim::copy_text_to_clipboard(&yt) {
                         Ok(()) => self.set_toast(tr.toast_chapters_copied, false),
                         Err(e) => self.set_toast(e, true),
+                    }
+                }
+                Ok(_) => self.set_toast("No chapters found in MP4", true),
+                Err(e) => self.set_toast(e, true),
+            }
+        }
+        if let Some(edl_path) = clip_to_edl {
+            match mp4_trim::extract_mp4_chapters(&edl_path) {
+                Ok(chs) if !chs.is_empty() => {
+                    let stem = edl_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Replay");
+                    let edl_body = mp4_trim::format_chapters_edl(stem, &chs, self.cfg.fps);
+                    let out_edl = edl_path.with_extension("edl");
+                    match fs::write(&out_edl, edl_body) {
+                        Ok(()) => self.set_toast(
+                            format!(
+                                "{}: {}",
+                                tr.toast_edl_exported,
+                                out_edl
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_default()
+                            ),
+                            false,
+                        ),
+                        Err(e) => self.set_toast(format!("EDL write failed: {}", e), true),
                     }
                 }
                 Ok(_) => self.set_toast("No chapters found in MP4", true),
@@ -3115,10 +3160,11 @@ impl SettingsApp {
                         &mut self.cfg.mic_rnnoise_enabled,
                     );
                     ui.add_space(4.0);
-                    setting_row(ui, tr.aud_mic_gate_label, "-60 .. -18 dBFS", |ui| {
+                    setting_row(ui, tr.aud_mic_gate_label, "-80 (Off) .. -18 dBFS", |ui| {
                         let mut db = self.cfg.mic_gate_threshold_db.round() as i32;
+                        let suffix = if db <= -80 { " dB (Off)" } else { " dB" };
                         if ui
-                            .add(egui::Slider::new(&mut db, -60..=-18).suffix(" dB"))
+                            .add(egui::Slider::new(&mut db, -80..=-18).suffix(suffix))
                             .changed()
                         {
                             self.cfg.mic_gate_threshold_db = db as f32;
@@ -3893,32 +3939,67 @@ impl SettingsApp {
                 if idx > 0 {
                     hairline_divider(ui, 4.0);
                 }
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut prof.enabled, "");
-                    ui.label(egui::RichText::new("Exe:").size(11.0).color(TEXT_SECONDARY));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut prof.process_exe)
-                            .hint_text("Game.exe")
-                            .desired_width(130.0),
-                    );
-                    let mut fps_val = prof.fps.unwrap_or(self.cfg.fps);
-                    ui.label(egui::RichText::new("FPS:").size(11.0).color(TEXT_SECONDARY));
-                    if ui.add(egui::DragValue::new(&mut fps_val).range(15..=120)).changed() {
-                        prof.fps = Some(fps_val);
-                    }
-                    let mut mbps_val = prof.video_bitrate_mbps.unwrap_or(self.cfg.video_bitrate_mbps);
-                    ui.label(egui::RichText::new("Mbps:").size(11.0).color(TEXT_SECONDARY));
-                    if ui.add(egui::DragValue::new(&mut mbps_val).range(2..=150)).changed() {
-                        prof.video_bitrate_mbps = Some(mbps_val);
-                    }
-                    let mut dur_val = prof.replay_duration_sec.unwrap_or(self.cfg.replay_duration_sec);
-                    ui.label(egui::RichText::new("Sec:").size(11.0).color(TEXT_SECONDARY));
-                    if ui.add(egui::DragValue::new(&mut dur_val).range(5..=600)).changed() {
-                        prof.replay_duration_sec = Some(dur_val);
-                    }
-                    if subtle_chip_button(ui, "×").clicked() {
-                        remove_idx = Some(idx);
-                    }
+                ui.push_id(idx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut prof.enabled, "");
+                        ui.label(egui::RichText::new("Exe:").size(11.0).color(TEXT_SECONDARY));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut prof.process_exe)
+                                .hint_text("Game.exe")
+                                .desired_width(120.0),
+                        );
+                        let mut fps_val = prof.fps.unwrap_or(self.cfg.fps);
+                        ui.label(egui::RichText::new("FPS:").size(11.0).color(TEXT_SECONDARY));
+                        if ui.add(egui::DragValue::new(&mut fps_val).range(15..=120)).changed() {
+                            prof.fps = Some(fps_val);
+                        }
+                        let mut mbps_val = prof.video_bitrate_mbps.unwrap_or(self.cfg.video_bitrate_mbps);
+                        ui.label(egui::RichText::new("Mbps:").size(11.0).color(TEXT_SECONDARY));
+                        if ui.add(egui::DragValue::new(&mut mbps_val).range(2..=150)).changed() {
+                            prof.video_bitrate_mbps = Some(mbps_val);
+                        }
+                        let mut dur_val = prof.replay_duration_sec.unwrap_or(self.cfg.replay_duration_sec);
+                        ui.label(egui::RichText::new("Sec:").size(11.0).color(TEXT_SECONDARY));
+                        if ui.add(egui::DragValue::new(&mut dur_val).range(5..=600)).changed() {
+                            prof.replay_duration_sec = Some(dur_val);
+                        }
+                        let cur_codec_lbl = match prof.codec {
+                            None => "Auto",
+                            Some(VideoCodec::H264) => "H.264",
+                            Some(VideoCodec::Hevc) => "HEVC",
+                            Some(VideoCodec::Av1) => "AV1",
+                        };
+                        egui::ComboBox::from_id_salt("prof_codec")
+                            .width(68.0)
+                            .selected_text(cur_codec_lbl)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut prof.codec, None, "Auto");
+                                ui.selectable_value(&mut prof.codec, Some(VideoCodec::H264), "H.264");
+                                ui.selectable_value(&mut prof.codec, Some(VideoCodec::Hevc), "HEVC");
+                                ui.selectable_value(&mut prof.codec, Some(VideoCodec::Av1), "AV1");
+                            });
+                        let cur_res_lbl = match prof.resolution_preset {
+                            None => "Res:Auto",
+                            Some(ResolutionPreset::Native) => "Native",
+                            Some(ResolutionPreset::P1440) => "1440p",
+                            Some(ResolutionPreset::P1080) => "1080p",
+                            Some(ResolutionPreset::P720) => "720p",
+                            Some(ResolutionPreset::Custom) => "Custom",
+                        };
+                        egui::ComboBox::from_id_salt("prof_res")
+                            .width(74.0)
+                            .selected_text(cur_res_lbl)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut prof.resolution_preset, None, "Res:Auto");
+                                ui.selectable_value(&mut prof.resolution_preset, Some(ResolutionPreset::Native), "Native");
+                                ui.selectable_value(&mut prof.resolution_preset, Some(ResolutionPreset::P1440), "1440p");
+                                ui.selectable_value(&mut prof.resolution_preset, Some(ResolutionPreset::P1080), "1080p");
+                                ui.selectable_value(&mut prof.resolution_preset, Some(ResolutionPreset::P720), "720p");
+                            });
+                        if subtle_chip_button(ui, "×").clicked() {
+                            remove_idx = Some(idx);
+                        }
+                    });
                 });
             }
             if let Some(i) = remove_idx {

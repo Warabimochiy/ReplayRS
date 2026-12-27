@@ -29,13 +29,13 @@
 캡처부터 NV12 변환, 하드웨어 인코딩까지 GPU 메모리(VRAM) 내부에서 제로카피로 완결하며, 인코딩된 비트스트림만 청크 슬랩(`Arc<SlabChunk>`) RAM 링 버퍼에 보관합니다. 설정 UI는 별도의 자식 프로세스로 완전히 분리되어 있어, UI를 닫았을 때 상주 데몬의 전체 CPU 사용률은 **0.214%**(동일 PC의 AMD Adrenalin `AMDRSServ` 대비 **약 16배 경량**)에 불과합니다.
 
 <div align="center">
-  <img src="assets/benchmark_ko.svg" alt="ReplayRS v2.4.0 vs AMDRSServ 성능 벤치마크 비교 차트" width="100%" />
+  <img src="assets/benchmark_ko.svg" alt="ReplayRS v2.4.1 vs AMDRSServ 성능 벤치마크 비교 차트" width="100%" />
 </div>
 
 > **측정 환경 (동일 PC)**: Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / 듀얼 DisplayPort (`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` 세로)  
 > **동일 녹화 프로필**: `2560×1440@60fps` · HEVC `30 Mbps` · `360초` RAM 버퍼 · 오디오 `192 kbps` (AMD `HKCU:\Software\AMD\DVR`: `2026-12-27` 31.40초 실측, ReplayRS: 10초 샘플링 + 실제 클립 분석)
 
-| 측정 항목 | 기존 방식 (`AMDRSServ` / Adrenalin) | `ReplayRS v2.4.0` (UI 닫힘) | `ReplayRS v2.4.0` (UI 표시 · 무음) |
+| 측정 항목 | 기존 방식 (`AMDRSServ` / Adrenalin) | `ReplayRS v2.4.1` (UI 닫힘) | `ReplayRS v2.4.1` (UI 표시 · 무음) |
 | --- | :---: | :---: | :---: |
 | **상주 데몬 CPU (1코어 환산)** | `37.76–55.6%` (`AMDRSSrcExt` 포함 `38.71%`) | **`3.42%`** (약 11~16배 경량) | `5.43%` |
 | **상주 데몬 CPU (전체 16스레드)** | `2.36–3.5%` | **`0.214%`** | `0.339%` |
@@ -54,13 +54,13 @@
 <sub>\* AMD 샘플: `unknown_replay_2026.12.27-21.45.mp4` (`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB, `>17.5 ms = 0`, 361 IDR). \*\* ReplayRS 실녹화: `VALORANT_2026-12-26_22-28-14.mp4` (1440p60 HEVC / 180.23 s, `>17.5 ms = 0`). 4개 프로세스 상세 내역은 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 참고.</sub>
 
 <details>
-<summary><strong>버전별 최적화 추이 보기 (프로토타입 → v1.0 → v2.0.0 → v2.4.0)</strong></summary>
+<summary><strong>버전별 최적화 추이 보기 (프로토타입 → v1.0 → v2.0.0 → v2.4.1)</strong></summary>
 
-| 항목 | 기존 / 구버전 | `ReplayRS v2.4.0` | 개선 폭 |
+| 항목 | 기존 / 구버전 | `ReplayRS v2.4.1` | 개선 폭 |
 | --- | :---: | :---: | :---: |
-| 캡처 상주 CPU (스핀 루프 → `v1.0` → `v2.4.0`) | `~20%` (1C) → `7.20%` (`0.45%` 전체) | **`3.42%`** (`0.214%` 전체) | **`v1.0` 대비 `-52.4%`** |
-| 유휴 시 디스크 쓰기 (`v1.0` 초기 → `v2.4.0`) | `5 ops / 5 s` (상태 파일 쓰기) | **`0 ops / 0 B`** | **유휴 쓰기 완전 제거** |
-| 상주 전용 VRAM (`v2.2.0` → `v2.4.0`) | `127.88 MB` (NV12 12–16 / WGC 3) | **`93.89 MB`** (NV12 6–8 / WGC 2) | **`-33.99 MB` (`-26.6%`)** |
+| 캡처 상주 CPU (스핀 루프 → `v1.0` → `v2.4.1`) | `~20%` (1C) → `7.20%` (`0.45%` 전체) | **`3.42%`** (`0.214%` 전체) | **`v1.0` 대비 `-52.4%`** |
+| 유휴 시 디스크 쓰기 (`v1.0` 초기 → `v2.4.1`) | `5 ops / 5 s` (상태 파일 쓰기) | **`0 ops / 0 B`** | **유휴 쓰기 완전 제거** |
+| 상주 전용 VRAM (`v2.2.0` → `v2.4.1`) | `127.88 MB` (NV12 12–16 / WGC 3) | **`93.89 MB`** (NV12 6–8 / WGC 2) | **`-33.99 MB` (`-26.6%`)** |
 | 1440p60 HEVC 활성 / 정지 VCN | `38.0–38.9%` (상시) | **활성 `13.03%` / 완전 정지 `0.00–1.34%`** | **`-66%` ~ `-100%`** |
 | 360초 / 1.35 GiB FastStart 저장 | `4.2–4.7 s` (`IMFSinkWriter` + 2패스 재작성) | **`402.3 ms` (`3,429.3 MiB/s`)** (단일 패스 `mp4_fast`) | **약 10배 고속 (저장 지연 해소)** |
 | MP4 `stts` 엔트리 / AAC PTS 드리프트 | `20,951`개 / `5.625 ms/hr` | **`1`개 (`16.667 ms`) / `0.000 ms/hr`** | **유리수 그리드 PTS + SPSC 오디오** |
@@ -76,7 +76,7 @@
 ## 설치 및 빠른 시작
 
 ### 1. 통합 설치 파일 (권장)
-1. [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases)에서 **`ReplayRS-Setup.exe`**(약 `5.74 MiB`)를 다운로드해 실행합니다.
+1. [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases)에서 **`ReplayRS-Setup.exe`**(약 `6.4 MiB`)를 다운로드해 실행합니다.
 2. 관리자 권한 없이 설치할 수 있으며, OS에 맞춰 64비트 또는 32비트 바이너리를 자동으로 설치합니다.
 3. 실행 후 시스템 트레이에 상주하며, 트레이 아이콘을 **왼쪽 한 번 클릭**하면 설정 화면이 열립니다.
 
@@ -174,7 +174,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ 실기 검증됨 | Windows 11 Pro 26H2 (Build 26300)에서 전체 기능 및 프로파일링 확인 |
 | **OS** | Windows 10 (1809–22H2) | 🧪 구현됨 · 실기 미검증 | Build 판별 및 API 폴백 구현됨. 물리 Win10 PC 종합 검증 미실시 |
-| **아키텍처** | x64 (`x86_64`) & x86 (`i686`) | ✅ 실기 검증됨 | 양 타깃 CI (`VCRUNTIME140` 제로 + 헤드리스 WARP/CPU MFT E2E + Linux Miri 코어 검증) 및 **83/83** 워크스페이스 테스트 (루트 76 + `replayrs-core` 7), x64 실기 HW + `ffmpeg` **13/13** E2E 검증 완료 (Process Loopback·3트랙 MP4·RNNoise·GPU VP Discord 10MB·Hybrid 복구·무손실 트림·챕터 포함) |
+| **아키텍처** | x64 (`x86_64`) & x86 (`i686`) | ✅ 실기 검증됨 | 양 타깃 CI (`VCRUNTIME140` 제로 + 헤드리스 WARP/CPU MFT E2E + Linux Miri 코어 검증) 및 **84/84** 워크스페이스 테스트 (루트 77 + `replayrs-core` 7), x64 실기 HW + `ffmpeg` **13/13** E2E 검증 완료 (Process Loopback·3트랙 MP4·모노 고속 RNNoise·GPU VP Discord 10MB/64k 모노 CBR·Hybrid 복구·무손실 트림·챕터/EDL 포함) |
 | **아키텍처** | ARM64 (`aarch64`) | ⚠️ 미검증 | Win11 ARM64에서 x64 에뮬레이션으로 설치 가능. 네이티브 빌드 미검증 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 실기 검증됨 | Radeon RX 9070 XT에서 H.264 / HEVC / AV1 HW 녹화 및 리플레이 확인 (VRAM `93.89 MB`) |
 | **GPU** | NVIDIA (NVENC) | ✅ 테스터 검증됨 | NVIDIA GeForce RTX 5070 Ti 환경에서 테스터 동작 검증 완료 |

@@ -129,6 +129,7 @@ enum SaveOutcome {
 struct EngineReloadOutcome {
     result: Result<ReplayEngine, String>,
     notify_toast: Option<String>,
+    is_profile_switch: bool,
     finalized_live_rec: Option<(PathBuf, f64)>,
 }
 
@@ -162,17 +163,19 @@ struct HotkeyConfigBundle {
     gamepad_btn2: u16,
 }
 
-/// Edge-triggered HID gamepad button / 2-button chord detector with cooldown debounce.
+/// Edge-triggered HID gamepad button / 2-button chord detector with per-device hold state and
+/// cooldown debounce (so a second idle HID gamepad/joystick/analog-keyboard never resets hold state).
 struct GamepadChordTracker {
     enabled: bool,
     btn1: u16,
     btn2: u16,
-    chord_held: bool,
+    chord_held_by_dev: HashMap<usize, bool>,
     last_trigger: Option<Instant>,
     raw_registered: bool,
     /// Cached HID preparsed descriptors per RawInput device HANDLE (avoids per-report syscalls).
     preparsed_cache: HashMap<usize, Vec<u8>>,
     raw_buf: Vec<u8>,
+    report_scratch: Vec<u8>,
 }
 
 impl Default for GamepadChordTracker {
@@ -181,11 +184,12 @@ impl Default for GamepadChordTracker {
             enabled: false,
             btn1: 7,
             btn2: 9,
-            chord_held: false,
+            chord_held_by_dev: HashMap::new(),
             last_trigger: None,
             raw_registered: false,
             preparsed_cache: HashMap::new(),
             raw_buf: Vec::new(),
+            report_scratch: Vec::new(),
         }
     }
 }
@@ -195,21 +199,25 @@ impl GamepadChordTracker {
         self.enabled = enabled;
         self.btn1 = btn1.clamp(1, 32);
         self.btn2 = if btn2 == self.btn1 || btn2 > 32 { 0 } else { btn2 };
-        self.chord_held = false;
+        self.chord_held_by_dev.clear();
     }
 
-    /// Feed currently pressed HID button usages (1-based Usage Page 0x09 indices).
+    /// Feed currently pressed HID button usages (1-based Usage Page 0x09 indices) for `dev_key`.
     /// Returns `true` once on the rising edge when the configured button/chord activates.
-    fn on_pressed_buttons(&mut self, pressed: &[u16], now: Instant) -> bool {
+    fn on_pressed_buttons(&mut self, dev_key: usize, pressed: &[u16], now: Instant) -> bool {
         if !self.enabled || self.btn1 == 0 {
-            self.chord_held = false;
+            self.chord_held_by_dev.clear();
             return false;
+        }
+        if self.chord_held_by_dev.len() >= 32 && !self.chord_held_by_dev.contains_key(&dev_key) {
+            self.chord_held_by_dev.clear();
         }
         let has1 = pressed.contains(&self.btn1);
         let has2 = self.btn2 == 0 || pressed.contains(&self.btn2);
         let active = has1 && has2;
-        if active && !self.chord_held {
-            self.chord_held = true;
+        let held = self.chord_held_by_dev.entry(dev_key).or_insert(false);
+        if active && !*held {
+            *held = true;
             if let Some(prev) = self.last_trigger {
                 if now.duration_since(prev) < Duration::from_millis(1500) {
                     return false;
@@ -219,7 +227,7 @@ impl GamepadChordTracker {
             return true;
         }
         if !active {
-            self.chord_held = false;
+            *held = false;
         }
         false
     }
@@ -255,7 +263,7 @@ unsafe fn set_raw_gamepad_registration(hwnd: HWND, enable: bool) {
                 gp.raw_registered = enable;
                 if !enable {
                     gp.preparsed_cache.clear();
-                    gp.chord_held = false;
+                    gp.chord_held_by_dev.clear();
                 }
                 diag::log_info(
                     "hotkey",
@@ -284,9 +292,10 @@ unsafe fn handle_raw_gamepad_input(lparam: LPARAM, shared: &Arc<HotkeyShared>) {
     }
 
     let fired = HK_GAMEPAD.with(|cell| {
-        let Ok(mut gp) = cell.try_borrow_mut() else {
+        let Ok(mut gp_ref) = cell.try_borrow_mut() else {
             return false;
         };
+        let gp = &mut *gp_ref;
         if !gp.enabled {
             return false;
         }
@@ -365,16 +374,18 @@ unsafe fn handle_raw_gamepad_input(lparam: LPARAM, shared: &Arc<HotkeyShared>) {
         let mut triggered = false;
         let mut usages = [0u16; 64];
         let now = Instant::now();
+        if dw_size_hid > 4096 {
+            return false;
+        }
+        if gp.report_scratch.len() < dw_size_hid {
+            gp.report_scratch.resize(dw_size_hid, 0);
+        }
         for pkt_i in 0..dw_count {
             let p0 = data_start + pkt_i * dw_size_hid;
             let p1 = p0 + dw_size_hid;
             let mut usage_len = usages.len() as u32;
-            // Clone the tiny HID report locally so HidP_GetUsages gets `&mut [u8]` without aliasing `gp`
-            let mut report_local = [0u8; 256];
-            if dw_size_hid > report_local.len() {
-                continue;
-            }
-            report_local[..dw_size_hid].copy_from_slice(&gp.raw_buf[p0..p1]);
+            // Copy into reusable report_scratch (zero per-report alloc, handles reports up to 4 KiB)
+            gp.report_scratch[..dw_size_hid].copy_from_slice(&gp.raw_buf[p0..p1]);
             // Usage Page 0x09 = HID Button Page
             let st = HidP_GetUsages(
                 HidP_Input,
@@ -383,11 +394,11 @@ unsafe fn handle_raw_gamepad_input(lparam: LPARAM, shared: &Arc<HotkeyShared>) {
                 usages.as_mut_ptr(),
                 &mut usage_len,
                 pp_handle,
-                &mut report_local[..dw_size_hid],
+                &mut gp.report_scratch[..dw_size_hid],
             );
             if st.0 >= 0 {
                 let cnt = (usage_len as usize).min(usages.len());
-                if gp.on_pressed_buttons(&usages[..cnt], now) {
+                if gp.on_pressed_buttons(dev_key, &usages[..cnt], now) {
                     triggered = true;
                 }
             }
@@ -1615,7 +1626,7 @@ unsafe fn wnd_proc_inner(
                                 st.live_rec.is_some(),
                                 st.cfg.auto_pause_on_battery,
                                 on_bat,
-                                st.auto_paused_for_lock,
+                                st.auto_paused_for_lock || st.auto_paused_for_privacy,
                                 &mut st.auto_paused_for_suspend,
                                 &mut st.auto_paused_for_battery,
                             );
@@ -2521,6 +2532,7 @@ unsafe fn begin_async_reload_inner(
                     *mb = Some(EngineReloadOutcome {
                         result,
                         notify_toast,
+                        is_profile_switch,
                         finalized_live_rec,
                     });
                 }
@@ -2601,9 +2613,14 @@ unsafe fn handle_engine_ready() {
                 };
                 st.engine = Some(eng);
                 outcome.notify_toast.map(|sub| {
+                    let title = if outcome.is_profile_switch {
+                        tr.ov_title_profile_changed
+                    } else {
+                        tr.ov_title_target_changed
+                    };
                     (
                         OverlayTone::Info,
-                        tr.ov_title_target_changed.to_string(),
+                        title.to_string(),
                         sub,
                         st.cfg.show_save_overlay,
                         st.cfg.monitor_index,
@@ -4116,28 +4133,36 @@ mod tests {
         let mut gp = GamepadChordTracker::default();
         gp.configure(true, 7, 9);
         let t0 = Instant::now();
+        let dev_a = 0x1001usize;
+        let dev_b = 0x2002usize;
 
         // Single button pressed -> no trigger
-        assert!(!gp.on_pressed_buttons(&[7], t0));
-        assert!(!gp.on_pressed_buttons(&[9], t0));
-        // Both buttons pressed -> fires ONCE on rising edge
-        assert!(gp.on_pressed_buttons(&[7, 9], t0));
-        // Still held -> does NOT re-fire
-        assert!(!gp.on_pressed_buttons(&[7, 9], t0 + Duration::from_millis(200)));
-        // Released and re-pressed within 1500ms cooldown -> debounced
-        assert!(!gp.on_pressed_buttons(&[], t0 + Duration::from_millis(300)));
-        assert!(!gp.on_pressed_buttons(&[7, 9], t0 + Duration::from_millis(400)));
+        assert!(!gp.on_pressed_buttons(dev_a, &[7], t0));
+        assert!(!gp.on_pressed_buttons(dev_a, &[9], t0));
+        // Both buttons pressed on Device A -> fires ONCE on rising edge
+        assert!(gp.on_pressed_buttons(dev_a, &[7, 9], t0));
+        // Idle report from a SECOND HID device (e.g. joystick/analog keyboard) must NOT reset
+        // Device A's chord_held latch even after cooldown elapses!
+        assert!(!gp.on_pressed_buttons(dev_b, &[], t0 + Duration::from_millis(200)));
+        assert!(!gp.on_pressed_buttons(dev_a, &[7, 9], t0 + Duration::from_millis(2000)));
+        // Released and re-pressed on Device A within 1500ms cooldown -> debounced
+        assert!(!gp.on_pressed_buttons(dev_a, &[], t0 + Duration::from_millis(2100)));
+        assert!(gp.on_pressed_buttons(dev_a, &[7, 9], t0 + Duration::from_millis(2200)));
+        assert!(!gp.on_pressed_buttons(dev_a, &[], t0 + Duration::from_millis(2300)));
+        assert!(!gp.on_pressed_buttons(dev_a, &[7, 9], t0 + Duration::from_millis(2400)));
         // Released and re-pressed after 1500ms cooldown -> fires again
-        assert!(!gp.on_pressed_buttons(&[], t0 + Duration::from_millis(1600)));
-        assert!(gp.on_pressed_buttons(&[7, 9], t0 + Duration::from_millis(1700)));
+        assert!(!gp.on_pressed_buttons(dev_a, &[], t0 + Duration::from_millis(3800)));
+        assert!(gp.on_pressed_buttons(dev_a, &[7, 9], t0 + Duration::from_millis(3900)));
 
         // Single-button mode (btn2 == 0)
         gp.configure(true, 13, 0);
-        assert!(gp.on_pressed_buttons(&[13], t0 + Duration::from_millis(3500)));
+        assert!(gp.on_pressed_buttons(dev_a, &[13], t0 + Duration::from_millis(6000)));
 
         // Live Win32 RegisterRawInputDevices(RIDEV_INPUTSINK) + RIDEV_REMOVE on HotkeyThread
+        // Use distinct F23 VK (0x86) so parallel hotkey_thread test (F24 / 0x87) never collides
         let shared = make_test_hotkey_shared();
         if let Ok(mut cfg) = shared.hotkey_cfg.lock() {
+            cfg.save_hk.vk_code = 0x86; // VK_F23
             cfg.enable_gamepad = true;
             cfg.gamepad_btn1 = 7;
             cfg.gamepad_btn2 = 9;
