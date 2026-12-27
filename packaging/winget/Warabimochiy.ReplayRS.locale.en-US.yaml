@@ -1,0 +1,29 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: Warabimochiy.ReplayRS
+PackageVersion: 2.4.0
+PackageLocale: en-US
+Publisher: Warabimochiy
+PublisherUrl: https://github.com/Warabimochiy/ReplayRS
+PublisherSupportUrl: https://github.com/Warabimochiy/ReplayRS/issues
+PackageName: ReplayRS
+PackageUrl: https://github.com/Warabimochiy/ReplayRS
+License: MIT
+LicenseUrl: https://github.com/Warabimochiy/ReplayRS/blob/main/LICENSE
+ShortDescription: Ultra-lightweight zero-copy GPU hardware instant replay and screen recorder for Windows
+Description: >-
+  ReplayRS is a single-binary Rust instant replay and screen recorder for Windows 10/11
+  with zero-copy DXGI/WGC GPU capture, hardware H.264/HEVC/AV1 encoding (AMD AMF, NVIDIA NVENC,
+  Intel QSV), chunked slab RAM ring buffer, 1-pass FastStart MP4 muxing, crash-resilient Hybrid MP4
+  live recording, handle-less Process Loopback per-app audio filtering, pure-Rust Mic DSP with
+  optional RNNoise, 3-track MP4 audio, 1-click Discord 10/20 MiB auto-compression, and zero
+  external runtime dependencies.
+Tags:
+  - instant-replay
+  - screen-recorder
+  - gaming
+  - dxgi
+  - gpu
+  - mp4
+ReleaseNotesUrl: https://github.com/Warabimochiy/ReplayRS/releases/tag/v2.4.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

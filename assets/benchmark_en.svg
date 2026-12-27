@@ -62,7 +62,7 @@
   <line x1="476" y1="223" x2="814" y2="223" stroke="#2A2A31" stroke-width="1" />
 
   <text x="476" y="244" class="sans" font-size="11.5" fill="#A1A1AA">FastStart Save &amp; Footprint</text>
-  <text x="814" y="244" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#30D158">402.3 ms · 5.6 MB</text>
+  <text x="814" y="244" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#30D158">402.3 ms · 6.8 MB</text>
   <text x="476" y="260" class="sans" font-size="10.5" fill="#71717A">stts=1 (10,814f) · AMD 559.6 MB / 80 Qt6 + VC++ DLLs</text>
 
   <!-- Bottom KPI Strip (4 Cards) -->

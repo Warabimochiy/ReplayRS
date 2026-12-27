@@ -39,7 +39,7 @@ pub struct StreamMeta {
     pub codec: VideoCodec,
     pub video_bitrate_bps: u32,
     pub video_seq_header: Vec<u8>,
-    pub audio_tracks: usize, // 0, 1, or 2
+    pub audio_tracks: usize, // 0, 1, 2, or 3
     pub audio_bitrate_bps: u32,
     pub audio_user_data: Vec<u8>,
 }
@@ -50,6 +50,7 @@ pub struct ReplaySnapshot {
     pub video: Vec<EncodedVideoPacket>,
     pub audio_track1: Vec<EncodedAudioPacket>,
     pub audio_track2: Vec<EncodedAudioPacket>,
+    pub audio_track3: Vec<EncodedAudioPacket>,
     pub bookmarks: Vec<BookmarkEvent>,
 }
 
@@ -72,6 +73,7 @@ pub struct ReplayRingBuffer {
     keyframe_pts: VecDeque<i64>,
     audio1: VecDeque<EncodedAudioPacket>,
     audio2: VecDeque<EncodedAudioPacket>,
+    audio3: VecDeque<EncodedAudioPacket>,
     bookmarks: VecDeque<BookmarkEvent>,
     slab_pool: SlabPool,
     ram_bytes: usize,
@@ -103,6 +105,11 @@ impl ReplayRingBuffer {
         } else {
             0
         };
+        let a3_cap = if meta.audio_tracks >= 3 {
+            ((keep_sec as usize) * 48).min(32768)
+        } else {
+            0
+        };
         let kf_cap = ((keep_sec as usize) / (gop_sec.max(1) as usize) + 8).min(1024);
         Self {
             meta,
@@ -111,6 +118,7 @@ impl ReplayRingBuffer {
             keyframe_pts: VecDeque::with_capacity(kf_cap),
             audio1: VecDeque::with_capacity(a1_cap),
             audio2: VecDeque::with_capacity(a2_cap),
+            audio3: VecDeque::with_capacity(a3_cap),
             bookmarks: VecDeque::new(),
             slab_pool: SlabPool::new(slab_chunk_bytes),
             ram_bytes: 0,
@@ -146,6 +154,7 @@ impl ReplayRingBuffer {
         self.keyframe_pts.clear();
         self.audio1.clear();
         self.audio2.clear();
+        self.audio3.clear();
         self.bookmarks.clear();
         self.slab_pool.clear();
         self.ram_bytes = 0;
@@ -239,10 +248,10 @@ impl ReplayRingBuffer {
         }
         let latest_pts = pkt.pts_100ns;
         self.ram_bytes += pkt.data.len();
-        if track_idx == 0 {
-            self.audio1.push_back(pkt);
-        } else {
-            self.audio2.push_back(pkt);
+        match track_idx {
+            0 => self.audio1.push_back(pkt),
+            1 => self.audio2.push_back(pkt),
+            _ => self.audio3.push_back(pkt),
         }
         // Always bound audio queues even if video temporarily stalls (e.g., UAC/sleep/window closed)
         let audio_hard_cutoff = latest_pts - (self.max_duration_100ns + 20_000_000);
@@ -354,6 +363,15 @@ impl ReplayRingBuffer {
                 break;
             }
         }
+        while let Some(front) = self.audio3.front() {
+            if front.pts_100ns < audio_cutoff {
+                if let Some(old) = self.audio3.pop_front() {
+                    self.ram_bytes = self.ram_bytes.saturating_sub(old.data.len());
+                }
+            } else {
+                break;
+            }
+        }
         while let Some(front) = self.bookmarks.front() {
             if front.pts_100ns < audio_cutoff {
                 self.bookmarks.pop_front();
@@ -419,6 +437,20 @@ impl ReplayRingBuffer {
             })
             .collect();
 
+        let a3_start = self.audio3.partition_point(|a| a.pts_100ns < base_pts);
+        let a3_end = self.audio3.partition_point(|a| a.pts_100ns <= end_audio_pts);
+        let audio3_out: Vec<EncodedAudioPacket> = self
+            .audio3
+            .iter()
+            .skip(a3_start)
+            .take(a3_end.saturating_sub(a3_start))
+            .map(|a| EncodedAudioPacket {
+                data: a.data.clone(),
+                pts_100ns: (a.pts_100ns - base_pts).max(0),
+                duration_100ns: a.duration_100ns,
+            })
+            .collect();
+
         let bookmarks_out: Vec<BookmarkEvent> = self
             .bookmarks
             .iter()
@@ -434,6 +466,7 @@ impl ReplayRingBuffer {
             video: video_out,
             audio_track1: audio1_out,
             audio_track2: audio2_out,
+            audio_track3: audio3_out,
             bookmarks: bookmarks_out,
         })
     }

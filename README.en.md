@@ -49,7 +49,7 @@ Frames travel from capture through NV12 conversion and hardware encoding entirel
 | **Idle SSD Writes** | `0 ops / 0 B` (RAM buffer mode) | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
 | **Settings UI CPU / Memory** | `0.000%` / `502.86 MB` WS (`992.78 MB` Priv + `404.76 MB` VRAM, always resident) | **`0.000%` / `0 MB`** (closed) | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
 | **Private RAM / Handles / Threads** | `854.4 MB` / `2,147` / `112` (suite `2.10 GB` / `8,428` / `297`) | `~82–87 MB` WS / **`1,333` handles** | — |
-| **Install / Binary Size** | `559.6 MB` (`CNext` dir, `258` DLLs in UI) | **`~5.6 MB`** single `.exe` (`5.74 MiB` installer) | **~99× smaller** |
+| **Install / Binary Size** | `559.6 MB` (`CNext` dir, `258` DLLs in UI) | **`6.8 MB`** single `.exe` (incl. embedded RNNoise) | **~82× smaller** |
 
 <sub>\* AMD sample: `unknown_replay_2026.12.27-21.45.mp4` (`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB, `>17.5 ms = 0`, 361 IDR). \*\* ReplayRS clip: `VALORANT_2026-12-26_22-28-14.mp4` (1440p60 HEVC / 180.23 s, `>17.5 ms = 0`). Full 4-process breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).</sub>
 
@@ -97,8 +97,8 @@ Extract a Portable ZIP from [GitHub Releases](https://github.com/Warabimochiy/Re
 | --- | --- |
 | **Capture** | Full Monitor (`DXGI` instant cursor retry + automatic `WGC` fallback on hybrid GPUs) · Per-Window (**Minimized exclusive-fullscreen `[Min]` & Virtual Desktop discovery for PUBG etc.** / deferred WGC attach & auto re-attach) · Multi-monitor mixed-DPI interactive Region crop · Hardware HDR→SDR tone mapping · `15–120 fps` |
 | **Encoding & Buffer** | **AV1 / HEVC / H.264** · Multi-vendor HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · **EcoQoS opt-out (`StateMask=0`) + MMCSS (`Capture`/`Pro Audio`) + opt-in `+1` GPU priority** · Compact NV12 pool (`6–8`, queue `3–5`) & WGC `2` buffers (`93.89 MB` VRAM) · `ICodecAPI::IsModifiable` hygiene / `Speed`·`Balanced` / optional `DPB=1` · **Smart Idle VFR (`Trim()`)** · Exact rational `60.000 fps` · `5–600 s` RAM buffer |
-| **Audio** | Event-driven **WASAPI** (system loopback + mic) · **Lock-free SPSC ring (`32,768` samples) + 22 ms offset-compensated min-queue-depth EMA drift PLL + exact rational AAC PTS (`0.000 ms/hr` drift)** · **Pure-Rust Mic DSP (80 Hz HPF + 150 ms hold Noise Gate + Compressor / Limiter)** · `DATA_DISCONTINUITY` tracking · Auto default-device switching (`IMMNotificationClient`) · Built-in BT HFP & 5.1/7.1 resampler/downmixer · ISO-standard 1/2-track AAC-LC (`System Audio` / `Microphone`) |
-| **Saving & Live Rec** | **Pure-Rust 1-Pass FastStart MP4** (`1.35 GiB` in **`402.3 ms`**) · **Crash-Resilient Pure-Rust Hybrid MP4 Live Rec** (1 s GOP fragment flush + ms-level zero-copy Soft-Remux + in-place Repair UI) · **Chunked Slab Ring Buffer (`Arc<SlabChunk>`, >99% fewer allocs)** · **Secondary Quick Save hotkey (e.g. last 30 s, 0 extra RAM) & Timeline Bookmarks (QuickTime MP4 chapter markers)** · **Lossless 1 s GOP trim, 1-click Discord 10/20 MiB auto-compression & `CF_HDROP` clipboard copy (`Ctrl+V` into Discord)** · Sleep/Lock/Battery/Privacy auto-pause & 5 s MFT hang watchdog |
+| **Audio** | Event-driven **WASAPI** + **Handle-less Process Loopback (Per-App Audio Isolation / Exclude Discord·Spotify, Win11 24H2+ official + pre-24H2 OBS #8064 guard)** · **Lock-free SPSC ring (`32,768` samples) + 22 ms min-depth EMA drift PLL + exact rational AAC PTS (`0.000 ms/hr`)** · **Pure-Rust Mic DSP (80 Hz HPF + opt-in Pure-Rust RNNoise AI denoiser + 150 ms Noise Gate + Compressor / Limiter)** · **ISO 1 / 2 / 3-Track AAC-LC (3-track: Track 1 `Mixed Audio` default=1 + `System Audio` + `Microphone`)** · Auto device hot-switch · BT HFP & 5.1/7.1 resampler |
+| **Saving & Live Rec** | **Pure-Rust 1-Pass FastStart MP4** (`1.35 GiB` in **`402–422 ms`**) · **Crash-Resilient Pure-Rust Hybrid MP4 Live Rec** (1 s GOP flush + ms-level zero-copy Soft-Remux + Repair UI) · **Chunked Slab Ring (`Arc<SlabChunk>`, >99% fewer allocs)** · **Secondary Quick Save, Timeline Bookmarks (MP4 chapters + YouTube copy), Zero-Polling RawInput Gamepad Hotkeys & Per-App Auto Profiles (3 s debounce)** · **Lossless 1 s GOP trim, GPU `ID3D11VideoProcessor` Discord 10/20 MiB Auto-Compression (`1.15–1.31 s`) & `CF_HDROP` clipboard copy** · Sleep/Lock/Battery/Privacy auto-pause & 5 s MFT hang watchdog |
 | **UI, HUD, Tray & Updates** | 7-page Apple HIG × Fluent 2 × Linear dark UI (`Ctrl+K` multilingual search & live non-disruptive config reload) · **Built-in version display & WinHTTP + SHA-256 auto-updater** · **Software Direct2D** Acrylic HUD toast & `● REC` pill (`0.00 MB` VRAM leak · `WDA_EXCLUDEFROMCAPTURE` default ON) · Self-healing 3-state tray · Synthesized "Velvet Double Tap" chime |
 | **i18n & Migration** | **4-language runtime hot-reload** (`Auto` / `JA` / `EN` / `ZH-CN` / `KO`) · Portable mode · Transparent legacy `AmdReplayRS` config & autostart migration |
 
@@ -174,7 +174,7 @@ We explicitly distinguish **live-verified hardware** from **implemented but not 
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ Verified Live | Tested on Windows 11 Pro 26H2 (Build 26300) |
 | **OS** | Windows 10 (1809–22H2) | 🧪 Implemented / Unverified on HW | Build checks & API fallbacks implemented; physical Win10 host untested |
-| **Arch** | x64 (`x86_64`) & x86 (`i686`) | ✅ Verified Live | CI (zero `VCRUNTIME140` gate + Linux Miri core check) + 78/78 workspace unit tests (`71` root + `7` `replayrs-core`) on both targets; x64 live HW + `ffmpeg` 12/12 E2E verified (incl. Hybrid repair, lossless trim, Discord 10 MiB compress & MP4 chapters) |
+| **Arch** | x64 (`x86_64`) & x86 (`i686`) | ✅ Verified Live | CI (zero `VCRUNTIME140` gate + headless WARP/CPU-MFT E2E + Linux Miri core check) + **83/83** workspace tests (`76` root + `7` `replayrs-core`) on both targets; x64 live HW + `ffmpeg` **13/13** E2E verified (incl. Win11 24H2+ Process Loopback, 3-track MP4, RNNoise, GPU VP Discord 10 MiB, Hybrid repair, lossless trim & chapters) |
 | **Arch** | ARM64 (`aarch64`) | ⚠️ Unverified | Runs under Win11 x64 emulation; native ARM64 build untested |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ Verified Live | Verified H.264 / HEVC / AV1 HW capture on Radeon RX 9070 XT (`93.89 MB` VRAM) |
 | **GPU** | NVIDIA (NVENC) | ✅ Tester Verified | Tester verification completed on NVIDIA GeForce RTX 5070 Ti |
@@ -182,7 +182,7 @@ We explicitly distinguish **live-verified hardware** from **implemented but not 
 | **GPU** | CPU Software H.264 Fallback | ✅ Verified Live | Verified via `hw_e2e_software_cpu_fallback_h264` |
 | **Capture** | DXGI / Region / WGC Window & Monitor | ✅ Verified Live | Verified on `2560×1440@200Hz` (125% DPI) + `1080×1920` |
 | **Capture** | HDR10 / scRGB → SDR Tone Mapping | 🧪 Implemented / Unverified on HW | `DuplicateOutput1` & WGC fp16 implemented; physical HDR display untested |
-| **Audio** | WASAPI Loopback, Mic, 1/2-Track AAC | ✅ Verified Live | Verified via HW E2E tests |
+| **Audio** | WASAPI Loopback, Process Loopback (Win11 24H2+), Mic DSP/RNNoise, 1/2/3-Track AAC | ✅ Verified Live | Live-verified Process Loopback, 3-track ISO ordering (`Mixed`/`System`/`Mic`) & RNNoise on Win11 Build 26300 via HW E2E + `ffprobe` |
 | **Audio** | Bluetooth HFP / 5.1–7.1 Surround Fallback | 🧪 Unit-Tested / Unverified on HW | Resampler & surround downmix unit-tested; physical BT/surround HW untested |
 | **Output** | MP4 FastStart & Universal Installer | ✅ Verified Live | Verified `moov`/`stco`/`co64` & Inno Setup 6.7.3 install/uninstall |
 | **Out of Scope** | Windows 7/8/8.1, Linux/macOS, RTMP | ❌ Not Supported | Windows 10/11 native recorder only |
@@ -200,7 +200,7 @@ Prerequisites: **Rust (stable, edition 2021)** + **Visual Studio Build Tools (Wi
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# Run 78 hardware-independent workspace unit tests (71 root + 7 replayrs-core) / 12 live E2E tests (11 HW + 1 WinHTTP)
+# Run 83 workspace unit + headless CI E2E tests (76 root + 7 replayrs-core) / 13 live E2E tests (12 HW + 1 WinHTTP)
 cargo test --workspace
 cargo test -- --ignored --test-threads=1
 

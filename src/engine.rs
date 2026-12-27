@@ -93,6 +93,7 @@ impl ReplayEngine {
         ) {
             (false, false, _) => 0,
             (true, true, AudioTrackMode::SeparateTwoTracks) => 2,
+            (true, true, AudioTrackMode::MixedPlusSeparateThreeTracks) => 3,
             _ => 1,
         };
 

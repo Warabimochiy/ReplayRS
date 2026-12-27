@@ -93,20 +93,29 @@ fn write_snapshot_mp4_inner(
     let t_moov = std::time::Instant::now();
 
     // 3. Compute exact monotonic timestamps, edit-list offsets & durations for video (90kHz) and audio (48kHz).
-    let (video_deltas, video_dur_90k, video_keyframes) =
-        compute_video_timing(&snapshot.video, &snapshot.audio_track1, &snapshot.audio_track2, fps);
+    let (video_deltas, video_dur_90k, video_keyframes) = compute_video_timing(
+        &snapshot.video,
+        &snapshot.audio_track1,
+        &snapshot.audio_track2,
+        &snapshot.audio_track3,
+        fps,
+    );
 
     let base_v_100ns = snapshot.video[0].pts_100ns.max(0);
     let has_a1 = !snapshot.audio_track1.is_empty();
     let has_a2 = !snapshot.audio_track2.is_empty();
+    let has_a3 = !snapshot.audio_track3.is_empty();
     let a1_timing = compute_audio_timing(&snapshot.audio_track1, base_v_100ns);
     let a2_timing = compute_audio_timing(&snapshot.audio_track2, base_v_100ns);
+    let a3_timing = compute_audio_timing(&snapshot.audio_track3, base_v_100ns);
 
     let a1_track_dur_90k = a1_timing.track_dur_90k();
     let a2_track_dur_90k = a2_timing.track_dur_90k();
+    let a3_track_dur_90k = a3_timing.track_dur_90k();
     let movie_dur_90k = video_dur_90k
         .max(a1_track_dur_90k)
         .max(a2_track_dur_90k)
+        .max(a3_track_dur_90k)
         .max(1);
 
     let asc = extract_audio_specific_config(&snapshot.meta.audio_user_data);
@@ -117,6 +126,7 @@ fn write_snapshot_mp4_inner(
         &payload_idx.sizes,
         &snapshot.audio_track1,
         &snapshot.audio_track2,
+        &snapshot.audio_track3,
     );
 
     let chapters = prepare_chapters(&snapshot.bookmarks, movie_dur_90k);
@@ -155,6 +165,10 @@ fn write_snapshot_mp4_inner(
         &a2_timing,
         &snapshot.audio_track2,
         &plan.a2_chunks,
+        has_a3,
+        &a3_timing,
+        &snapshot.audio_track3,
+        &plan.a3_chunks,
         &asc,
         snapshot.meta.audio_bitrate_bps,
         chapters.as_ref(),
@@ -185,6 +199,10 @@ fn write_snapshot_mp4_inner(
             &a2_timing,
             &snapshot.audio_track2,
             &plan.a2_chunks,
+            has_a3,
+            &a3_timing,
+            &snapshot.audio_track3,
+            &plan.a3_chunks,
             &asc,
             snapshot.meta.audio_bitrate_bps,
             chapters.as_ref(),
@@ -214,6 +232,10 @@ fn write_snapshot_mp4_inner(
         &a2_timing,
         &snapshot.audio_track2,
         &plan.a2_chunks,
+        has_a3,
+        &a3_timing,
+        &snapshot.audio_track3,
+        &plan.a3_chunks,
         &asc,
         snapshot.meta.audio_bitrate_bps,
         chapters.as_ref(),
@@ -294,6 +316,12 @@ fn write_snapshot_mp4_inner(
                         .map_err(|e| format!("write audio2 mdat: {}", e))?;
                 }
             }
+            ChunkRef::Audio3(start, end) => {
+                for pkt in &snapshot.audio_track3[start..end] {
+                    w.write_all(&pkt.data)
+                        .map_err(|e| format!("write audio3 mdat: {}", e))?;
+                }
+            }
         }
     }
 
@@ -327,12 +355,14 @@ enum ChunkRef {
     Video(usize, usize),
     Audio1(usize, usize),
     Audio2(usize, usize),
+    Audio3(usize, usize),
 }
 
 struct InterleavePlan {
     v_chunks: Vec<TrackChunk>,
     a1_chunks: Vec<TrackChunk>,
     a2_chunks: Vec<TrackChunk>,
+    a3_chunks: Vec<TrackChunk>,
     order: Vec<ChunkRef>,
     total_mdat_bytes: u64,
 }
@@ -342,21 +372,24 @@ fn plan_interleaved_chunks(
     video_sizes: &[u32],
     audio1: &[EncodedAudioPacket],
     audio2: &[EncodedAudioPacket],
+    audio3: &[EncodedAudioPacket],
 ) -> InterleavePlan {
     const CHUNK_SPAN_100NS: i64 = 10_000_000; // 1.0 second chunks
 
     let mut v_chunks = Vec::new();
     let mut a1_chunks = Vec::new();
     let mut a2_chunks = Vec::new();
+    let mut a3_chunks = Vec::new();
     let mut order = Vec::new();
     let mut offset = 0u64;
 
     let mut vi = 0usize;
     let mut a1i = 0usize;
     let mut a2i = 0usize;
+    let mut a3i = 0usize;
     let mut window_end = CHUNK_SPAN_100NS;
 
-    while vi < video.len() || a1i < audio1.len() || a2i < audio2.len() {
+    while vi < video.len() || a1i < audio1.len() || a2i < audio2.len() || a3i < audio3.len() {
         let mut progressed = false;
 
         if vi < video.len() {
@@ -410,12 +443,30 @@ fn plan_interleaved_chunks(
             }
         }
 
+        if a3i < audio3.len() {
+            let start = a3i;
+            while a3i < audio3.len() && audio3[a3i].pts_100ns < window_end {
+                a3i += 1;
+            }
+            if a3i > start {
+                let bytes: u64 = audio3[start..a3i].iter().map(|p| p.data.len() as u64).sum();
+                a3_chunks.push(TrackChunk {
+                    sample_count: (a3i - start) as u32,
+                    rel_mdat_offset: offset,
+                });
+                order.push(ChunkRef::Audio3(start, a3i));
+                offset += bytes;
+                progressed = true;
+            }
+        }
+
         if !progressed {
             // Advance window directly to the earliest remaining packet
             let next_pts = [
                 video.get(vi).map(|p| p.pts_100ns),
                 audio1.get(a1i).map(|p| p.pts_100ns),
                 audio2.get(a2i).map(|p| p.pts_100ns),
+                audio3.get(a3i).map(|p| p.pts_100ns),
             ]
             .into_iter()
             .flatten()
@@ -431,6 +482,7 @@ fn plan_interleaved_chunks(
         v_chunks,
         a1_chunks,
         a2_chunks,
+        a3_chunks,
         order,
         total_mdat_bytes: offset,
     }
@@ -458,6 +510,7 @@ fn compute_video_timing(
     video: &[EncodedVideoPacket],
     audio1: &[EncodedAudioPacket],
     audio2: &[EncodedAudioPacket],
+    audio3: &[EncodedAudioPacket],
     fps: u32,
 ) -> (Vec<(u32, u32)>, u64, Vec<u32>) {
     const MAX_INTERNAL_GAP_90K: i64 = (MOVIE_TIMESCALE as i64) * 60; // preserve up to 60s VFR pauses
@@ -474,6 +527,12 @@ fn compute_video_timing(
         .unwrap_or(0)
         .max(
             audio2
+                .last()
+                .map(|p| p.pts_100ns + p.duration_100ns.max(1))
+                .unwrap_or(0),
+        )
+        .max(
+            audio3
                 .last()
                 .map(|p| p.pts_100ns + p.duration_100ns.max(1))
                 .unwrap_or(0),
@@ -1316,6 +1375,10 @@ fn build_moov(
     a2_timing: &AudioTrackTiming,
     a2_pkts: &[EncodedAudioPacket],
     a2_chunks: &[TrackChunk],
+    has_a3: bool,
+    a3_timing: &AudioTrackTiming,
+    a3_pkts: &[EncodedAudioPacket],
+    a3_chunks: &[TrackChunk],
     asc: &[u8],
     audio_bitrate_bps: u32,
     chapters: Option<&PreparedChapters>,
@@ -1324,15 +1387,18 @@ fn build_moov(
     use_co64: bool,
 ) -> Vec<u8> {
     let mut next_track_id = 2u32;
-    // Standard ISO/IEC 14496-12 & FFmpeg/OBS track layout: place Audio Track 1 (System/Game)
-    // FIRST (`track_id=2`, `flags=0x03`, `alternate_group=1`, `hdlr="System Audio"`) and
-    // Audio Track 2 (Microphone) SECOND (`track_id=3`, `flags=0x02`, `alternate_group=1`,
-    // `hdlr="Microphone"`). Standard players & NLEs (VLC, FFmpeg, Discord, Chrome, Premiere,
-    // DaVinci Resolve) select System/Game audio as default Track 1 (`0:a:0`) while keeping
-    // Microphone cleanly separated as Track 2 (`0:a:1`). (Note: legacy Windows Media Player /
-    // `mfmp4srcsnk.dll` enumerates MP4 `trak` boxes in reverse order and ignores `tkhd.flags`,
-    // the same Microsoft quirk affecting OBS Studio 2-track MP4s.)
-    let two_audio = has_a1 && has_a2;
+    // Standard ISO/IEC 14496-12 & FFmpeg/OBS track layout:
+    // - 3-track mode (`MixedPlusSeparateThreeTracks`):
+    //   Track 1 = "Mixed Audio" (`flags=0x03`, `alternate_group=1`, default=1 for Discord/Chrome/Photos),
+    //   Track 2 = "System Audio" (`flags=0x02`, `alternate_group=1`),
+    //   Track 3 = "Microphone" (`flags=0x02`, `alternate_group=1`).
+    // - 2-track mode (`SeparateTwoTracks`):
+    //   Track 1 = "System Audio" (`flags=0x03`, `alternate_group=1`),
+    //   Track 2 = "Microphone" (`flags=0x02`, `alternate_group=1`).
+    // - 1-track mode: Track 1 = "SoundHandler" (`flags=0x03`, `alternate_group=0`).
+    let three_audio = has_a1 && has_a2 && has_a3;
+    let two_audio = has_a1 && has_a2 && !has_a3;
+    let multi_audio = three_audio || two_audio;
     let a1_tid = if has_a1 {
         let id = next_track_id;
         next_track_id += 1;
@@ -1341,6 +1407,13 @@ fn build_moov(
         None
     };
     let a2_tid = if has_a2 {
+        let id = next_track_id;
+        next_track_id += 1;
+        Some(id)
+    } else {
+        None
+    };
+    let a3_tid = if has_a3 {
         let id = next_track_id;
         next_track_id += 1;
         Some(id)
@@ -1374,11 +1447,18 @@ fn build_moov(
     ));
 
     if let Some(tid) = a1_tid {
+        let a1_label: &[u8] = if three_audio {
+            b"Mixed Audio\0"
+        } else if two_audio {
+            b"System Audio\0"
+        } else {
+            b"SoundHandler\0"
+        };
         body.extend_from_slice(&build_audio_trak(
             tid,
-            if two_audio { b"System Audio\0" } else { b"SoundHandler\0" },
-            0x03, // track_enabled | track_in_movie
-            if two_audio { 1 } else { 0 },
+            a1_label,
+            0x03, // track_enabled | track_in_movie (default=1)
+            if multi_audio { 1 } else { 0 },
             a1_timing,
             a1_pkts,
             a1_chunks,
@@ -1389,14 +1469,36 @@ fn build_moov(
         ));
     }
     if let Some(tid) = a2_tid {
+        let a2_label: &[u8] = if three_audio {
+            b"System Audio\0"
+        } else if two_audio {
+            b"Microphone\0"
+        } else {
+            b"SoundHandler\0"
+        };
         body.extend_from_slice(&build_audio_trak(
             tid,
-            if two_audio { b"Microphone\0" } else { b"SoundHandler\0" },
-            if two_audio { 0x02 } else { 0x03 }, // track_in_movie (non-default alternate in 2-track)
-            if two_audio { 1 } else { 0 },
+            a2_label,
+            if multi_audio { 0x02 } else { 0x03 },
+            if multi_audio { 1 } else { 0 },
             a2_timing,
             a2_pkts,
             a2_chunks,
+            asc,
+            audio_bitrate_bps,
+            base_mdat_offset,
+            use_co64,
+        ));
+    }
+    if let Some(tid) = a3_tid {
+        body.extend_from_slice(&build_audio_trak(
+            tid,
+            b"Microphone\0",
+            0x02, // track_in_movie (non-default alternate in 3-track)
+            1,
+            a3_timing,
+            a3_pkts,
+            a3_chunks,
             asc,
             audio_bitrate_bps,
             base_mdat_offset,
@@ -2165,6 +2267,7 @@ mod tests {
             video,
             audio_track1: a1,
             audio_track2: a2,
+            audio_track3: Vec::new(),
             bookmarks: Vec::new(),
         };
 
@@ -2200,6 +2303,7 @@ mod tests {
             video: Vec::new(),
             audio_track1: Vec::new(),
             audio_track2: Vec::new(),
+            audio_track3: Vec::new(),
             bookmarks: Vec::new(),
         };
         assert!(write_snapshot_mp4_single_pass(&empty, &out).is_err());
@@ -2230,6 +2334,7 @@ mod tests {
             }],
             audio_track1: Vec::new(),
             audio_track2: Vec::new(),
+            audio_track3: Vec::new(),
             bookmarks: Vec::new(),
         };
         write_snapshot_mp4_single_pass(&snap, &out)
@@ -2265,7 +2370,7 @@ mod tests {
                 is_keyframe: i == 0,
             });
         }
-        let (_stts165, dur165, _kf) = compute_video_timing(&v165, &[], &[], 165);
+        let (_stts165, dur165, _kf) = compute_video_timing(&v165, &[], &[], &[], 165);
         // Expected: 10.0s = 900,000 ticks (allow ±1 frame = ±546 ticks)
         assert!(
             (dur165 as i64 - 900_000).abs() <= 600,
@@ -2288,7 +2393,7 @@ mod tests {
                 is_keyframe: false,
             },
         ];
-        let (stts_vfr, dur_vfr, _) = compute_video_timing(&v_vfr, &[], &[], 60);
+        let (stts_vfr, dur_vfr, _) = compute_video_timing(&v_vfr, &[], &[], &[], 60);
         assert_eq!(stts_vfr[0], (1, 720_000), "8s VFR gap must be preserved");
         assert!(dur_vfr >= 721_500);
 
@@ -2333,6 +2438,7 @@ mod tests {
             video: v_vfr,
             audio_track1: a_off,
             audio_track2: Vec::new(),
+            audio_track3: Vec::new(),
             bookmarks: Vec::new(),
         };
         write_snapshot_mp4_single_pass(&snap, &out).expect("write with elst + High avcC");
@@ -2470,6 +2576,7 @@ mod tests {
             video: v_nonzero.clone(),
             audio_track1: a_aligned,
             audio_track2: Vec::new(),
+            audio_track3: Vec::new(),
             bookmarks: Vec::new(),
         };
         write_snapshot_mp4_single_pass(&snap_aligned, &out_aligned).unwrap();
@@ -2485,6 +2592,7 @@ mod tests {
             video: v_nonzero,
             audio_track1: a_late,
             audio_track2: Vec::new(),
+            audio_track3: Vec::new(),
             bookmarks: Vec::new(),
         };
         write_snapshot_mp4_single_pass(&snap_late, &out_late).unwrap();
@@ -2622,6 +2730,7 @@ mod tests {
             video,
             audio_track1: a1,
             audio_track2: a2,
+            audio_track3: Vec::new(),
             bookmarks: Vec::new(),
         };
         write_snapshot_mp4_single_pass(&snap, &out).unwrap();
@@ -2703,7 +2812,7 @@ mod tests {
             })
             .collect();
 
-        let (v_stts, v_dur, _) = compute_video_timing(&video, &audio, &[], 60);
+        let (v_stts, v_dur, _) = compute_video_timing(&video, &audio, &[], &[], 60);
         assert_eq!(v_stts, vec![(60, 1500)], "CFR clip with 35ms AAC tail must keep stts_entries == 1");
         assert_eq!(v_dur, 90_000);
 
@@ -2722,6 +2831,7 @@ mod tests {
             video,
             audio_track1: audio,
             audio_track2: Vec::new(),
+            audio_track3: Vec::new(),
             bookmarks: Vec::new(),
         };
         write_snapshot_mp4_single_pass(&snap, &out).expect("CFR pasp write should succeed");
@@ -2777,6 +2887,7 @@ mod tests {
             video,
             audio_track1: Vec::new(),
             audio_track2: Vec::new(),
+            audio_track3: Vec::new(),
             bookmarks: vec![
                 BookmarkEvent {
                     pts_100ns: 10_000_000, // 1.0s

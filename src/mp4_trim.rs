@@ -20,7 +20,15 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::UI::Shell::DROPFILES;
 
 const CF_HDROP_FMT: u32 = 15;
+const CF_UNICODETEXT_FMT: u32 = 13;
 const COPY_BUF_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mp4ChapterEntry {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub title: String,
+}
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -31,6 +39,7 @@ pub struct Mp4ClipSummary {
     pub width: u32,
     pub height: u32,
     pub audio_tracks: usize,
+    pub chapter_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +96,12 @@ pub fn inspect_mp4_summary(path: &Path) -> Result<Mp4ClipSummary, String> {
         .iter()
         .filter(|t| &t.handler_type == b"soun")
         .count();
+    let chapter_count = parsed
+        .tracks
+        .iter()
+        .find(|t| &t.handler_type == b"text" || &t.handler_type == b"sbtl")
+        .map(|t| t.sample_sizes.len())
+        .unwrap_or(0);
     Ok(Mp4ClipSummary {
         duration_sec,
         video_frames: v.sample_sizes.len(),
@@ -98,7 +113,139 @@ pub fn inspect_mp4_summary(path: &Path) -> Result<Mp4ClipSummary, String> {
         width: v.width,
         height: v.height,
         audio_tracks,
+        chapter_count,
     })
+}
+
+/// Extract embedded QuickTime/ISO BMFF `text` chapter markers from an MP4 file.
+pub fn extract_mp4_chapters(path: &Path) -> Result<Vec<Mp4ChapterEntry>, String> {
+    let mut f = File::open(path).map_err(|e| format!("open mp4: {}", e))?;
+    let parsed = parse_mp4_moov(&mut f)?;
+    let Some(t) = parsed
+        .tracks
+        .iter()
+        .find(|t| &t.handler_type == b"text" || &t.handler_type == b"sbtl")
+    else {
+        return Ok(Vec::new());
+    };
+    let ts = t.timescale.max(1) as f64;
+    let cap = t.sample_sizes.len().min(1024);
+    let mut out = Vec::with_capacity(cap);
+    let mut buf = Vec::new();
+    for i in 0..cap {
+        let sz = (t.sample_sizes[i] as usize).min(4096);
+        if sz < 2 {
+            continue;
+        }
+        buf.resize(sz, 0);
+        f.seek(SeekFrom::Start(t.sample_offsets[i]))
+            .map_err(|e| format!("seek chapter: {}", e))?;
+        f.read_exact(&mut buf)
+            .map_err(|e| format!("read chapter: {}", e))?;
+        let text_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+        let clamped = text_len.min(buf.len() - 2);
+        let title = String::from_utf8_lossy(&buf[2..2 + clamped])
+            .trim()
+            .to_string();
+        let start_sec = t.sample_dts[i] as f64 / ts;
+        let end_sec = (t.sample_dts[i].saturating_add(t.sample_durs[i] as u64)) as f64 / ts;
+        out.push(Mp4ChapterEntry {
+            start_sec,
+            end_sec,
+            title: if title.is_empty() {
+                format!("Chapter {}", i + 1)
+            } else {
+                title
+            },
+        });
+    }
+    Ok(out)
+}
+
+/// Format extracted chapters as YouTube description timestamps (`00:00 Start\n01:23 Clutch`).
+pub fn format_chapters_youtube(chapters: &[Mp4ChapterEntry]) -> String {
+    let has_hours = chapters.iter().any(|c| c.start_sec >= 3600.0);
+    let mut out = String::new();
+    for ch in chapters {
+        let total = ch.start_sec.max(0.0).floor() as u64;
+        let h = total / 3600;
+        let m = (total % 3600) / 60;
+        let s = total % 60;
+        if has_hours {
+            out.push_str(&format!("{:02}:{:02}:{:02} {}\n", h, m, s, ch.title));
+        } else {
+            out.push_str(&format!("{:02}:{:02} {}\n", m, s, ch.title));
+        }
+    }
+    out
+}
+
+/// Format extracted chapters as a standard CMX 3600 `.edl` marker sheet for Premiere / DaVinci Resolve.
+#[allow(dead_code)]
+pub fn format_chapters_edl(title: &str, chapters: &[Mp4ChapterEntry], fps: u32) -> String {
+    let fps_safe = fps.clamp(24, 60);
+    let fmt_tc = |sec: f64| -> String {
+        let total_frames = (sec.max(0.0) * fps_safe as f64).round() as u64;
+        let f = total_frames % fps_safe as u64;
+        let total_s = total_frames / fps_safe as u64;
+        let s = total_s % 60;
+        let m = (total_s / 60) % 60;
+        let h = (total_s / 3600) % 24;
+        format!("{:02}:{:02}:{:02}:{:02}", h, m, s, f)
+    };
+    let mut out = format!("TITLE: {}\nFCM: NON-DROP FRAME\n\n", title.trim());
+    for (idx, ch) in chapters.iter().enumerate() {
+        let tc = fmt_tc(ch.start_sec);
+        let tc_end = fmt_tc(ch.start_sec + 1.0 / fps_safe as f64);
+        out.push_str(&format!(
+            "{:03}  001      V     C        {} {} {} {}\n",
+            idx + 1,
+            tc,
+            tc_end,
+            tc,
+            tc_end
+        ));
+        out.push_str(&format!(" |C:ResolveColorBlue |M:{} |D:1\n\n", ch.title));
+    }
+    out
+}
+
+/// Copy UTF-8 text onto the Windows clipboard as `CF_UNICODETEXT`.
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0u16)).collect();
+    let total_bytes = wide.len() * 2;
+    unsafe {
+        let hmem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, total_bytes)
+            .map_err(|e| format!("GlobalAlloc(CF_UNICODETEXT): {}", e))?;
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            return Err("GlobalLock failed".to_string());
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !opened {
+            let _ = GlobalFree(hmem);
+            return Err("OpenClipboard failed".to_string());
+        }
+        let _ = EmptyClipboard();
+        let res = SetClipboardData(CF_UNICODETEXT_FMT, HANDLE(hmem.0));
+        let _ = CloseClipboard();
+        if res.is_err() {
+            let _ = GlobalFree(hmem);
+            return Err("SetClipboardData(CF_UNICODETEXT) failed".to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Keyframe-aligned lossless fast trim of `src_path` over `[start_sec .. end_sec]` into `dst_path`
@@ -1021,6 +1168,7 @@ mod tests {
             video,
             audio_track1: a1,
             audio_track2: Vec::new(),
+            audio_track3: Vec::new(),
             bookmarks: Vec::new(),
         };
         write_snapshot_mp4_single_pass(&snap, &src).expect("write src");
@@ -1213,6 +1361,91 @@ mod tests {
                 idx
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_chapters_and_format_youtube_edl_and_three_track_trim() {
+        let dir = std::env::temp_dir().join("replayrs_mp4_trim_chapters_3t_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("three_track_chapters.mp4");
+        let dst = dir.join("three_track_trimmed.mp4");
+
+        let sps_pps: Vec<u8> = vec![
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9, 0x40,
+            0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80,
+        ];
+        let video: Vec<EncodedVideoPacket> = (0..180i64)
+            .map(|f| EncodedVideoPacket {
+                data: PacketBytes::from(if f % 60 == 0 {
+                    vec![0, 0, 0, 1, 0x65, 0x88, 0x84, 0xAA]
+                } else {
+                    vec![0, 0, 0, 1, 0x41, 0x9A, 0x22, 0x55]
+                }),
+                pts_100ns: ((f as u128 * 10_000_000) / 60) as i64,
+                duration_100ns: 166_667,
+                is_keyframe: f % 60 == 0,
+            })
+            .collect();
+        let make_audio = |tag: u8| -> Vec<EncodedAudioPacket> {
+            (0..140i64)
+                .map(|a| EncodedAudioPacket {
+                    data: PacketBytes::from([0x21u8, tag, (a & 0xFF) as u8, 0x60, 0x8C, 0x1C].as_slice()),
+                    pts_100ns: ((a as u128 * 1024 * 10_000_000) / 48_000) as i64,
+                    duration_100ns: 213_333,
+                })
+                .collect()
+        };
+        let snap = ReplaySnapshot {
+            meta: StreamMeta {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                codec: VideoCodec::H264,
+                video_bitrate_bps: 20_000_000,
+                video_seq_header: sps_pps,
+                audio_tracks: 3,
+                audio_bitrate_bps: 192_000,
+                audio_user_data: vec![0, 0, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x90],
+            },
+            video,
+            audio_track1: make_audio(1),
+            audio_track2: make_audio(2),
+            audio_track3: make_audio(3),
+            bookmarks: vec![
+                crate::ring_buffer::BookmarkEvent {
+                    pts_100ns: 10_000_000,
+                    label: "First Kill".to_string(),
+                },
+                crate::ring_buffer::BookmarkEvent {
+                    pts_100ns: 20_000_000,
+                    label: "Ace 勝利".to_string(),
+                },
+            ],
+        };
+        write_snapshot_mp4_single_pass(&snap, &src).expect("write 3-track chaptered mp4");
+
+        let sum = inspect_mp4_summary(&src).expect("inspect 3-track");
+        assert_eq!(sum.audio_tracks, 3);
+        assert_eq!(sum.chapter_count, 3); // Start + First Kill + Ace
+
+        let chs = extract_mp4_chapters(&src).expect("extract chapters");
+        assert_eq!(chs.len(), 3);
+        assert_eq!(chs[0].title, "Start");
+        assert_eq!(chs[1].title, "First Kill");
+        assert_eq!(chs[2].title, "Ace 勝利");
+        let yt = format_chapters_youtube(&chs);
+        assert!(yt.contains("00:00 Start\n00:01 First Kill\n00:02 Ace 勝利\n"), "got:\n{}", yt);
+        let edl = format_chapters_edl("Clutch", &chs, 60);
+        assert!(edl.contains("TITLE: Clutch") && edl.contains("|M:Ace 勝利"));
+
+        // Verify lossless trim preserves all 3 audio tracks cleanly
+        let rep = trim_mp4_lossless(&src, &dst, 1.0, 3.0).expect("trim 3-track");
+        assert_eq!(rep.video_frames, 120);
+        let dst_sum = inspect_mp4_summary(&dst).expect("inspect trimmed 3-track");
+        assert_eq!(dst_sum.audio_tracks, 3);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

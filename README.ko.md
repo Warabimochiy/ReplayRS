@@ -49,7 +49,7 @@
 | **유휴 시 SSD 쓰기** | `0 ops / 0 B` (RAM 버퍼 모드) | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
 | **설정 UI CPU / 메모리** | `0.000%` / `502.86 MB` WS (`992.78 MB` Priv + `404.76 MB` VRAM 상주) | **`0.000%` / `0 MB`** (미실행) | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
 | **상주 Private RAM / 핸들 / 스레드** | `854.4 MB` / `2,147` / `112` (전체 `2.10 GB` / `8,428` / `297`) | `~82–87 MB` WS / **`1,333` 핸들** | — |
-| **설치 / 바이너리 크기** | `559.6 MB` (`CNext` · UI 258 DLL 로드) | **`~5.6 MB`** 단일 `.exe` (설치 파일 `5.74 MiB`) | **약 99배 소형** |
+| **설치 / 바이너리 크기** | `559.6 MB` (`CNext` · UI 258 DLL 로드) | **`6.8 MB`** 단일 `.exe` (순수 Rust RNNoise 내장) | **약 82배 소형** |
 
 <sub>\* AMD 샘플: `unknown_replay_2026.12.27-21.45.mp4` (`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB, `>17.5 ms = 0`, 361 IDR). \*\* ReplayRS 실녹화: `VALORANT_2026-12-26_22-28-14.mp4` (1440p60 HEVC / 180.23 s, `>17.5 ms = 0`). 4개 프로세스 상세 내역은 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 참고.</sub>
 
@@ -97,8 +97,8 @@
 | --- | --- |
 | **캡처** | 전체 모니터 (`DXGI` 커서 즉시 재시도 + 하이브리드 GPU 시 `WGC` 자동 폴백) · 특정 창 (**PUBG 등 독점 전체 화면 최소화 `[Min]` 및 가상 데스크톱 감지** / WGC 지연 연결 및 복원 자동 재연결) · 멀티 모니터 혼합 DPI 드래그 영역 지정 (`Region`) · 하드웨어 HDR→SDR 톤 매핑 · `15–120 fps` |
 | **인코딩 & 버퍼** | **AV1 / HEVC / H.264** · 멀티 벤더 HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · **EcoQoS 해제 (`StateMask=0`) + MMCSS + 선택적 `+1` GPU 우선순위** · 최적화 NV12 풀 (`6–8`, 큐 `3–5`) & WGC `2` 버퍼 (`93.89 MB` VRAM) · `ICodecAPI::IsModifiable` 준수 / `Speed`·`Balanced` / 선택 `DPB=1` · **정지 화면 스마트 VFR (`Trim()` 병행)** · 유리수 그리드 `60.000 fps` · `5–600초` RAM 버퍼 |
-| **오디오** | 이벤트 기반 **WASAPI** (시스템 오디오 + 마이크 동시 녹음) · **락프리 SPSC 링 (`32,768` 샘플) + 22 ms 오프셋 보정 최소 큐 깊이 EMA 드리프트 PLL + 유리수 AAC PTS (`0.000 ms/hr` 드리프트)** · **순수 Rust 마이크 DSP (80Hz HPF + 150ms 홀드 노이즈 게이트 + 컴프레서/리미터)** · `DATA_DISCONTINUITY` 모니터링 · 기본 장치 자동 추적 · 블루투스 HFP / 5.1·7.1 리샘플러 · ISO 표준 1/2트랙 AAC-LC (`System Audio` / `Microphone`) |
-| **저장 & 수동 녹화** | **순수 Rust 단일 패스 FastStart MP4** (1.35 GiB **`402.3 ms`**) · **크래시 내성 순수 Rust Hybrid MP4 수동 녹화** (1초 GOP 순차 플러시 · 정지 시 ms급 제로카피 Soft-Remux · 미완료 MP4 복구 UI) · **청크 슬랩 링 버퍼 (`Arc<SlabChunk>`, 힙 할당 >99% 절감)** · **보조 빠른 저장 단축키 (최근 30초 · 추가 RAM 0) & 타임라인 북마크 (QuickTime MP4 챕터 마커)** · **무손실 1초 GOP 트리밍 · 원클릭 Discord 10/20 MiB 자동 압축 & `CF_HDROP` 클립보드 복사 (Discord `Ctrl+V` 즉시 전송)** · 절전/잠금/배터리/프라이버시 자동 일시정지 & 5초 MFT 멈춤 감시 |
+| **오디오** | 이벤트 기반 **WASAPI** + **무핸들 Process Loopback (앱별 오디오 분리 / Discord·Spotify 제외 · Win11 24H2+ 공식 지원)** · **락프리 SPSC 링 (`32,768` 샘플) + 22 ms 최소 깊이 EMA 드리프트 PLL + 유리수 AAC PTS (`0.000 ms/hr`)** · **순수 Rust 마이크 DSP (80Hz HPF + 선택적 순수 Rust RNNoise AI 노이즈 억제 + 150ms 게이트 + 컴프레서/리미터)** · **ISO 표준 1 / 2 / 3트랙 AAC-LC (3트랙: 트랙 1 혼합 default=1 + 시스템 + 마이크 분리)** · 기본 장치 자동 추적 · 블루투스 HFP / 5.1·7.1 리샘플러 |
+| **저장 & 수동 녹화** | **순수 Rust 단일 패스 FastStart MP4** (1.35 GiB **`402–422 ms`**) · **크래시 내성 순수 Rust Hybrid MP4 수동 녹화** (1초 GOP 플러시 · ms급 제로카피 Soft-Remux · 미완료 복구 UI) · **청크 슬랩 링 (`Arc<SlabChunk>`, 힙 할당 >99% 절감)** · **보조 빠른 저장 · 타임라인 북마크 (MP4 챕터 + YouTube 복사) · RawInput 게임패드 단축키 (제로 폴링) · 앱별 자동 프로필 (3초 디바운스)** · **무손실 1초 GOP 트리밍 · GPU `VideoProcessor` 가속 Discord 10/20 MiB 자동 압축 (`1.15–1.31 s`) & `CF_HDROP` 클립보드 복사** · 절전/잠금/배터리/프라이버시 자동 일시정지 & 5초 MFT 감시 |
 | **UI · HUD · 트레이 · 업데이트** | Apple HIG × Fluent 2 × Linear 7페이지 다크 설정 UI (`Ctrl+K` 다국어 검색 · 실시간 반영) · **앱 내 버전 표시 및 WinHTTP + SHA-256 자동 업데이트** · **소프트웨어 Direct2D** 아크릴 알림 HUD 및 `● REC` 배지 (VRAM 누수 `0.00 MB` · 녹화 제외 기본 ON) · 자가 복구 3상태 트레이 · 합성 효과음 "Velvet Double Tap" |
 | **다국어 & 마이그레이션** | **4개 언어 런타임 즉시 전환** (`Auto` / `JA` / `EN` / `ZH-CN` / `KO`) · 포터블 모드 · 기존 `AmdReplayRS` 설정 및 자동 실행 자동 마이그레이션 |
 
@@ -174,7 +174,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ 실기 검증됨 | Windows 11 Pro 26H2 (Build 26300)에서 전체 기능 및 프로파일링 확인 |
 | **OS** | Windows 10 (1809–22H2) | 🧪 구현됨 · 실기 미검증 | Build 판별 및 API 폴백 구현됨. 물리 Win10 PC 종합 검증 미실시 |
-| **아키텍처** | x64 (`x86_64`) & x86 (`i686`) | ✅ 실기 검증됨 | 양 타깃 CI (`VCRUNTIME140` 제로 검증 + Linux Miri 코어 검증) 및 78/78 워크스페이스 유닛 테스트 (루트 71 + `replayrs-core` 7), x64 실기 HW + `ffmpeg` 12/12 E2E 검증 완료 (Hybrid 복구·무손실 트림·Discord 10MB 압축·MP4 챕터 포함) |
+| **아키텍처** | x64 (`x86_64`) & x86 (`i686`) | ✅ 실기 검증됨 | 양 타깃 CI (`VCRUNTIME140` 제로 + 헤드리스 WARP/CPU MFT E2E + Linux Miri 코어 검증) 및 **83/83** 워크스페이스 테스트 (루트 76 + `replayrs-core` 7), x64 실기 HW + `ffmpeg` **13/13** E2E 검증 완료 (Process Loopback·3트랙 MP4·RNNoise·GPU VP Discord 10MB·Hybrid 복구·무손실 트림·챕터 포함) |
 | **아키텍처** | ARM64 (`aarch64`) | ⚠️ 미검증 | Win11 ARM64에서 x64 에뮬레이션으로 설치 가능. 네이티브 빌드 미검증 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 실기 검증됨 | Radeon RX 9070 XT에서 H.264 / HEVC / AV1 HW 녹화 및 리플레이 확인 (VRAM `93.89 MB`) |
 | **GPU** | NVIDIA (NVENC) | ✅ 테스터 검증됨 | NVIDIA GeForce RTX 5070 Ti 환경에서 테스터 동작 검증 완료 |
@@ -182,7 +182,7 @@ flowchart TB
 | **GPU** | CPU 소프트웨어 H.264 폴백 | ✅ 실기 검증됨 | `hw_e2e_software_cpu_fallback_h264`로 MP4 생성 확인 |
 | **캡처** | DXGI / Region / WGC 창 & 모니터 | ✅ 실기 검증됨 | `2560×1440@200Hz` (125% DPI) + `1080×1920` 환경에서 검증 완료 |
 | **캡처** | HDR10 / scRGB → SDR 톤 매핑 | 🧪 구현됨 · 실기 미검증 | `DuplicateOutput1` / WGC fp16 구현됨. 물리 HDR 모니터 미검증 |
-| **오디오** | WASAPI 루프백 · 마이크 · 1/2트랙 AAC | ✅ 실기 검증됨 | HW E2E 테스트로 1/2트랙 분리 및 재생 검증 완료 |
+| **오디오** | WASAPI 루프백 · Process Loopback (Win11 24H2+) · 마이크 DSP/RNNoise · 1/2/3트랙 AAC | ✅ 실기 검증됨 | Win11 Build 26300에서 Process Loopback · 3트랙 (`Mixed`/`System`/`Mic`) · RNNoise를 HW E2E 및 `ffprobe`로 검증 완료 |
 | **오디오** | 블루투스 HFP / 5.1·7.1 서라운드 변환 | 🧪 테스트됨 · 실기 미검증 | 위상 연속 리샘플러 및 다운믹스 유닛 테스트 완료. 실기 미검증 |
 | **출력 / 배포** | MP4 FastStart & 통합 설치 파일 | ✅ 실기 검증됨 | `moov`/`stco`/`co64` 검증 및 Inno Setup 6.7.3 설치/제거 확인 |
 | **지원 제외** | Windows 7/8/8.1 · macOS/Linux · RTMP 송출 | ❌ 미지원 | Windows 10/11 네이티브 로컬 녹화 전용 설계 |
@@ -200,7 +200,7 @@ flowchart TB
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# 하드웨어 독립 워크스페이스 유닛 테스트 78건 (루트 71 + replayrs-core 7) / 실기 E2E 테스트 12건 (HW 11 + WinHTTP 1)
+# 워크스페이스 유닛 + 헤드리스 CI E2E 테스트 83건 (루트 76 + replayrs-core 7) / 실기 E2E 테스트 13건 (HW 12 + WinHTTP 1)
 cargo test --workspace
 cargo test -- --ignored --test-threads=1
 

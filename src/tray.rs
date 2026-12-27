@@ -17,6 +17,7 @@ use crate::ring_buffer::ReplayRingBuffer;
 use crate::sound;
 use crate::telemetry::{SharedTelemetry, TelemetrySnapshot};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::os::windows::process::CommandExt;
@@ -26,6 +27,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
+use windows::Win32::Devices::HumanInterfaceDevice::{
+    HidP_GetUsages, HidP_Input, PHIDP_PREPARSED_DATA,
+};
 use windows::Win32::Foundation::{
     BOOL, CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
@@ -42,6 +46,11 @@ use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetri
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
 };
+use windows::Win32::UI::Input::{
+    GetRawInputData, GetRawInputDeviceInfoW, RegisterRawInputDevices, HRAWINPUT, RAWINPUT,
+    RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RIDI_PREPARSEDDATA, RID_INPUT,
+    RIM_TYPEHID,
+};
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconGetRect, Shell_NotifyIconW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
     FOF_NOERRORUI, FOF_SILENT, FO_DELETE, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
@@ -51,15 +60,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowTextW, IsIconic,
-    IsWindow, KillTimer,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
-    SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, HICON,
-    HWND_MESSAGE, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
-    PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
-    SM_CXSMICON, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY,
-    WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
-    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    IsWindow, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage,
+    HICON, HWND_MESSAGE, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
+    MSGFLT_ALLOW, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    PBT_APMSUSPEND, SM_CXSMICON, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 pub const DAEMON_CLASS_NAME: &str = "ReplayRS_DaemonWindowClass";
@@ -148,6 +157,248 @@ struct HotkeyConfigBundle {
     rec_hk: HotkeyConfig,
     enable_bookmark: bool,
     bookmark_hk: HotkeyConfig,
+    enable_gamepad: bool,
+    gamepad_btn1: u16,
+    gamepad_btn2: u16,
+}
+
+/// Edge-triggered HID gamepad button / 2-button chord detector with cooldown debounce.
+struct GamepadChordTracker {
+    enabled: bool,
+    btn1: u16,
+    btn2: u16,
+    chord_held: bool,
+    last_trigger: Option<Instant>,
+    raw_registered: bool,
+    /// Cached HID preparsed descriptors per RawInput device HANDLE (avoids per-report syscalls).
+    preparsed_cache: HashMap<usize, Vec<u8>>,
+    raw_buf: Vec<u8>,
+}
+
+impl Default for GamepadChordTracker {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            btn1: 7,
+            btn2: 9,
+            chord_held: false,
+            last_trigger: None,
+            raw_registered: false,
+            preparsed_cache: HashMap::new(),
+            raw_buf: Vec::new(),
+        }
+    }
+}
+
+impl GamepadChordTracker {
+    fn configure(&mut self, enabled: bool, btn1: u16, btn2: u16) {
+        self.enabled = enabled;
+        self.btn1 = btn1.clamp(1, 32);
+        self.btn2 = if btn2 == self.btn1 || btn2 > 32 { 0 } else { btn2 };
+        self.chord_held = false;
+    }
+
+    /// Feed currently pressed HID button usages (1-based Usage Page 0x09 indices).
+    /// Returns `true` once on the rising edge when the configured button/chord activates.
+    fn on_pressed_buttons(&mut self, pressed: &[u16], now: Instant) -> bool {
+        if !self.enabled || self.btn1 == 0 {
+            self.chord_held = false;
+            return false;
+        }
+        let has1 = pressed.contains(&self.btn1);
+        let has2 = self.btn2 == 0 || pressed.contains(&self.btn2);
+        let active = has1 && has2;
+        if active && !self.chord_held {
+            self.chord_held = true;
+            if let Some(prev) = self.last_trigger {
+                if now.duration_since(prev) < Duration::from_millis(1500) {
+                    return false;
+                }
+            }
+            self.last_trigger = Some(now);
+            return true;
+        }
+        if !active {
+            self.chord_held = false;
+        }
+        false
+    }
+}
+
+thread_local! {
+    static HK_SHARED: RefCell<Option<Arc<HotkeyShared>>> = const { RefCell::new(None) };
+    static HK_GAMEPAD: RefCell<GamepadChordTracker> = RefCell::new(GamepadChordTracker::default());
+}
+
+unsafe fn set_raw_gamepad_registration(hwnd: HWND, enable: bool) {
+    HK_GAMEPAD.with(|cell| {
+        if let Ok(mut gp) = cell.try_borrow_mut() {
+            if enable == gp.raw_registered {
+                return;
+            }
+            let devs = [
+                RAWINPUTDEVICE {
+                    usUsagePage: 0x01, // Generic Desktop Controls
+                    usUsage: 0x05,     // Game Pad
+                    dwFlags: if enable { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+                    hwndTarget: if enable { hwnd } else { HWND::default() },
+                },
+                RAWINPUTDEVICE {
+                    usUsagePage: 0x01, // Generic Desktop Controls
+                    usUsage: 0x04,     // Joystick
+                    dwFlags: if enable { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+                    hwndTarget: if enable { hwnd } else { HWND::default() },
+                },
+            ];
+            let res = RegisterRawInputDevices(&devs, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+            if res.is_ok() {
+                gp.raw_registered = enable;
+                if !enable {
+                    gp.preparsed_cache.clear();
+                    gp.chord_held = false;
+                }
+                diag::log_info(
+                    "hotkey",
+                    if enable {
+                        "RawInput background gamepad listener registered (RIDEV_INPUTSINK, zero-polling)"
+                    } else {
+                        "RawInput background gamepad listener unregistered"
+                    },
+                );
+            } else if enable {
+                diag::log_warn("hotkey", "RegisterRawInputDevices(Gamepad/Joystick) failed");
+            }
+        }
+    });
+}
+
+unsafe fn handle_raw_gamepad_input(lparam: LPARAM, shared: &Arc<HotkeyShared>) {
+    let hraw = HRAWINPUT(lparam.0 as *mut _);
+    let mut size = 0u32;
+    let hdr_sz = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+    if GetRawInputData(hraw, RID_INPUT, None, &mut size, hdr_sz) != 0
+        || size < hdr_sz
+        || size > 65536
+    {
+        return;
+    }
+
+    let fired = HK_GAMEPAD.with(|cell| {
+        let Ok(mut gp) = cell.try_borrow_mut() else {
+            return false;
+        };
+        if !gp.enabled {
+            return false;
+        }
+        if gp.raw_buf.len() < size as usize {
+            gp.raw_buf.resize(size as usize, 0);
+        }
+        let mut copy_sz = size;
+        let written = GetRawInputData(
+            hraw,
+            RID_INPUT,
+            Some(gp.raw_buf.as_mut_ptr() as *mut _),
+            &mut copy_sz,
+            hdr_sz,
+        );
+        if written == u32::MAX || written < hdr_sz {
+            return false;
+        }
+        let raw_ptr = gp.raw_buf.as_ptr() as *const RAWINPUT;
+        let hdr = std::ptr::addr_of!((*raw_ptr).header).read_unaligned();
+        if hdr.dwType != RIM_TYPEHID.0 {
+            return false;
+        }
+
+        // Retrieve or cache HID preparsed data for this device handle
+        let dev_key = hdr.hDevice.0 as usize;
+        if !gp.preparsed_cache.contains_key(&dev_key) {
+            if gp.preparsed_cache.len() >= 32 {
+                gp.preparsed_cache.clear();
+            }
+            let mut pp_sz = 0u32;
+            if GetRawInputDeviceInfoW(hdr.hDevice, RIDI_PREPARSEDDATA, None, &mut pp_sz) == 0
+                && pp_sz > 0
+                && pp_sz <= 65536
+            {
+                let mut pp = vec![0u8; pp_sz as usize];
+                let mut pp_sz2 = pp_sz;
+                let r = GetRawInputDeviceInfoW(
+                    hdr.hDevice,
+                    RIDI_PREPARSEDDATA,
+                    Some(pp.as_mut_ptr() as *mut _),
+                    &mut pp_sz2,
+                );
+                if r != u32::MAX && r > 0 {
+                    gp.preparsed_cache.insert(dev_key, pp);
+                }
+            }
+        }
+        let Some(preparsed) = gp.preparsed_cache.get(&dev_key) else {
+            return false;
+        };
+        let pp_handle = PHIDP_PREPARSED_DATA(preparsed.as_ptr() as isize);
+
+        // Extract RAWHID packet slice safely with strict bounds checks
+        let hid_hdr_off = hdr_sz as usize;
+        if (written as usize) < hid_hdr_off + 8 {
+            return false;
+        }
+        let dw_size_hid = u32::from_ne_bytes(
+            gp.raw_buf[hid_hdr_off..hid_hdr_off + 4].try_into().unwrap(),
+        ) as usize;
+        let dw_count = u32::from_ne_bytes(
+            gp.raw_buf[hid_hdr_off + 4..hid_hdr_off + 8]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let data_start = hid_hdr_off + 8;
+        if dw_size_hid == 0 || dw_count == 0 || dw_count > 64 {
+            return false;
+        }
+        let total_hid = match dw_size_hid.checked_mul(dw_count) {
+            Some(v) if data_start + v <= written as usize => v,
+            _ => return false,
+        };
+        let _ = total_hid;
+
+        let mut triggered = false;
+        let mut usages = [0u16; 64];
+        let now = Instant::now();
+        for pkt_i in 0..dw_count {
+            let p0 = data_start + pkt_i * dw_size_hid;
+            let p1 = p0 + dw_size_hid;
+            let mut usage_len = usages.len() as u32;
+            // Clone the tiny HID report locally so HidP_GetUsages gets `&mut [u8]` without aliasing `gp`
+            let mut report_local = [0u8; 256];
+            if dw_size_hid > report_local.len() {
+                continue;
+            }
+            report_local[..dw_size_hid].copy_from_slice(&gp.raw_buf[p0..p1]);
+            // Usage Page 0x09 = HID Button Page
+            let st = HidP_GetUsages(
+                HidP_Input,
+                0x09,
+                0,
+                usages.as_mut_ptr(),
+                &mut usage_len,
+                pp_handle,
+                &mut report_local[..dw_size_hid],
+            );
+            if st.0 >= 0 {
+                let cnt = (usage_len as usize).min(usages.len());
+                if gp.on_pressed_buttons(&usages[..cnt], now) {
+                    triggered = true;
+                }
+            }
+        }
+        triggered
+    });
+
+    if fired {
+        diag::log_info("hotkey", "RawInput gamepad save chord triggered");
+        trigger_fast_snapshot_save(shared, None);
+    }
 }
 
 struct HotkeyShared {
@@ -167,10 +418,6 @@ struct HotkeyShared {
 struct HotkeyThread {
     hwnd_raw: usize,
     handle: Option<JoinHandle<()>>,
-}
-
-thread_local! {
-    static HK_SHARED: RefCell<Option<Arc<HotkeyShared>>> = const { RefCell::new(None) };
 }
 
 impl HotkeyThread {
@@ -226,6 +473,7 @@ impl HotkeyThread {
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_QUICK_SAVE);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RECORD);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_BOOKMARK);
+                set_raw_gamepad_registration(hwnd, false);
                 if IsWindow(hwnd).as_bool() {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -382,6 +630,13 @@ unsafe fn apply_hotkeys_on_listener(hwnd: HWND, shared: &HotkeyShared) {
     } else {
         shared.bookmark_hotkey_ok.store(true, Ordering::Release);
     }
+
+    HK_GAMEPAD.with(|cell| {
+        if let Ok(mut gp) = cell.try_borrow_mut() {
+            gp.configure(bundle.enable_gamepad, bundle.gamepad_btn1, bundle.gamepad_btn2);
+        }
+    });
+    set_raw_gamepad_registration(hwnd, bundle.enable_gamepad);
 }
 
 unsafe extern "system" fn hotkey_wnd_proc(
@@ -397,6 +652,7 @@ unsafe extern "system" fn hotkey_wnd_proc(
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_QUICK_SAVE);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RECORD);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_BOOKMARK);
+                set_raw_gamepad_registration(hwnd, false);
             } else {
                 HK_SHARED.with(|cell| {
                     if let Ok(g) = cell.try_borrow() {
@@ -413,12 +669,20 @@ unsafe extern "system" fn hotkey_wnd_proc(
             let _ = UnregisterHotKey(hwnd, HOTKEY_ID_QUICK_SAVE);
             let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RECORD);
             let _ = UnregisterHotKey(hwnd, HOTKEY_ID_BOOKMARK);
+            set_raw_gamepad_registration(hwnd, false);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
             PostQuitMessage(0);
             LRESULT(0)
+        }
+        WM_INPUT => {
+            let shared_opt = HK_SHARED.with(|cell| cell.try_borrow().ok().and_then(|g| g.clone()));
+            if let Some(shared) = shared_opt {
+                handle_raw_gamepad_input(lparam, &shared);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_HOTKEY => {
             let id = wparam.0 as i32;
@@ -655,7 +919,13 @@ fn trigger_fast_snapshot_save(shared: &Arc<HotkeyShared>, override_duration_sec:
 struct DaemonState {
     hwnd: HWND,
     wm_taskbar_created: u32,
+    /// Saved user base config (`config.toml`), never overwritten by temporary per-app profiles.
+    base_cfg: AppConfig,
+    /// Effective active runtime config (`base_cfg`, or `base_cfg` with an active `AppProfile` applied).
     cfg: AppConfig,
+    active_profile_idx: Option<usize>,
+    pending_profile_idx: Option<usize>,
+    pending_profile_ticks: u8,
     telemetry: Option<Arc<SharedTelemetry>>,
     engine: Option<ReplayEngine>,
     live_rec: Option<LiveRecordingHandle>,
@@ -870,6 +1140,9 @@ pub fn run_daemon() {
                 rec_hk: cfg.record_hotkey.clone(),
                 enable_bookmark: cfg.enable_bookmark_hotkey,
                 bookmark_hk: cfg.bookmark_hotkey.clone(),
+                enable_gamepad: cfg.enable_gamepad_hotkey,
+                gamepad_btn1: cfg.gamepad_save_btn1,
+                gamepad_btn2: cfg.gamepad_save_btn2,
             }),
             save_target: Mutex::new(None),
             save_mailbox: save_mailbox.clone(),
@@ -879,7 +1152,11 @@ pub fn run_daemon() {
         let mut state = DaemonState {
             hwnd,
             wm_taskbar_created,
+            base_cfg: cfg.clone(),
             cfg,
+            active_profile_idx: None,
+            pending_profile_idx: None,
+            pending_profile_ticks: 0,
             telemetry,
             engine: None,
             live_rec: None,
@@ -1381,18 +1658,25 @@ unsafe fn wnd_proc_inner(
                                 let on_bat = is_on_battery_power();
                                 if on_bat {
                                     if let Some(ref eng) = st.engine {
-                                        if !eng.is_paused() && st.live_rec.is_none() {
-                                            eng.set_paused(true);
-                                            st.auto_paused_for_battery = true;
-                                            st.last_status_msg = i18n::strings(st.cfg.resolved_lang())
-                                                .status_paused
-                                                .to_string();
-                                            diag::log_info(
-                                                "power",
-                                                "Switched to DC battery power; auto-paused replay buffer",
-                                            );
-                                            publish_telemetry(st);
-                                            sync_tray_icon(st);
+                                        if st.live_rec.is_none() {
+                                            if !eng.is_paused() {
+                                                eng.set_paused(true);
+                                                st.auto_paused_for_battery = true;
+                                                st.last_status_msg =
+                                                    i18n::strings(st.cfg.resolved_lang())
+                                                        .status_paused
+                                                        .to_string();
+                                                diag::log_info(
+                                                    "power",
+                                                    "Switched to DC battery power; auto-paused replay buffer",
+                                                );
+                                                publish_telemetry(st);
+                                                sync_tray_icon(st);
+                                            } else if any_system_auto_pause(st) {
+                                                // Latch battery over an existing system auto-pause (e.g. privacy/lock)
+                                                // so leaving the other state while still on DC does not resume prematurely.
+                                                st.auto_paused_for_battery = true;
+                                            }
                                         }
                                     }
                                 } else if st.auto_paused_for_battery {
@@ -1529,11 +1813,19 @@ unsafe fn wnd_proc_inner(
                     }
                 });
             } else if wparam.0 == TIMER_ID_STATUS {
-                STATE.with(|s| {
+                let pending_profile_reload = STATE.with(|s| {
                     if let Ok(mut guard) = s.try_borrow_mut() {
                         if let Some(st) = guard.as_mut() {
                             st.timer_ticks = st.timer_ticks.wrapping_add(1);
-                            evaluate_privacy_auto_pause(st);
+                            let need_fg = st.cfg.privacy_auto_pause
+                                || st.base_cfg.app_profiles.iter().any(|p| p.enabled);
+                            let fg_exe = if need_fg {
+                                app_detect::query_hwnd_exe_stem(GetForegroundWindow())
+                            } else {
+                                String::new()
+                            };
+                            evaluate_privacy_auto_pause(st, &fg_exe);
+                            let profile_switch = evaluate_app_profiles(st, &fg_exe);
                             if is_settings_window_open() {
                                 publish_telemetry(st);
                             }
@@ -1542,9 +1834,14 @@ unsafe fn wnd_proc_inner(
                                 let verify_rect = st.timer_ticks % 30 == 0;
                                 sync_tray_icon_checked(st, verify_rect);
                             }
+                            return profile_switch;
                         }
                     }
+                    None
                 });
+                if let Some((eff_cfg, toast)) = pending_profile_reload {
+                    begin_async_reload_inner(Some(eff_cfg), toast, true);
+                }
             }
             LRESULT(0)
         }
@@ -2015,13 +2312,20 @@ unsafe fn handle_reload_config_ipc() {
         {
             return true;
         }
+        st.base_cfg = new_cfg.clone();
+        st.active_profile_idx = None;
+        st.pending_profile_idx = None;
+        st.pending_profile_ticks = 0;
         let hotkeys_changed = st.cfg.save_hotkey != new_cfg.save_hotkey
             || st.cfg.enable_quick_save_hotkey != new_cfg.enable_quick_save_hotkey
             || st.cfg.quick_save_hotkey != new_cfg.quick_save_hotkey
             || st.cfg.enable_record_hotkey != new_cfg.enable_record_hotkey
             || st.cfg.record_hotkey != new_cfg.record_hotkey
             || st.cfg.enable_bookmark_hotkey != new_cfg.enable_bookmark_hotkey
-            || st.cfg.bookmark_hotkey != new_cfg.bookmark_hotkey;
+            || st.cfg.bookmark_hotkey != new_cfg.bookmark_hotkey
+            || st.cfg.enable_gamepad_hotkey != new_cfg.enable_gamepad_hotkey
+            || st.cfg.gamepad_save_btn1 != new_cfg.gamepad_save_btn1
+            || st.cfg.gamepad_save_btn2 != new_cfg.gamepad_save_btn2;
         let prio_changed = st.cfg.process_priority != new_cfg.process_priority;
         let pill_changed = st.cfg.show_live_rec_pill != new_cfg.show_live_rec_pill
             || st.cfg.overlay_corner != new_cfg.overlay_corner
@@ -2055,6 +2359,8 @@ unsafe fn handle_reload_config_ipc() {
                     if let Some(ref eng) = st.engine {
                         if !eng.is_paused() {
                             eng.set_paused(true);
+                            st.auto_paused_for_battery = true;
+                        } else if any_system_auto_pause(st) {
                             st.auto_paused_for_battery = true;
                         }
                     }
@@ -2115,6 +2421,14 @@ unsafe fn handle_reload_config_ipc() {
 
 /// Async engine reload off `wnd_proc` so the tray menu and message loop stay 100% responsive.
 unsafe fn begin_async_reload(explicit_cfg: Option<AppConfig>, notify_toast: Option<String>) {
+    begin_async_reload_inner(explicit_cfg, notify_toast, false);
+}
+
+unsafe fn begin_async_reload_inner(
+    explicit_cfg: Option<AppConfig>,
+    notify_toast: Option<String>,
+    is_profile_switch: bool,
+) {
     let job = STATE.with(|s| {
         let Ok(mut guard) = s.try_borrow_mut() else {
             return None;
@@ -2138,7 +2452,14 @@ unsafe fn begin_async_reload(explicit_cfg: Option<AppConfig>, notify_toast: Opti
             let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_BOOKMARK);
         }
 
-        st.cfg = explicit_cfg.unwrap_or_else(config::load_config);
+        let loaded = explicit_cfg.unwrap_or_else(config::load_config);
+        if !is_profile_switch {
+            st.base_cfg = loaded.clone();
+            st.active_profile_idx = None;
+            st.pending_profile_idx = None;
+            st.pending_profile_ticks = 0;
+        }
+        st.cfg = loaded;
         apply_process_priority(st.cfg.process_priority);
         register_hotkeys(st);
         st.last_status_msg = i18n::strings(st.cfg.resolved_lang()).status_applying.to_string();
@@ -2869,6 +3190,9 @@ fn register_hotkeys(st: &mut DaemonState) {
                 rec_hk: st.cfg.record_hotkey.clone(),
                 enable_bookmark: st.cfg.enable_bookmark_hotkey,
                 bookmark_hk: st.cfg.bookmark_hotkey.clone(),
+                enable_gamepad: st.cfg.enable_gamepad_hotkey,
+                gamepad_btn1: st.cfg.gamepad_save_btn1,
+                gamepad_btn2: st.cfg.gamepad_save_btn2,
             };
         }
         ht.reconfigure();
@@ -2949,15 +3273,14 @@ fn register_hotkeys(st: &mut DaemonState) {
 }
 
 /// 1 Hz handle-less foreground check for Safe Privacy Auto-Pause (password managers / sensitive apps).
-unsafe fn evaluate_privacy_auto_pause(st: &mut DaemonState) {
+unsafe fn evaluate_privacy_auto_pause(st: &mut DaemonState, fg_exe: &str) {
     if !st.cfg.privacy_auto_pause
         || st.live_rec.is_some()
         || st.is_reloading.load(Ordering::Acquire)
     {
         return;
     }
-    let fg_exe = app_detect::query_hwnd_exe_stem(GetForegroundWindow());
-    let is_private = config::matches_privacy_app(&fg_exe, &st.cfg.privacy_auto_pause_apps);
+    let is_private = config::matches_privacy_app(fg_exe, &st.cfg.privacy_auto_pause_apps);
 
     if !is_private {
         st.privacy_manual_override_exe = None;
@@ -2979,7 +3302,7 @@ unsafe fn evaluate_privacy_auto_pause(st: &mut DaemonState) {
     if st
         .privacy_manual_override_exe
         .as_deref()
-        .map(|o| o.eq_ignore_ascii_case(&fg_exe))
+        .map(|o| o.eq_ignore_ascii_case(fg_exe))
         .unwrap_or(false)
     {
         return;
@@ -3001,6 +3324,87 @@ unsafe fn evaluate_privacy_auto_pause(st: &mut DaemonState) {
         } else if any_system_auto_pause(st) {
             st.auto_paused_for_privacy = true;
         }
+    }
+}
+
+/// 1 Hz foreground Per-App Auto Profile evaluator with 3-second steady debounce (prevents Alt-Tab
+/// thrashing) and strict protection against interrupting active live recording or clip saves.
+fn evaluate_app_profiles(
+    st: &mut DaemonState,
+    fg_exe: &str,
+) -> Option<(AppConfig, Option<String>)> {
+    const PROFILE_DEBOUNCE_SECS: u8 = 3;
+    if st.base_cfg.app_profiles.is_empty()
+        || !st.base_cfg.app_profiles.iter().any(|p| p.enabled)
+        || st.live_rec.is_some()
+        || any_system_auto_pause(st)
+        || st.is_saving.load(Ordering::Acquire)
+        || st.is_reloading.load(Ordering::Acquire)
+    {
+        st.pending_profile_idx = None;
+        st.pending_profile_ticks = 0;
+        return None;
+    }
+
+    let matched = st.base_cfg.match_app_profile(fg_exe);
+    let desired_idx = matched.as_ref().map(|(i, _)| *i);
+
+    if desired_idx == st.active_profile_idx {
+        st.pending_profile_idx = None;
+        st.pending_profile_ticks = 0;
+        return None;
+    }
+
+    if st.pending_profile_idx == desired_idx {
+        st.pending_profile_ticks = st.pending_profile_ticks.saturating_add(1);
+    } else {
+        st.pending_profile_idx = desired_idx;
+        st.pending_profile_ticks = 1;
+    }
+
+    if st.pending_profile_ticks < PROFILE_DEBOUNCE_SECS {
+        return None;
+    }
+
+    st.active_profile_idx = desired_idx;
+    st.pending_profile_idx = None;
+    st.pending_profile_ticks = 0;
+
+    let (eff_cfg, toast_label) = match matched {
+        Some((idx, eff)) => {
+            let p = &st.base_cfg.app_profiles[idx];
+            let label = if p.name.trim().is_empty() {
+                p.process_exe.trim().to_string()
+            } else {
+                p.name.trim().to_string()
+            };
+            diag::log_info(
+                "profile",
+                &format!(
+                    "Activated Per-App Profile '{}' ({}fps / {}Mbps / {}s / {:?})",
+                    label, eff.fps, eff.video_bitrate_mbps, eff.replay_duration_sec, eff.codec
+                ),
+            );
+            (
+                eff,
+                Some(format!("Profile: {}", label)),
+            )
+        }
+        None => {
+            diag::log_info(
+                "profile",
+                "Foreground left profiled app; restored base capture settings",
+            );
+            (st.base_cfg.clone(), None)
+        }
+    };
+
+    if st.cfg.requires_engine_restart(&eff_cfg) {
+        Some((eff_cfg, toast_label))
+    } else {
+        st.cfg = eff_cfg;
+        sync_hotkey_save_target(st);
+        None
     }
 }
 
@@ -3551,6 +3955,9 @@ mod tests {
                 rec_hk: hk.clone(),
                 enable_bookmark: false,
                 bookmark_hk: hk,
+                enable_gamepad: false,
+                gamepad_btn1: 7,
+                gamepad_btn2: 9,
             }),
             save_target: Mutex::new(None),
         })
@@ -3702,5 +4109,44 @@ mod tests {
         let (mut lock4, susp4, bat4) = (false, false, false);
         assert!(!transition_on_session_lock(false, true, &mut lock4, susp4, bat4));
         assert!(!lock4);
+    }
+
+    #[test]
+    fn gamepad_chord_tracker_edge_trigger_cooldown_and_rawinput_lifecycle() {
+        let mut gp = GamepadChordTracker::default();
+        gp.configure(true, 7, 9);
+        let t0 = Instant::now();
+
+        // Single button pressed -> no trigger
+        assert!(!gp.on_pressed_buttons(&[7], t0));
+        assert!(!gp.on_pressed_buttons(&[9], t0));
+        // Both buttons pressed -> fires ONCE on rising edge
+        assert!(gp.on_pressed_buttons(&[7, 9], t0));
+        // Still held -> does NOT re-fire
+        assert!(!gp.on_pressed_buttons(&[7, 9], t0 + Duration::from_millis(200)));
+        // Released and re-pressed within 1500ms cooldown -> debounced
+        assert!(!gp.on_pressed_buttons(&[], t0 + Duration::from_millis(300)));
+        assert!(!gp.on_pressed_buttons(&[7, 9], t0 + Duration::from_millis(400)));
+        // Released and re-pressed after 1500ms cooldown -> fires again
+        assert!(!gp.on_pressed_buttons(&[], t0 + Duration::from_millis(1600)));
+        assert!(gp.on_pressed_buttons(&[7, 9], t0 + Duration::from_millis(1700)));
+
+        // Single-button mode (btn2 == 0)
+        gp.configure(true, 13, 0);
+        assert!(gp.on_pressed_buttons(&[13], t0 + Duration::from_millis(3500)));
+
+        // Live Win32 RegisterRawInputDevices(RIDEV_INPUTSINK) + RIDEV_REMOVE on HotkeyThread
+        let shared = make_test_hotkey_shared();
+        if let Ok(mut cfg) = shared.hotkey_cfg.lock() {
+            cfg.enable_gamepad = true;
+            cfg.gamepad_btn1 = 7;
+            cfg.gamepad_btn2 = 9;
+        }
+        let ht = HotkeyThread::start(shared.clone()).expect("start HotkeyThread w/ RawInput");
+        if let Ok(mut cfg) = shared.hotkey_cfg.lock() {
+            cfg.enable_gamepad = false;
+        }
+        ht.reconfigure();
+        ht.stop();
     }
 }

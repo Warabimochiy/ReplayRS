@@ -18,6 +18,23 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows::core::{Interface, GUID, PCWSTR, VARIANT};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext,
+    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
+    D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_MAP_WRITE, D3D11_SDK_VERSION,
+    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
     eAVEncH264VProfile_Main, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
@@ -35,9 +52,10 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
     MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_TRANSCODE_CONTAINERTYPE, MF_VERSION, MFVideoTransFunc_709,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_TRANSCODE_CONTAINERTYPE, MF_VERSION,
+    MFVideoTransFunc_709,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
@@ -229,7 +247,9 @@ where
                 let progress_base = if attempt == 0 { 0.0 } else { 0.5 };
                 let progress_span = if attempt == 0 { 0.92 } else { 0.45 };
 
-                transcode_once(
+                // Try HW transforms first; automatically fall back to pure SW H.264 MFT on
+                // headless VMs or drivers that reject the target profile/resolution.
+                let hw_res = transcode_once(
                     src_path,
                     dst_path,
                     src_w,
@@ -238,9 +258,34 @@ where
                     eff_dur,
                     plan,
                     use_cbr,
+                    true,
                     cancel.as_deref(),
                     |p| on_progress((progress_base + p * progress_span).clamp(0.0, 0.96)),
-                )?;
+                );
+                if let Err(hw_err) = hw_res {
+                    if cancel.as_deref().map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                        let _ = fs::remove_file(dst_path);
+                        return Err("Cancelled".to_string());
+                    }
+                    let _ = fs::remove_file(dst_path);
+                    crate::diag::log_warn(
+                        "discord_compress",
+                        &format!("HW transcode failed ({}); retrying with SW H.264 MFT", hw_err),
+                    );
+                    transcode_once(
+                        src_path,
+                        dst_path,
+                        src_w,
+                        src_h,
+                        probe.has_audio,
+                        eff_dur,
+                        plan,
+                        use_cbr,
+                        false,
+                        cancel.as_deref(),
+                        |p| on_progress((progress_base + p * progress_span).clamp(0.0, 0.96)),
+                    )?;
+                }
 
                 if let Some(ref c) = cancel {
                     if c.load(Ordering::Relaxed) {
@@ -308,11 +353,11 @@ fn unpack_u64(v: u64) -> (u32, u32) {
     ((v >> 32) as u32, (v & 0xFFFF_FFFF) as u32)
 }
 
-unsafe fn open_source_reader(src_path: &Path) -> Result<IMFSourceReader, String> {
+unsafe fn open_source_reader(src_path: &Path, allow_hw: bool) -> Result<IMFSourceReader, String> {
     let mut attrs: Option<IMFAttributes> = None;
     MFCreateAttributes(&mut attrs, 2).map_err(|e| format!("MFCreateAttributes: {}", e))?;
     let attrs = attrs.ok_or("MFCreateAttributes null")?;
-    let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+    let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, u32::from(allow_hw));
 
     let wide: Vec<u16> = src_path
         .to_string_lossy()
@@ -324,7 +369,8 @@ unsafe fn open_source_reader(src_path: &Path) -> Result<IMFSourceReader, String>
 }
 
 unsafe fn probe_source_media(src_path: &Path) -> Result<SourceMediaProbe, String> {
-    let reader = open_source_reader(src_path)?;
+    let reader = open_source_reader(src_path, true)
+        .or_else(|_| open_source_reader(src_path, false))?;
     let v_native = reader
         .GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0)
         .map_err(|e| format!("No readable video stream: {}", e))?;
@@ -362,6 +408,246 @@ unsafe fn probe_source_media(src_path: &Path) -> Result<SourceMediaProbe, String
     })
 }
 
+/// Hardware-accelerated GPU `ID3D11VideoProcessor` NV12 downscaler (automatically falls back to
+/// pure-Rust bilinear CPU scaling on headless VMs or systems lacking D3D11 VideoProcessor).
+struct D3d11Nv12Scaler {
+    ctx: ID3D11DeviceContext,
+    vctx: ID3D11VideoContext,
+    vp: ID3D11VideoProcessor,
+    _vpenum: ID3D11VideoProcessorEnumerator,
+    _vdev: ID3D11VideoDevice,
+    _dev: ID3D11Device,
+    in_staging: ID3D11Texture2D,
+    in_gpu: ID3D11Texture2D,
+    in_view: ID3D11VideoProcessorInputView,
+    out_gpu: ID3D11Texture2D,
+    out_view: ID3D11VideoProcessorOutputView,
+    out_staging: ID3D11Texture2D,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+}
+
+impl D3d11Nv12Scaler {
+    unsafe fn new(
+        src_w: u32,
+        src_h: u32,
+        vis_w: u32,
+        vis_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<Self, String> {
+        let mut dev_opt: Option<ID3D11Device> = None;
+        let mut ctx_opt: Option<ID3D11DeviceContext> = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            None,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut dev_opt),
+            None,
+            Some(&mut ctx_opt),
+        )
+        .map_err(|e| format!("D3D11CreateDevice: {}", e))?;
+        let dev = dev_opt.ok_or("D3D11 device null")?;
+        let ctx = ctx_opt.ok_or("D3D11 ctx null")?;
+        let vdev: ID3D11VideoDevice = dev.cast().map_err(|e| format!("ID3D11VideoDevice: {e}"))?;
+        let vctx: ID3D11VideoContext = ctx.cast().map_err(|e| format!("ID3D11VideoContext: {e}"))?;
+
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            InputWidth: src_w,
+            InputHeight: src_h,
+            OutputFrameRate: windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            OutputWidth: dst_w,
+            OutputHeight: dst_h,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        let vpenum = vdev
+            .CreateVideoProcessorEnumerator(&content_desc)
+            .map_err(|e| format!("CreateVideoProcessorEnumerator: {e}"))?;
+        let vp = vdev
+            .CreateVideoProcessor(&vpenum, 0)
+            .map_err(|e| format!("CreateVideoProcessor: {e}"))?;
+
+        // Disable implicit driver auto-enhancement so brightness/colors stay faithful
+        vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
+        let src_rect = RECT {
+            left: 0,
+            top: 0,
+            right: ((vis_w.min(src_w) / 2) * 2).max(2) as i32,
+            bottom: ((vis_h.min(src_h) / 2) * 2).max(2) as i32,
+        };
+        let dst_rect = RECT {
+            left: 0,
+            top: 0,
+            right: dst_w as i32,
+            bottom: dst_h as i32,
+        };
+        vctx.VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&src_rect));
+        vctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst_rect));
+        vctx.VideoProcessorSetOutputTargetRect(&vp, true, Some(&dst_rect));
+
+        let make_tex = |w: u32, h: u32, usage, bind, cpu| -> Result<ID3D11Texture2D, String> {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: usage,
+                BindFlags: bind,
+                CPUAccessFlags: cpu,
+                MiscFlags: 0,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            dev.CreateTexture2D(&desc, None, Some(&mut tex))
+                .map_err(|e| format!("CreateTexture2D({w}x{h}): {e}"))?;
+            tex.ok_or_else(|| "Texture2D null".to_string())
+        };
+
+        let in_staging = make_tex(src_w, src_h, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_WRITE.0 as u32)?;
+        let in_gpu = make_tex(src_w, src_h, D3D11_USAGE_DEFAULT, 0, 0)?;
+        let out_gpu = make_tex(dst_w, dst_h, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0)?;
+        let out_staging = make_tex(dst_w, dst_h, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32)?;
+
+        let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 },
+            },
+        };
+        let mut in_view_opt: Option<ID3D11VideoProcessorInputView> = None;
+        vdev.CreateVideoProcessorInputView(&in_gpu, &vpenum, &iv_desc, Some(&mut in_view_opt))
+            .map_err(|e| format!("CreateVideoProcessorInputView: {e}"))?;
+        let in_view = in_view_opt.ok_or("InputView null")?;
+
+        let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut out_view_opt: Option<ID3D11VideoProcessorOutputView> = None;
+        vdev.CreateVideoProcessorOutputView(&out_gpu, &vpenum, &ov_desc, Some(&mut out_view_opt))
+            .map_err(|e| format!("CreateVideoProcessorOutputView: {e}"))?;
+        let out_view = out_view_opt.ok_or("OutputView null")?;
+
+        Ok(Self {
+            ctx,
+            vctx,
+            vp,
+            _vpenum: vpenum,
+            _vdev: vdev,
+            _dev: dev,
+            in_staging,
+            in_gpu,
+            in_view,
+            out_gpu,
+            out_view,
+            out_staging,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+        })
+    }
+
+    unsafe fn scale_nv12(&self, src: &[u8], src_stride: usize, dst: &mut [u8]) -> Result<(), String> {
+        let sw = self.src_w as usize;
+        let sh = self.src_h as usize;
+        let dw = self.dst_w as usize;
+        let dh = self.dst_h as usize;
+        if src.len() < src_stride * sh * 3 / 2 || dst.len() < dw * dh * 3 / 2 {
+            return Err("Buffer too small for GPU NV12 scale".to_string());
+        }
+
+        // Upload NV12 into staging texture
+        let mut mapped_in = D3D11_MAPPED_SUBRESOURCE::default();
+        self.ctx
+            .Map(&self.in_staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped_in))
+            .map_err(|e| format!("Map in_staging: {e}"))?;
+        let in_pitch = mapped_in.RowPitch as usize;
+        let in_ptr = mapped_in.pData as *mut u8;
+        if !in_ptr.is_null() && in_pitch >= sw {
+            for y in 0..sh {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr().add(y * src_stride),
+                    in_ptr.add(y * in_pitch),
+                    sw,
+                );
+            }
+            let src_uv = src.as_ptr().add(src_stride * sh);
+            let dst_uv = in_ptr.add(in_pitch * sh);
+            for y in 0..(sh / 2) {
+                std::ptr::copy_nonoverlapping(
+                    src_uv.add(y * src_stride),
+                    dst_uv.add(y * in_pitch),
+                    sw,
+                );
+            }
+        }
+        self.ctx.Unmap(&self.in_staging, 0);
+
+        self.ctx.CopyResource(&self.in_gpu, &self.in_staging);
+        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(self.in_view.clone())),
+            ..Default::default()
+        };
+        let blt_res = self
+            .vctx
+            .VideoProcessorBlt(&self.vp, &self.out_view, 0, std::slice::from_ref(&stream));
+        // Release the cloned COM input view reference explicitly so refcount never leaks!
+        std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
+        std::mem::ManuallyDrop::drop(&mut stream.pInputSurfaceRight);
+        if let Err(e) = blt_res {
+            return Err(format!("VideoProcessorBlt: {e}"));
+        }
+        self.ctx.CopyResource(&self.out_staging, &self.out_gpu);
+
+        // Readback tightly packed NV12
+        let mut mapped_out = D3D11_MAPPED_SUBRESOURCE::default();
+        self.ctx
+            .Map(&self.out_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped_out))
+            .map_err(|e| format!("Map out_staging: {e}"))?;
+        let out_pitch = mapped_out.RowPitch as usize;
+        let out_ptr = mapped_out.pData as *const u8;
+        if !out_ptr.is_null() && out_pitch >= dw {
+            for y in 0..dh {
+                std::ptr::copy_nonoverlapping(
+                    out_ptr.add(y * out_pitch),
+                    dst.as_mut_ptr().add(y * dw),
+                    dw,
+                );
+            }
+            let src_uv = out_ptr.add(out_pitch * dh);
+            let dst_uv = dst.as_mut_ptr().add(dw * dh);
+            for y in 0..(dh / 2) {
+                std::ptr::copy_nonoverlapping(
+                    src_uv.add(y * out_pitch),
+                    dst_uv.add(y * dw),
+                    dw,
+                );
+            }
+        }
+        self.ctx.Unmap(&self.out_staging, 0);
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn transcode_once<F>(
     src_path: &Path,
@@ -372,13 +658,14 @@ unsafe fn transcode_once<F>(
     duration_sec: f64,
     plan: DiscordCompressPlan,
     force_cbr: bool,
+    allow_hw: bool,
     cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> Result<(), String>
 where
     F: FnMut(f32),
 {
-    let reader = open_source_reader(src_path)?;
+    let reader = open_source_reader(src_path, allow_hw)?;
 
     // Configure video stream -> NV12
     let v_dec_type: IMFMediaType = MFCreateMediaType().map_err(|e| format!("{e}"))?;
@@ -396,14 +683,16 @@ where
         )
         .map_err(|e| format!("SetCurrentMediaType(video NV12): {}", e))?;
 
-    // Actual decoded NV12 dimensions (may include decoder alignment)
+    // Actual decoded NV12 dimensions (may include 16px macroblock alignment such as 1088 for 1080p)
     let cur_v = reader
         .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
         .map_err(|e| format!("GetCurrentMediaType(video): {}", e))?;
-    let (dec_w, dec_h) = cur_v
+    let (mut dec_w, mut dec_h) = cur_v
         .GetUINT64(&MF_MT_FRAME_SIZE)
         .map(unpack_u64)
         .unwrap_or((src_w, src_h));
+    let mut vis_w = src_w.min(dec_w).max(2);
+    let mut vis_h = src_h.min(dec_h).max(2);
 
     // Configure audio stream -> 48kHz stereo 16-bit PCM (if audio exists & planned)
     let encode_audio = has_audio && plan.audio_bitrate_bps > 0;
@@ -442,12 +731,12 @@ where
         let _ = reader.SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, true);
     }
 
-    // Create SinkWriter with HW transforms enabled (auto HW H.264 -> SW H.264 fallback)
+    // Create SinkWriter with HW transforms enabled when allow_hw=true (else SW H.264 MFT)
     let mut w_attrs: Option<IMFAttributes> = None;
     MFCreateAttributes(&mut w_attrs, 4).map_err(|e| format!("MFCreateAttributes: {}", e))?;
     let w_attrs = w_attrs.ok_or("MFCreateAttributes null")?;
     let _ = w_attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4);
-    let _ = w_attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+    let _ = w_attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, u32::from(allow_hw));
     let _ = w_attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
 
     let dst_wide: Vec<u16> = dst_path
@@ -614,12 +903,15 @@ where
         .BeginWriting()
         .map_err(|e| format!("SinkWriter BeginWriting: {}", e))?;
 
-    let need_scale = dec_w != plan.out_width || dec_h != plan.out_height;
+    let mut need_scale =
+        dec_w != plan.out_width || dec_h != plan.out_height || vis_w != dec_w || vis_h != dec_h;
     let out_nv12_bytes = (plan.out_width as usize) * (plan.out_height as usize) * 3 / 2;
-    let mut scaled_nv12 = if need_scale {
-        vec![0u8; out_nv12_bytes]
+    let mut scaled_nv12 = vec![0u8; out_nv12_bytes];
+    let mut scratch_contig: Vec<u8> = Vec::new();
+    let mut gpu_scaler = if allow_hw && need_scale {
+        D3d11Nv12Scaler::new(dec_w, dec_h, vis_w, vis_h, plan.out_width, plan.out_height).ok()
     } else {
-        Vec::new()
+        None
     };
 
     let min_v_step_100ns = (10_000_000i64 / plan.out_fps.max(1) as i64) * 9 / 10;
@@ -671,6 +963,43 @@ where
             continue;
         }
 
+        if pull_video
+            && (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0
+        {
+            // Media Foundation H.264/HEVC decoders frequently update aligned NV12 dimensions
+            // (e.g. 1920x1080 -> 1920x1088) after parsing SPS on frame 0; refresh cleanly so
+            // UV plane offset (`stride * dec_h`) never shifts or creates green bars!
+            if let Ok(mt) =
+                reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
+            {
+                if let Ok((nw, nh)) = mt.GetUINT64(&MF_MT_FRAME_SIZE).map(unpack_u64) {
+                    if nw >= 2 && nh >= 2 && (nw != dec_w || nh != dec_h) {
+                        dec_w = nw;
+                        dec_h = nh;
+                        vis_w = src_w.min(dec_w).max(2);
+                        vis_h = src_h.min(dec_h).max(2);
+                        need_scale = dec_w != plan.out_width
+                            || dec_h != plan.out_height
+                            || vis_w != dec_w
+                            || vis_h != dec_h;
+                        gpu_scaler = if allow_hw && need_scale {
+                            D3d11Nv12Scaler::new(
+                                dec_w,
+                                dec_h,
+                                vis_w,
+                                vis_h,
+                                plan.out_width,
+                                plan.out_height,
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
+                    }
+                }
+            }
+        }
+
         let Some(sample) = sample_opt else {
             continue;
         };
@@ -687,15 +1016,19 @@ where
                     &sample,
                     dec_w,
                     dec_h,
+                    vis_w,
+                    vis_h,
                     plan.out_width,
                     plan.out_height,
+                    gpu_scaler.as_ref(),
+                    &mut scratch_contig,
                     &mut scaled_nv12,
                     ts,
                     10_000_000 / plan.out_fps.max(1) as i64,
                 )?
             } else {
-                // Ensure tight contiguous NV12 packing (some decoders output padded stride > width)
-                repack_nv12_if_padded(&sample, dec_w, dec_h, ts)?
+                // Ensure tight contiguous NV12 packing (reusing scratch_contig, zero per-frame alloc)
+                repack_nv12_if_padded(&sample, dec_w, dec_h, &mut scratch_contig, ts)?
             };
 
             writer
@@ -728,15 +1061,20 @@ where
     Ok(())
 }
 
-/// Extract `(ptr, stride, len)` from an `IMFSample`, handling both `IMF2DBuffer` (pitched DXVA/NV12)
-/// and contiguous `IMFMediaBuffer`, and scale to tight `(dst_w, dst_h)` NV12.
+/// Extract `(ptr, stride, len)` from an `IMFSample`, handling both `IMF2DBuffer` (pitched DXVA/NV12,
+/// safely guarding negative/bottom-up pitches via `ContiguousCopyTo`) and contiguous `IMFMediaBuffer`,
+/// and scale via GPU `D3d11Nv12Scaler` (falling back to pure-Rust bilinear NV12 scaling).
 #[allow(clippy::too_many_arguments)]
 unsafe fn scale_nv12_sample(
     src_sample: &IMFSample,
-    src_w: u32,
-    src_h: u32,
+    dec_w: u32,
+    dec_h: u32,
+    vis_w: u32,
+    vis_h: u32,
     dst_w: u32,
     dst_h: u32,
+    gpu_scaler: Option<&D3d11Nv12Scaler>,
+    contig_scratch: &mut Vec<u8>,
     dst_buf: &mut [u8],
     ts_100ns: i64,
     dur_100ns: i64,
@@ -745,44 +1083,60 @@ unsafe fn scale_nv12_sample(
         .ConvertToContiguousBuffer()
         .map_err(|e| format!("ConvertToContiguousBuffer: {}", e))?;
 
+    let do_scale = |slice: &[u8], stride: usize, dst: &mut [u8]| {
+        if let Some(gs) = gpu_scaler {
+            if gs.scale_nv12(slice, stride, dst).is_ok() {
+                return;
+            }
+        }
+        scale_nv12_bilinear_cropped(
+            slice,
+            dec_w as usize,
+            dec_h as usize,
+            vis_w as usize,
+            vis_h as usize,
+            stride,
+            dst,
+            dst_w as usize,
+            dst_h as usize,
+        );
+    };
+
     if let Ok(buf2d) = mb.cast::<IMF2DBuffer>() {
         let mut scan0 = std::ptr::null_mut();
         let mut pitch = 0i32;
         buf2d
             .Lock2D(&mut scan0, &mut pitch)
             .map_err(|e| format!("Lock2D: {}", e))?;
-        let stride = pitch.unsigned_abs() as usize;
-        let total_needed = stride * (src_h as usize) * 3 / 2;
-        if !scan0.is_null() && stride >= src_w as usize {
+        if !scan0.is_null() && pitch > 0 && (pitch as usize) >= dec_w as usize {
+            let stride = pitch as usize;
+            let total_needed = stride * (dec_h as usize) * 3 / 2;
             let slice = std::slice::from_raw_parts(scan0, total_needed);
-            scale_nv12_bilinear(
-                slice,
-                src_w as usize,
-                src_h as usize,
-                stride,
-                dst_buf,
-                dst_w as usize,
-                dst_h as usize,
-            );
+            do_scale(slice, stride, dst_buf);
+            let _ = buf2d.Unlock2D();
+        } else {
+            // Guard against negative/bottom-up pitch (never read forward past bottom scanline!)
+            let _ = buf2d.Unlock2D();
+            let tight_len = (dec_w as usize) * (dec_h as usize) * 3 / 2;
+            if contig_scratch.len() < tight_len {
+                contig_scratch.resize(tight_len, 0);
+            }
+            if buf2d
+                .ContiguousCopyTo(&mut contig_scratch[..tight_len])
+                .is_ok()
+            {
+                do_scale(&contig_scratch[..tight_len], dec_w as usize, dst_buf);
+            }
         }
-        let _ = buf2d.Unlock2D();
     } else {
         let mut ptr = std::ptr::null_mut();
         let mut cur_len = 0u32;
         mb.Lock(&mut ptr, None, Some(&mut cur_len))
             .map_err(|e| format!("Lock: {}", e))?;
         let slice = std::slice::from_raw_parts(ptr, cur_len as usize);
-        let stride = src_w as usize;
-        if slice.len() >= stride * (src_h as usize) * 3 / 2 {
-            scale_nv12_bilinear(
-                slice,
-                src_w as usize,
-                src_h as usize,
-                stride,
-                dst_buf,
-                dst_w as usize,
-                dst_h as usize,
-            );
+        let stride = dec_w as usize;
+        if slice.len() >= stride * (dec_h as usize) * 3 / 2 {
+            do_scale(slice, stride, dst_buf);
         }
         let _ = mb.Unlock();
     }
@@ -794,6 +1148,7 @@ unsafe fn repack_nv12_if_padded(
     src_sample: &IMFSample,
     w: u32,
     h: u32,
+    scratch: &mut Vec<u8>,
     ts_100ns: i64,
 ) -> Result<IMFSample, String> {
     let mb = src_sample
@@ -803,16 +1158,20 @@ unsafe fn repack_nv12_if_padded(
         let mut scan0 = std::ptr::null_mut();
         let mut pitch = 0i32;
         if buf2d.Lock2D(&mut scan0, &mut pitch).is_ok() {
-            let stride = pitch.unsigned_abs() as usize;
             let uw = w as usize;
             let uh = h as usize;
-            if stride == uw {
+            if pitch > 0 && (pitch as usize) == uw {
                 let _ = buf2d.Unlock2D();
                 return Ok(src_sample.clone());
             }
-            if !scan0.is_null() && stride > uw {
+            let tight_len = uw * uh * 3 / 2;
+            if scratch.len() < tight_len {
+                scratch.resize(tight_len, 0);
+            }
+            if !scan0.is_null() && pitch > 0 && (pitch as usize) > uw {
+                let stride = pitch as usize;
                 let src = std::slice::from_raw_parts(scan0, stride * uh * 3 / 2);
-                let mut tight = vec![0u8; uw * uh * 3 / 2];
+                let tight = &mut scratch[..tight_len];
                 for y in 0..uh {
                     tight[y * uw..(y + 1) * uw].copy_from_slice(&src[y * stride..y * stride + uw]);
                 }
@@ -824,9 +1183,17 @@ unsafe fn repack_nv12_if_padded(
                 }
                 let _ = buf2d.Unlock2D();
                 let dur = src_sample.GetSampleDuration().unwrap_or(166_667);
-                return make_nv12_sample(&tight, ts_100ns, dur);
+                return make_nv12_sample(&scratch[..tight_len], ts_100ns, dur);
             }
             let _ = buf2d.Unlock2D();
+            if pitch < 0
+                && buf2d
+                    .ContiguousCopyTo(&mut scratch[..tight_len])
+                    .is_ok()
+            {
+                let dur = src_sample.GetSampleDuration().unwrap_or(166_667);
+                return make_nv12_sample(&scratch[..tight_len], ts_100ns, dur);
+            }
         }
     }
     Ok(src_sample.clone())
@@ -856,6 +1223,7 @@ unsafe fn make_nv12_sample(
 }
 
 /// Fast pure-Rust fixed-point bilinear NV12 scaler (Y plane + interleaved UV plane).
+#[cfg(test)]
 pub fn scale_nv12_bilinear(
     src: &[u8],
     src_w: usize,
@@ -865,10 +1233,30 @@ pub fn scale_nv12_bilinear(
     dst_w: usize,
     dst_h: usize,
 ) {
-    if src_w < 2 || src_h < 2 || dst_w < 2 || dst_h < 2 || src_stride < src_w {
+    scale_nv12_bilinear_cropped(src, src_w, src_h, src_w, src_h, src_stride, dst, dst_w, dst_h);
+}
+
+/// Bilinear NV12 scaler supporting macroblock-aligned decoded heights (`dec_h >= vis_h`, e.g.
+/// 1088 decoded height for 1080p) so UV plane offset uses `src_stride * dec_h` while sampling only
+/// the active visible `[0..vis_w, 0..vis_h]` area.
+#[allow(clippy::too_many_arguments)]
+pub fn scale_nv12_bilinear_cropped(
+    src: &[u8],
+    dec_w: usize,
+    dec_h: usize,
+    vis_w: usize,
+    vis_h: usize,
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+) {
+    let src_w = vis_w.min(dec_w);
+    let src_h = vis_h.min(dec_h);
+    if src_w < 2 || src_h < 2 || dst_w < 2 || dst_h < 2 || src_stride < dec_w {
         return;
     }
-    if src.len() < src_stride * src_h * 3 / 2 || dst.len() < dst_w * dst_h * 3 / 2 {
+    if src.len() < src_stride * dec_h * 3 / 2 || dst.len() < dst_w * dst_h * 3 / 2 {
         return;
     }
 
@@ -901,8 +1289,8 @@ pub fn scale_nv12_bilinear(
         }
     }
 
-    // 2. Chroma UV plane (interleaved pairs, half width & height)
-    let src_uv = &src[src_stride * src_h..];
+    // 2. Chroma UV plane (starts at `src_stride * dec_h`!)
+    let src_uv = &src[src_stride * dec_h..];
     let dst_uv = &mut dst[dst_w * dst_h..];
     let src_cw = src_w / 2;
     let src_ch = src_h / 2;

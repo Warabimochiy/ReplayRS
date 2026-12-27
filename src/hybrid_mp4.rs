@@ -108,6 +108,7 @@ pub struct HybridMp4Writer {
     audio_stsd: Option<Vec<u8>>,
     has_a1: bool,
     has_a2: bool,
+    has_a3: bool,
     free_offset: u64,
     current_pos: u64,
     seq_number: u32,
@@ -115,19 +116,23 @@ pub struct HybridMp4Writer {
     v_decode_time_90k: u64,
     a1_decode_time_48k: u64,
     a2_decode_time_48k: u64,
+    a3_decode_time_48k: u64,
 
     // Buffered current GOP (flushed on every keyframe)
     pending_v: Vec<PendingVideoSample>,
     pending_a1: Vec<PendingAudioSample>,
     pending_a2: Vec<PendingAudioSample>,
+    pending_a3: Vec<PendingAudioSample>,
     last_v_pts_90k: Option<u64>,
     last_a1_pts_48k: Option<u64>,
     last_a2_pts_48k: Option<u64>,
+    last_a3_pts_48k: Option<u64>,
 
     // Compact progressive index accumulated across all flushed fragments
     v_index: TrackProgressiveIndex,
     a1_index: TrackProgressiveIndex,
     a2_index: TrackProgressiveIndex,
+    a3_index: TrackProgressiveIndex,
     bookmarks: Vec<BookmarkEvent>,
     nominal_v_delta_90k: u32,
     exact_fps: bool,
@@ -151,6 +156,7 @@ impl HybridMp4Writer {
         let video_stsd = build_video_stsd(meta.codec, meta.width.max(2), meta.height.max(2), &video_cfg_box);
         let has_a1 = meta.audio_tracks >= 1 && !meta.audio_user_data.is_empty();
         let has_a2 = meta.audio_tracks >= 2 && !meta.audio_user_data.is_empty();
+        let has_a3 = meta.audio_tracks >= 3 && !meta.audio_user_data.is_empty();
         let audio_stsd = if has_a1 {
             let asc = extract_audio_specific_config(&meta.audio_user_data);
             Some(build_audio_stsd(&asc, meta.audio_bitrate_bps))
@@ -170,6 +176,7 @@ impl HybridMp4Writer {
             audio_stsd.as_deref(),
             has_a1,
             has_a2,
+            has_a3,
         );
 
         let file = File::create(out_path).map_err(|e| format!("create hybrid mp4: {}", e))?;
@@ -198,21 +205,26 @@ impl HybridMp4Writer {
             audio_stsd,
             has_a1,
             has_a2,
+            has_a3,
             free_offset,
             current_pos,
             seq_number: 1,
             v_decode_time_90k: 0,
             a1_decode_time_48k: 0,
             a2_decode_time_48k: 0,
+            a3_decode_time_48k: 0,
             pending_v: Vec::with_capacity(128),
             pending_a1: Vec::with_capacity(64),
             pending_a2: Vec::with_capacity(64),
+            pending_a3: Vec::with_capacity(if has_a3 { 64 } else { 0 }),
             last_v_pts_90k: None,
             last_a1_pts_48k: None,
             last_a2_pts_48k: None,
+            last_a3_pts_48k: None,
             v_index: TrackProgressiveIndex::default(),
             a1_index: TrackProgressiveIndex::default(),
             a2_index: TrackProgressiveIndex::default(),
+            a3_index: TrackProgressiveIndex::default(),
             bookmarks: Vec::new(),
             nominal_v_delta_90k,
             exact_fps,
@@ -352,6 +364,35 @@ impl HybridMp4Writer {
                 data: pkt.data.to_vec(),
                 duration_48k: AAC_FRAME_SAMPLES,
             });
+        } else if track_idx == 2 && self.has_a3 {
+            if self.a3_index.first_pts_100ns.is_none() {
+                self.a3_index.first_pts_100ns = Some(rel);
+                self.a3_decode_time_48k = if cur_48k >= MIN_INIT_OFFSET_48K {
+                    cur_48k
+                } else {
+                    0
+                };
+            }
+            if let Some(prev_48k) = self.last_a3_pts_48k {
+                let raw = cur_48k.saturating_sub(prev_48k);
+                if let Some(prev) = self.pending_a3.last_mut() {
+                    prev.duration_48k = if raw > GAP_THRESHOLD_48K {
+                        raw.min(MAX_AUDIO_GAP_48K) as u32
+                    } else {
+                        AAC_FRAME_SAMPLES
+                    };
+                } else if raw > GAP_THRESHOLD_48K {
+                    let extra = (raw.min(MAX_AUDIO_GAP_48K) as u32).saturating_sub(AAC_FRAME_SAMPLES);
+                    self.a3_index.extend_last_stts(extra);
+                    self.a3_decode_time_48k =
+                        self.a3_decode_time_48k.saturating_add(extra as u64);
+                }
+            }
+            self.last_a3_pts_48k = Some(cur_48k);
+            self.pending_a3.push(PendingAudioSample {
+                data: pkt.data.to_vec(),
+                duration_48k: AAC_FRAME_SAMPLES,
+            });
         }
         Ok(())
     }
@@ -368,20 +409,25 @@ impl HybridMp4Writer {
 
     /// Flush all pending video & audio samples in the current GOP as a self-contained `moof`+`mdat`.
     pub fn flush_fragment(&mut self) -> Result<(), String> {
-        if self.pending_v.is_empty() && self.pending_a1.is_empty() && self.pending_a2.is_empty() {
+        if self.pending_v.is_empty()
+            && self.pending_a1.is_empty()
+            && self.pending_a2.is_empty()
+            && self.pending_a3.is_empty()
+        {
             return Ok(());
         }
 
         let v_bytes: u64 = self.pending_v.iter().map(|s| s.payload.len() as u64).sum();
         let a1_bytes: u64 = self.pending_a1.iter().map(|s| s.data.len() as u64).sum();
         let a2_bytes: u64 = self.pending_a2.iter().map(|s| s.data.len() as u64).sum();
-        let mdat_payload = v_bytes + a1_bytes + a2_bytes;
+        let a3_bytes: u64 = self.pending_a3.iter().map(|s| s.data.len() as u64).sum();
+        let mdat_payload = v_bytes + a1_bytes + a2_bytes + a3_bytes;
         if mdat_payload == 0 {
             return Ok(());
         }
 
         // Build `moof` twice (pass 1 with data_offset=0 to know exact `moof` size, pass 2 with exact offsets).
-        let trial_moof = self.build_moof(0, 0, 0);
+        let trial_moof = self.build_moof(0, 0, 0, 0);
         let moof_len = trial_moof.len() as u64;
         let mdat_hdr_len: u64 = if mdat_payload.saturating_add(8) > u32::MAX as u64 {
             16
@@ -391,13 +437,15 @@ impl HybridMp4Writer {
         let v_off_u64 = moof_len.saturating_add(mdat_hdr_len);
         let a1_off_u64 = v_off_u64.saturating_add(v_bytes);
         let a2_off_u64 = a1_off_u64.saturating_add(a1_bytes);
-        if a2_off_u64 > i32::MAX as u64 {
+        let a3_off_u64 = a2_off_u64.saturating_add(a2_bytes);
+        if a3_off_u64 > i32::MAX as u64 {
             return Err("Single Hybrid MP4 fragment exceeds 2 GiB trun data_offset limit".to_string());
         }
         let v_rel_off = v_off_u64 as i32;
         let a1_rel_off = a1_off_u64 as i32;
         let a2_rel_off = a2_off_u64 as i32;
-        let moof = self.build_moof(v_rel_off, a1_rel_off, a2_rel_off);
+        let a3_rel_off = a3_off_u64 as i32;
+        let moof = self.build_moof(v_rel_off, a1_rel_off, a2_rel_off, a3_rel_off);
         debug_assert_eq!(moof.len() as u64, moof_len);
 
         let mdat_data_file_offset = self.current_pos + moof_len + mdat_hdr_len;
@@ -482,6 +530,24 @@ impl HybridMp4Writer {
             }
         }
 
+        // Write audio track 3 samples
+        if !self.pending_a3.is_empty() {
+            self.a3_index.chunks.push(TrackChunkAbs {
+                sample_count: self.pending_a3.len() as u32,
+                file_offset: mdat_data_file_offset + v_bytes + a1_bytes + a2_bytes,
+            });
+            for s in &self.pending_a3 {
+                self.writer
+                    .write_all(&s.data)
+                    .map_err(|e| format!("write a3 payload: {}", e))?;
+                self.a3_index.total_samples += 1;
+                self.a3_index.sizes.push(s.data.len() as u32);
+                self.a3_index.push_stts(s.duration_48k);
+                self.a3_decode_time_48k =
+                    self.a3_decode_time_48k.saturating_add(s.duration_48k as u64);
+            }
+        }
+
         self.writer
             .flush()
             .map_err(|e| format!("flush fragment: {}", e))?;
@@ -490,10 +556,17 @@ impl HybridMp4Writer {
         self.pending_v.clear();
         self.pending_a1.clear();
         self.pending_a2.clear();
+        self.pending_a3.clear();
         Ok(())
     }
 
-    fn build_moof(&self, v_data_offset: i32, a1_data_offset: i32, a2_data_offset: i32) -> Vec<u8> {
+    fn build_moof(
+        &self,
+        v_data_offset: i32,
+        a1_data_offset: i32,
+        a2_data_offset: i32,
+        a3_data_offset: i32,
+    ) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&make_full_box(
             b"mfhd",
@@ -526,6 +599,14 @@ impl HybridMp4Writer {
                 &self.pending_a2,
             ));
         }
+        if !self.pending_a3.is_empty() {
+            body.extend_from_slice(&build_audio_traf(
+                4,
+                self.a3_decode_time_48k,
+                a3_data_offset,
+                &self.pending_a3,
+            ));
+        }
         make_box(b"moof", &body)
     }
 
@@ -545,7 +626,14 @@ impl HybridMp4Writer {
         let a2_dur_90k = ((self.a2_index.total_duration as u128 * MOVIE_TIMESCALE as u128
             + (AUDIO_SAMPLE_RATE as u128 - 1))
             / AUDIO_SAMPLE_RATE as u128) as u64;
-        let movie_dur_90k = v_dur_90k.max(a1_dur_90k).max(a2_dur_90k).max(1);
+        let a3_dur_90k = ((self.a3_index.total_duration as u128 * MOVIE_TIMESCALE as u128
+            + (AUDIO_SAMPLE_RATE as u128 - 1))
+            / AUDIO_SAMPLE_RATE as u128) as u64;
+        let movie_dur_90k = v_dur_90k
+            .max(a1_dur_90k)
+            .max(a2_dur_90k)
+            .max(a3_dur_90k)
+            .max(1);
 
         let chapters = prepare_chapters(&self.bookmarks, movie_dur_90k);
         let chapter_abs_offset = self.current_pos;
@@ -565,6 +653,7 @@ impl HybridMp4Writer {
             self.audio_stsd.as_deref(),
             &self.a1_index,
             &self.a2_index,
+            &self.a3_index,
             chapters.as_ref().map(|c| (c, chapter_abs_offset)),
         );
 
@@ -599,7 +688,8 @@ impl HybridMp4Writer {
         let v_sec = self.v_index.total_duration as f64 / MOVIE_TIMESCALE as f64;
         let a1_sec = self.a1_index.total_duration as f64 / AUDIO_SAMPLE_RATE as f64;
         let a2_sec = self.a2_index.total_duration as f64 / AUDIO_SAMPLE_RATE as f64;
-        Ok(v_sec.max(a1_sec).max(a2_sec))
+        let a3_sec = self.a3_index.total_duration as f64 / AUDIO_SAMPLE_RATE as f64;
+        Ok(v_sec.max(a1_sec).max(a2_sec).max(a3_sec))
     }
 }
 
@@ -927,9 +1017,14 @@ fn build_init_moov(
     audio_stsd: Option<&[u8]>,
     has_a1: bool,
     has_a2: bool,
+    has_a3: bool,
 ) -> Vec<u8> {
-    let two_audio = has_a1 && has_a2;
-    let next_tid = if has_a2 {
+    let three_audio = has_a1 && has_a2 && has_a3;
+    let two_audio = has_a1 && has_a2 && !has_a3;
+    let multi_audio = three_audio || two_audio;
+    let next_tid = if has_a3 {
+        5
+    } else if has_a2 {
         4
     } else if has_a1 {
         3
@@ -960,11 +1055,18 @@ fn build_init_moov(
 
     if has_a1 {
         if let Some(a_stsd) = audio_stsd {
+            let label: &[u8] = if three_audio {
+                b"Mixed Audio\0"
+            } else if two_audio {
+                b"System Audio\0"
+            } else {
+                b"SoundHandler\0"
+            };
             body.extend_from_slice(&build_empty_audio_trak(
                 2,
-                if two_audio { b"System Audio\0" } else { b"SoundHandler\0" },
+                label,
                 0x03,
-                if two_audio { 1 } else { 0 },
+                if multi_audio { 1 } else { 0 },
                 a_stsd,
             ));
             mvex_body.extend_from_slice(&build_trex(2));
@@ -972,14 +1074,31 @@ fn build_init_moov(
     }
     if has_a2 {
         if let Some(a_stsd) = audio_stsd {
+            let label: &[u8] = if three_audio {
+                b"System Audio\0"
+            } else {
+                b"Microphone\0"
+            };
             body.extend_from_slice(&build_empty_audio_trak(
                 3,
-                b"Microphone\0",
+                label,
                 0x02,
                 1,
                 a_stsd,
             ));
             mvex_body.extend_from_slice(&build_trex(3));
+        }
+    }
+    if has_a3 {
+        if let Some(a_stsd) = audio_stsd {
+            body.extend_from_slice(&build_empty_audio_trak(
+                4,
+                b"Microphone\0",
+                0x02,
+                1,
+                a_stsd,
+            ));
+            mvex_body.extend_from_slice(&build_trex(4));
         }
     }
 
@@ -1102,11 +1221,15 @@ fn build_progressive_moov(
     audio_stsd: Option<&[u8]>,
     a1_index: &TrackProgressiveIndex,
     a2_index: &TrackProgressiveIndex,
+    a3_index: &TrackProgressiveIndex,
     chapters: Option<(&PreparedChapters, u64)>,
 ) -> Vec<u8> {
     let has_a1 = a1_index.total_samples > 0 && audio_stsd.is_some();
     let has_a2 = a2_index.total_samples > 0 && audio_stsd.is_some();
-    let two_audio = has_a1 && has_a2;
+    let has_a3 = a3_index.total_samples > 0 && audio_stsd.is_some();
+    let three_audio = has_a1 && has_a2 && has_a3;
+    let two_audio = has_a1 && has_a2 && !has_a3;
+    let multi_audio = three_audio || two_audio;
 
     let mut templates = vec![InitTrackTemplate {
         track_id: 1,
@@ -1125,7 +1248,9 @@ fn build_progressive_moov(
         templates.push(InitTrackTemplate {
             track_id: 2,
             handler_type: *b"soun",
-            handler_name: if two_audio {
+            handler_name: if three_audio {
+                b"Mixed Audio\0".to_vec()
+            } else if two_audio {
                 b"System Audio\0".to_vec()
             } else {
                 b"SoundHandler\0".to_vec()
@@ -1134,7 +1259,7 @@ fn build_progressive_moov(
             width: 0,
             height: 0,
             tkhd_flags: 0x03,
-            alternate_group: if two_audio { 1 } else { 0 },
+            alternate_group: if multi_audio { 1 } else { 0 },
             stsd_box: audio_stsd.unwrap().to_vec(),
         });
         idxs.push(a1_index);
@@ -1142,6 +1267,24 @@ fn build_progressive_moov(
     if has_a2 {
         templates.push(InitTrackTemplate {
             track_id: 3,
+            handler_type: *b"soun",
+            handler_name: if three_audio {
+                b"System Audio\0".to_vec()
+            } else {
+                b"Microphone\0".to_vec()
+            },
+            timescale: AUDIO_SAMPLE_RATE,
+            width: 0,
+            height: 0,
+            tkhd_flags: 0x02,
+            alternate_group: 1,
+            stsd_box: audio_stsd.unwrap().to_vec(),
+        });
+        idxs.push(a2_index);
+    }
+    if has_a3 {
+        templates.push(InitTrackTemplate {
+            track_id: 4,
             handler_type: *b"soun",
             handler_name: b"Microphone\0".to_vec(),
             timescale: AUDIO_SAMPLE_RATE,
@@ -1151,7 +1294,7 @@ fn build_progressive_moov(
             alternate_group: 1,
             stsd_box: audio_stsd.unwrap().to_vec(),
         });
-        idxs.push(a2_index);
+        idxs.push(a3_index);
     }
 
     build_progressive_moov_from_refs(&templates, &idxs, chapters)

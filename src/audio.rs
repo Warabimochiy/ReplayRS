@@ -1,23 +1,31 @@
-use crate::config::{AppConfig, AudioTrackMode};
+use crate::config::{AppConfig, AudioTrackMode, ProcessLoopbackMode};
 use crate::diag;
 use crate::ring_buffer::ReplayRingBuffer;
 use crate::telemetry::SharedTelemetry;
 use replayrs_core::{MicDspChain, MicDspConfig, SpscAudioRing};
 #[cfg(test)]
 use replayrs_core::SPSC_CAP;
+use std::collections::VecDeque;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use windows::core::{implement, GUID, PCWSTR};
+use windows::core::{implement, Interface, GUID, HRESULT, PCWSTR, PROPVARIANT};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, EDataFlow, ERole, IAudioCaptureClient, IAudioClient, IMMDevice,
+    eCapture, eConsole, eRender, ActivateAudioInterfaceAsync, EDataFlow, ERole,
+    IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IMMDevice,
     IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    DEVICE_STATE, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
 };
 use windows::Win32::Media::KernelStreaming::WAVE_FORMAT_EXTENSIBLE;
@@ -34,13 +42,17 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject,
+    IAgileObject_Impl, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, CreateWaitableTimerExW, SetEvent, SetWaitableTimer, WaitForMultipleObjects,
     WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
 };
+use windows::Win32::System::Variant::VT_BLOB;
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
 // CLSID_AACMFTEncoder: {93AF0C51-2275-45d2-A35B-F2BA21CAED00}
@@ -330,12 +342,16 @@ impl AudioPipeline {
             let paused_c = paused_flag.clone();
             let buf_c = sys_buf.clone();
             let dev_id = cfg.system_audio_device_id.clone();
+            let pl_mode = cfg.process_loopback_mode;
+            let pl_target = cfg.process_loopback_target_exe.clone();
             let shared_c = shared.clone();
             handles.push(
                 thread::Builder::new()
                     .name("wasapi_loopback".to_string())
                     .spawn(move || {
-                        run_wasapi_capture(true, &dev_id, buf_c, paused_c, stop_c, shared_c);
+                        run_wasapi_capture(
+                            true, &dev_id, pl_mode, &pl_target, buf_c, paused_c, stop_c, shared_c,
+                        );
                     })
                     .map_err(|e| format!("spawn loopback: {}", e))?,
             );
@@ -351,7 +367,16 @@ impl AudioPipeline {
                 thread::Builder::new()
                     .name("wasapi_mic".to_string())
                     .spawn(move || {
-                        run_wasapi_capture(false, &dev_id, buf_c, paused_c, stop_c, shared_c);
+                        run_wasapi_capture(
+                            false,
+                            &dev_id,
+                            ProcessLoopbackMode::Disabled,
+                            "",
+                            buf_c,
+                            paused_c,
+                            stop_c,
+                            shared_c,
+                        );
                     })
                     .map_err(|e| format!("spawn mic: {}", e))?,
             );
@@ -363,6 +388,7 @@ impl AudioPipeline {
         let sys_vol = cfg.system_audio_volume;
         let mic_vol = cfg.mic_audio_volume;
         let mic_dsp_enabled = cfg.mic_dsp_enabled;
+        let mic_rnnoise_enabled = cfg.mic_rnnoise_enabled;
         let mic_gate_threshold_db = cfg.mic_gate_threshold_db;
         let track_mode = cfg.audio_track_mode;
         let bitrate_bps = cfg.audio_bitrate_kbps * 1000;
@@ -382,6 +408,7 @@ impl AudioPipeline {
                         sys_vol,
                         mic_vol,
                         mic_dsp_enabled,
+                        mic_rnnoise_enabled,
                         mic_gate_threshold_db,
                         track_mode,
                         bitrate_bps,
@@ -445,9 +472,228 @@ unsafe fn parse_waveformat(ptr: *const WAVEFORMATEX) -> NativeAudioFormat {
     }
 }
 
+/// Returns `(api_supported, official_24h2_fix)` for Windows WASAPI Process Loopback.
+/// - `api_supported`: Windows 10 Build 20348+ (Server 2022 / Win11 21H2+).
+/// - `official_24h2_fix`: Windows 11 24H2+ (Build 26100+), where Microsoft fixed the legacy
+///   kernel crackling bug (OBS #8064). On builds `20348..26100`, ReplayRS warns the user and
+///   proactively recreates the session during silence or discontinuity spikes.
+pub fn process_loopback_supported_build() -> (bool, bool) {
+    let build = crate::compat::query_os_version().build;
+    (build >= 20348, build >= 26100)
+}
+
+/// Handle-less, anti-cheat-safe root process-tree PID lookup by executable stem using
+/// `CreateToolhelp32Snapshot` (zero `OpenProcess` calls). Skips ReplayRS's own PID.
+/// For multi-process Electron/Chromium apps (e.g. `Discord.exe`, `Spotify.exe`), prefers the
+/// root process whose parent is NOT another instance of the same executable so Windows
+/// `INCLUDE_TARGET_PROCESS_TREE` / `EXCLUDE_TARGET_PROCESS_TREE` covers the entire app tree!
+pub fn find_process_pid_by_exe_stem(target_exe: &str) -> Option<u32> {
+    let want = target_exe
+        .trim()
+        .trim_end_matches(".exe")
+        .trim_end_matches(".EXE");
+    if want.is_empty() {
+        return None;
+    }
+    let self_pid = std::process::id();
+    let mut matches: Vec<(u32, u32)> = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                if entry.th32ProcessID != 0 && entry.th32ProcessID != self_pid {
+                    let end = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                    let stem = name
+                        .trim()
+                        .trim_end_matches(".exe")
+                        .trim_end_matches(".EXE");
+                    if stem.eq_ignore_ascii_case(want) {
+                        matches.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                    }
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    if matches.is_empty() {
+        return None;
+    }
+    // Prefer the root process whose parent PID is NOT itself in the matched executable set
+    if let Some(&(root_pid, _)) = matches
+        .iter()
+        .find(|&&(_, ppid)| !matches.iter().any(|&(pid, _)| pid == ppid))
+    {
+        Some(root_pid)
+    } else {
+        Some(matches[0].0)
+    }
+}
+
+/// Ref-counted Win32 event wrapper guaranteeing `CloseHandle` only runs after BOTH the caller
+/// and any async COM callback (`ProcessLoopbackHandler`) have finished touching it.
+struct OwnedEventHandle(usize);
+
+impl OwnedEventHandle {
+    fn as_handle(&self) -> HANDLE {
+        HANDLE(self.0 as *mut _)
+    }
+}
+
+impl Drop for OwnedEventHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.0 as *mut _));
+            }
+        }
+    }
+}
+
+#[repr(C)]
+struct RawPropVariantBlob {
+    vt: u16,
+    w_reserved1: u16,
+    w_reserved2: u16,
+    w_reserved3: u16,
+    blob: BLOB,
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
+struct ProcessLoopbackHandler {
+    done_event: Arc<OwnedEventHandle>,
+    result: Arc<Mutex<Option<Result<IAudioClient, String>>>>,
+}
+
+impl IAgileObject_Impl for ProcessLoopbackHandler_Impl {}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for ProcessLoopbackHandler_Impl {
+    fn ActivateCompleted(
+        &self,
+        activateoperation: Option<&IActivateAudioInterfaceAsyncOperation>,
+    ) -> windows::core::Result<()> {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let outcome = match activateoperation {
+                Some(op) => unsafe {
+                    let mut hr = HRESULT(0);
+                    let mut unk: Option<windows::core::IUnknown> = None;
+                    match op.GetActivateResult(&mut hr, &mut unk) {
+                        Ok(()) => {
+                            if hr.is_err() {
+                                Err(format!("Process loopback activate HR=0x{:08X}", hr.0 as u32))
+                            } else if let Some(u) = unk {
+                                u.cast::<IAudioClient>()
+                                    .map_err(|e| format!("Cast IAudioClient: {}", e))
+                            } else {
+                                Err("Process loopback returned null interface".to_string())
+                            }
+                        }
+                        Err(e) => Err(format!("GetActivateResult: {}", e)),
+                    }
+                },
+                None => Err("Null activation operation".to_string()),
+            };
+            if let Ok(mut g) = self.result.lock() {
+                *g = Some(outcome);
+            }
+            unsafe {
+                let _ = SetEvent(self.done_event.as_handle());
+            }
+        }));
+        Ok(())
+    }
+}
+
+/// Activate a handle-less PID-only WASAPI Process Loopback `IAudioClient` via
+/// `ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK)`.
+pub(crate) unsafe fn activate_process_loopback_client(
+    target_pid: u32,
+    mode: ProcessLoopbackMode,
+) -> Result<IAudioClient, String> {
+    let lb_mode = match mode {
+        ProcessLoopbackMode::IncludeProcess => PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+        ProcessLoopbackMode::ExcludeProcess => PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+        ProcessLoopbackMode::Disabled => return Err("Process loopback disabled".to_string()),
+    };
+
+    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: target_pid,
+                ProcessLoopbackMode: lb_mode,
+            },
+        },
+    };
+
+    // Wrap PROPVARIANT in ManuallyDrop so PropVariantClear NEVER calls CoTaskMemFree on stack `params`!
+    assert!(
+        std::mem::size_of::<RawPropVariantBlob>() <= std::mem::size_of::<PROPVARIANT>(),
+        "RawPropVariantBlob layout check"
+    );
+    let mut pv = ManuallyDrop::new(PROPVARIANT::new());
+    let raw_ptr = (&mut *pv as *mut PROPVARIANT) as *mut RawPropVariantBlob;
+    std::ptr::write(
+        raw_ptr,
+        RawPropVariantBlob {
+            vt: VT_BLOB.0,
+            w_reserved1: 0,
+            w_reserved2: 0,
+            w_reserved3: 0,
+            blob: BLOB {
+                cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                pBlobData: (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS) as *mut u8,
+            },
+        },
+    );
+
+    let done_ev_raw = CreateEventW(None, true, false, PCWSTR::null())
+        .map_err(|e| format!("CreateEventW: {}", e))?;
+    let done_ev = Arc::new(OwnedEventHandle(done_ev_raw.0 as usize));
+    let res_slot: Arc<Mutex<Option<Result<IAudioClient, String>>>> = Arc::new(Mutex::new(None));
+    let handler: IActivateAudioInterfaceCompletionHandler = ProcessLoopbackHandler {
+        done_event: done_ev.clone(),
+        result: res_slot.clone(),
+    }
+    .into();
+
+    let _op = ActivateAudioInterfaceAsync(
+        VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+        &IAudioClient::IID,
+        Some(&*pv as *const PROPVARIANT),
+        &handler,
+    )
+    .map_err(|e| format!("ActivateAudioInterfaceAsync: {}", e))?;
+
+    let wait = WaitForSingleObject(done_ev.as_handle(), 3000);
+    if wait != WAIT_OBJECT_0 {
+        return Err("ActivateAudioInterfaceAsync timed out".to_string());
+    }
+    let out = res_slot
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .unwrap_or_else(|| Err("No activation result".to_string()));
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_wasapi_capture(
     is_loopback: bool,
     device_id: &str,
+    process_loopback_mode: ProcessLoopbackMode,
+    process_loopback_target_exe: &str,
     queue: Arc<SpscAudioRing>,
     paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -499,6 +745,21 @@ fn run_wasapi_capture(
         let cap_event = CreateEventW(None, false, false, PCWSTR::null()).ok();
         let mut resample_scratch: Vec<i16> = Vec::with_capacity(4096);
         let mut resampler_state = NativeResamplerState::default();
+        let (pl_supported, pl_official_24h2) = process_loopback_supported_build();
+        let pl_wanted = is_loopback
+            && process_loopback_mode != ProcessLoopbackMode::Disabled
+            && !process_loopback_target_exe.trim().is_empty();
+        if pl_wanted && !pl_supported {
+            diag::log_warn(
+                tag,
+                "Process Loopback requires Windows 10 20348+ / Windows 11; falling back to system loopback",
+            );
+        } else if pl_wanted && !pl_official_24h2 {
+            diag::log_warn(
+                tag,
+                "Process Loopback active on pre-24H2 Windows build (<26100): OBS #8064 crackling guard enabled",
+            );
+        }
 
         while !stop.load(Ordering::Relaxed) {
             resampler_state.reset();
@@ -508,17 +769,6 @@ fn run_wasapi_capture(
             } else {
                 shared.reopen_mic.store(false, Ordering::SeqCst);
             }
-
-            let Ok((device, actual_dev_id, friendly_name)) =
-                open_mm_device(enumerator.as_ref(), is_loopback, device_id)
-            else {
-                if let Ok(mut cur) = opened_device_id.lock() {
-                    cur.clear();
-                }
-                set_device_name(&shared, is_loopback, String::new());
-                let _ = WaitForSingleObject(wake_event, 500);
-                continue;
-            };
 
             let wfx = WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -530,15 +780,6 @@ fn run_wasapi_capture(
                 cbSize: 0,
             };
 
-            let loopback_flag = if is_loopback {
-                AUDCLNT_STREAMFLAGS_LOOPBACK
-            } else {
-                0
-            };
-            let autoconv_flags = loopback_flag
-                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-
             let mut use_event_mode = false;
             let mut client_opt: Option<IAudioClient> = None;
             let mut active_fmt = NativeAudioFormat {
@@ -549,80 +790,209 @@ fn run_wasapi_capture(
                 channel_mask: 0,
                 passthrough_48k_s16_stereo: true,
             };
+            let mut actual_dev_id = String::new();
+            let mut friendly_name = String::new();
+            let mut active_pl_pid: Option<u32> = None;
 
-            // 1. Preferred: Event-driven WASAPI with OS AUTOCONVERTPCM -> 48kHz stereo 16-bit PCM
-            if let Some(ev) = cap_event {
-                if let Ok(ev_client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
-                    let ev_flags = autoconv_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-                    if ev_client
-                        .Initialize(AUDCLNT_SHAREMODE_SHARED, ev_flags, 1_000_000, 0, &wfx, None)
-                        .is_ok()
-                        && ev_client.SetEventHandle(ev).is_ok()
-                    {
-                        use_event_mode = true;
-                        client_opt = Some(ev_client);
-                    }
-                }
-            }
-
-            // 2. Polling WASAPI with AUTOCONVERTPCM
-            if client_opt.is_none() {
-                if let Ok(poll_client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
-                    if poll_client
-                        .Initialize(AUDCLNT_SHAREMODE_SHARED, autoconv_flags, 1_000_000, 0, &wfx, None)
-                        .is_ok()
-                    {
-                        client_opt = Some(poll_client);
-                    }
-                }
-            }
-
-            // 3. Universal Compatibility Fallback: Native GetMixFormat() + Rust downmix/resample
-            //    (handles Bluetooth HFP 16kHz mono, pro USB DACs, surround endpoints rejecting AUTOCONVERTPCM)
-            if client_opt.is_none() {
-                if let Ok(probe_client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
-                    if let Ok(mix_ptr) = probe_client.GetMixFormat() {
-                        if !mix_ptr.is_null() {
-                            let parsed = parse_waveformat(mix_ptr);
-                            let mut init_ok = false;
+            // 0. Optional Handle-less Process Loopback (Include / Exclude Target Process Tree)
+            if pl_wanted && pl_supported {
+                if let Some(pid) = find_process_pid_by_exe_stem(process_loopback_target_exe) {
+                    match activate_process_loopback_client(pid, process_loopback_mode) {
+                        Ok(pl_client) => {
+                            let mode_lbl = match process_loopback_mode {
+                                ProcessLoopbackMode::IncludeProcess => "Only",
+                                ProcessLoopbackMode::ExcludeProcess => "Excl",
+                                ProcessLoopbackMode::Disabled => "",
+                            };
+                            let mut pl_inited = false;
                             if let Some(ev) = cap_event {
-                                if probe_client
+                                let ev_flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+                                    | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+                                if pl_client
                                     .Initialize(
                                         AUDCLNT_SHAREMODE_SHARED,
-                                        loopback_flag | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                        1_000_000,
+                                        ev_flags,
+                                        200_000,
                                         0,
-                                        mix_ptr,
+                                        &wfx,
                                         None,
                                     )
                                     .is_ok()
-                                    && probe_client.SetEventHandle(ev).is_ok()
+                                    && pl_client.SetEventHandle(ev).is_ok()
                                 {
                                     use_event_mode = true;
-                                    active_fmt = parsed;
-                                    client_opt = Some(probe_client);
-                                    init_ok = true;
+                                    client_opt = Some(pl_client);
+                                    pl_inited = true;
                                 }
                             }
-                            if !init_ok {
-                                if let Ok(fb_client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
-                                    if fb_client
+                            if !pl_inited {
+                                if let Ok(pl_poll) =
+                                    activate_process_loopback_client(pid, process_loopback_mode)
+                                {
+                                    if pl_poll
                                         .Initialize(
                                             AUDCLNT_SHAREMODE_SHARED,
-                                            loopback_flag,
+                                            AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                            200_000,
+                                            0,
+                                            &wfx,
+                                            None,
+                                        )
+                                        .is_ok()
+                                    {
+                                        client_opt = Some(pl_poll);
+                                        pl_inited = true;
+                                    }
+                                }
+                            }
+                            if pl_inited {
+                                active_pl_pid = Some(pid);
+                                actual_dev_id = format!("process-loopback:{}", pid);
+                                friendly_name = format!(
+                                    "Process Loopback ({}: {} [PID {}])",
+                                    mode_lbl,
+                                    process_loopback_target_exe.trim(),
+                                    pid
+                                );
+                            } else {
+                                diag::log_warn(
+                                    tag,
+                                    "Process Loopback Initialize() failed; auto-falling back to system loopback",
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            diag::log_warn(
+                                tag,
+                                &format!(
+                                    "Process Loopback activation failed ({}); auto-falling back to system loopback",
+                                    err
+                                ),
+                            );
+                        }
+                    }
+                } else if process_loopback_mode == ProcessLoopbackMode::IncludeProcess {
+                    // Target app not running yet in Include mode: fill clean silence so A/V clock
+                    // stays steady and poll every ~1s until the target process starts.
+                    set_device_name(
+                        &shared,
+                        true,
+                        format!("Process Loopback (Waiting: {})", process_loopback_target_exe.trim()),
+                    );
+                    for _ in 0..50 {
+                        if stop.load(Ordering::Relaxed)
+                            || reopen_local.load(Ordering::Relaxed)
+                            || shared.reopen_sys.load(Ordering::Relaxed)
+                        {
+                            break;
+                        }
+                        if !paused.load(Ordering::Relaxed) {
+                            // 20ms of stereo 48kHz silence = 1920 samples
+                            queue.push_zeros(960 * (AUDIO_CHANNELS as usize));
+                        }
+                        let _ = WaitForSingleObject(wake_event, 20);
+                    }
+                    continue;
+                }
+            }
+
+            if client_opt.is_none() {
+                let Ok((device, dev_id_open, dev_name_open)) =
+                    open_mm_device(enumerator.as_ref(), is_loopback, device_id)
+                else {
+                    if let Ok(mut cur) = opened_device_id.lock() {
+                        cur.clear();
+                    }
+                    set_device_name(&shared, is_loopback, String::new());
+                    let _ = WaitForSingleObject(wake_event, 500);
+                    continue;
+                };
+                actual_dev_id = dev_id_open;
+                friendly_name = dev_name_open;
+
+                let loopback_flag = if is_loopback {
+                    AUDCLNT_STREAMFLAGS_LOOPBACK
+                } else {
+                    0
+                };
+                let autoconv_flags = loopback_flag
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
+                // 1. Preferred: Event-driven WASAPI with OS AUTOCONVERTPCM -> 48kHz stereo 16-bit PCM
+                if let Some(ev) = cap_event {
+                    if let Ok(ev_client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+                        let ev_flags = autoconv_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+                        if ev_client
+                            .Initialize(AUDCLNT_SHAREMODE_SHARED, ev_flags, 1_000_000, 0, &wfx, None)
+                            .is_ok()
+                            && ev_client.SetEventHandle(ev).is_ok()
+                        {
+                            use_event_mode = true;
+                            client_opt = Some(ev_client);
+                        }
+                    }
+                }
+
+                // 2. Polling WASAPI with AUTOCONVERTPCM
+                if client_opt.is_none() {
+                    if let Ok(poll_client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+                        if poll_client
+                            .Initialize(AUDCLNT_SHAREMODE_SHARED, autoconv_flags, 1_000_000, 0, &wfx, None)
+                            .is_ok()
+                        {
+                            client_opt = Some(poll_client);
+                        }
+                    }
+                }
+
+                // 3. Universal Compatibility Fallback: Native GetMixFormat() + Rust downmix/resample
+                //    (handles Bluetooth HFP 16kHz mono, pro USB DACs, surround endpoints rejecting AUTOCONVERTPCM)
+                if client_opt.is_none() {
+                    if let Ok(probe_client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+                        if let Ok(mix_ptr) = probe_client.GetMixFormat() {
+                            if !mix_ptr.is_null() {
+                                let parsed = parse_waveformat(mix_ptr);
+                                let mut init_ok = false;
+                                if let Some(ev) = cap_event {
+                                    if probe_client
+                                        .Initialize(
+                                            AUDCLNT_SHAREMODE_SHARED,
+                                            loopback_flag | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                                             1_000_000,
                                             0,
                                             mix_ptr,
                                             None,
                                         )
                                         .is_ok()
+                                        && probe_client.SetEventHandle(ev).is_ok()
                                     {
+                                        use_event_mode = true;
                                         active_fmt = parsed;
-                                        client_opt = Some(fb_client);
+                                        client_opt = Some(probe_client);
+                                        init_ok = true;
                                     }
                                 }
+                                if !init_ok {
+                                    if let Ok(fb_client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
+                                        if fb_client
+                                            .Initialize(
+                                                AUDCLNT_SHAREMODE_SHARED,
+                                                loopback_flag,
+                                                1_000_000,
+                                                0,
+                                                mix_ptr,
+                                                None,
+                                            )
+                                            .is_ok()
+                                        {
+                                            active_fmt = parsed;
+                                            client_opt = Some(fb_client);
+                                        }
+                                    }
+                                }
+                                CoTaskMemFree(Some(mix_ptr as *const _));
                             }
-                            CoTaskMemFree(Some(mix_ptr as *const _));
                         }
                     }
                 }
@@ -660,6 +1030,11 @@ fn run_wasapi_capture(
                 ),
             );
 
+            let session_opened_at = Instant::now();
+            let mut last_pl_pid_poll = Instant::now();
+            let mut pl_silent_frames_acc: u64 = 0;
+            let mut pl_session_disconts: u32 = 0;
+
             while !stop.load(Ordering::Relaxed) {
                 let ext_reopen = if is_loopback {
                     shared.reopen_sys.swap(false, Ordering::SeqCst)
@@ -672,6 +1047,38 @@ fn run_wasapi_capture(
                         "Audio endpoint change / redetect detected; reopening stream",
                     );
                     break;
+                }
+
+                // Periodically track Process Loopback target app lifecycle (start / exit / restart)
+                if pl_wanted && pl_supported && last_pl_pid_poll.elapsed() >= Duration::from_secs(1) {
+                    last_pl_pid_poll = Instant::now();
+                    let cur_pid = find_process_pid_by_exe_stem(process_loopback_target_exe);
+                    if cur_pid != active_pl_pid {
+                        diag::log_info(
+                            tag,
+                            &format!(
+                                "Process Loopback target '{}' PID changed ({:?} -> {:?}); switching stream",
+                                process_loopback_target_exe.trim(),
+                                active_pl_pid,
+                                cur_pid
+                            ),
+                        );
+                        break;
+                    }
+                    // OBS #8064 pre-24H2 crackling mitigation: proactively recycle session during
+                    // silence after 10 min or on repeated discontinuities.
+                    if active_pl_pid.is_some()
+                        && !pl_official_24h2
+                        && (pl_session_disconts >= 10
+                            || (session_opened_at.elapsed() >= Duration::from_secs(600)
+                                && pl_silent_frames_acc >= (AUDIO_SAMPLE_RATE as u64) * 2))
+                    {
+                        diag::log_info(
+                            tag,
+                            "Pre-24H2 Process Loopback OBS #8064 guard: safely recycling session during silence",
+                        );
+                        break;
+                    }
                 }
 
                 let mut packet_len = match cap_client.GetNextPacketSize() {
@@ -709,6 +1116,7 @@ fn run_wasapi_capture(
                     if num_frames > 0 && !paused.load(Ordering::Relaxed) {
                         if (buf_flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32)) != 0 {
                             resampler_state.has_prev = false;
+                            pl_session_disconts = pl_session_disconts.saturating_add(1);
                             let counter = if is_loopback {
                                 &shared.discontinuity_count_sys
                             } else {
@@ -724,6 +1132,12 @@ fn run_wasapi_capture(
                         }
                         let is_silent = (buf_flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
                             || data_ptr.is_null();
+                        if is_silent {
+                            pl_silent_frames_acc =
+                                pl_silent_frames_acc.saturating_add(num_frames as u64);
+                        } else {
+                            pl_silent_frames_acc = 0;
+                        }
 
                         if active_fmt.passthrough_48k_s16_stereo {
                             let sample_count = (num_frames as usize) * (AUDIO_CHANNELS as usize);
@@ -1287,6 +1701,124 @@ impl AacEncoder {
     }
 }
 
+/// Optional pure-Rust RNNoise (`nnnoiseless`) stereo 48 kHz AI speech denoiser.
+/// Instantiated ONLY when `capture_mic_audio && mic_dsp_enabled && mic_rnnoise_enabled`
+/// (zero RAM & zero CPU overhead when disabled). Uses a small overlap accumulator bridging
+/// ReplayRS's 2048-frame AAC chunks with RNNoise's fixed 480-frame (10 ms) neural blocks.
+struct RnnoiseStereoProcessor {
+    state_l: Box<nnnoiseless::DenoiseState<'static>>,
+    state_r: Box<nnnoiseless::DenoiseState<'static>>,
+    in_l: VecDeque<f32>,
+    in_r: VecDeque<f32>,
+    out_l: VecDeque<f32>,
+    out_r: VecDeque<f32>,
+    blk_in: [f32; nnnoiseless::DenoiseState::FRAME_SIZE],
+    blk_out: [f32; nnnoiseless::DenoiseState::FRAME_SIZE],
+}
+
+impl RnnoiseStereoProcessor {
+    fn new() -> Self {
+        const FS: usize = nnnoiseless::DenoiseState::FRAME_SIZE; // 480 frames = 10ms @ 48kHz
+        let mut out_l = VecDeque::with_capacity(CHUNK_FRAMES + FS);
+        let mut out_r = VecDeque::with_capacity(CHUNK_FRAMES + FS);
+        // Prime 10 ms algorithmic lookahead with zeros so every call emits exact N frames.
+        out_l.resize(FS, 0.0);
+        out_r.resize(FS, 0.0);
+        Self {
+            state_l: nnnoiseless::DenoiseState::new(),
+            state_r: nnnoiseless::DenoiseState::new(),
+            in_l: VecDeque::with_capacity(CHUNK_FRAMES + FS),
+            in_r: VecDeque::with_capacity(CHUNK_FRAMES + FS),
+            out_l,
+            out_r,
+            blk_in: [0.0; FS],
+            blk_out: [0.0; FS],
+        }
+    }
+
+    fn reset(&mut self) {
+        const FS: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+        self.state_l = nnnoiseless::DenoiseState::new();
+        self.state_r = nnnoiseless::DenoiseState::new();
+        self.in_l.clear();
+        self.in_r.clear();
+        self.out_l.clear();
+        self.out_r.clear();
+        self.out_l.resize(FS, 0.0);
+        self.out_r.resize(FS, 0.0);
+    }
+
+    /// Process stereo interleaved `f32` samples in `[-1.0, 1.0]` in-place.
+    fn process_stereo_interleaved(&mut self, samples: &mut [f32]) {
+        const FS: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
+        const SCALE_IN: f32 = 32768.0;
+        const SCALE_OUT: f32 = 1.0 / 32768.0;
+
+        for pair in samples.as_chunks::<2>().0 {
+            let l = if pair[0].is_finite() {
+                pair[0].clamp(-1.0, 1.0) * SCALE_IN
+            } else {
+                0.0
+            };
+            let r = if pair[1].is_finite() {
+                pair[1].clamp(-1.0, 1.0) * SCALE_IN
+            } else {
+                0.0
+            };
+            self.in_l.push_back(l);
+            self.in_r.push_back(r);
+        }
+
+        while self.in_l.len() >= FS {
+            for i in 0..FS {
+                self.blk_in[i] = self.in_l.pop_front().unwrap_or(0.0);
+            }
+            let _vad_l = self.state_l.process_frame(&mut self.blk_out, &self.blk_in);
+            for &s in &self.blk_out {
+                self.out_l.push_back(if s.is_finite() {
+                    (s * SCALE_OUT).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                });
+            }
+
+            for i in 0..FS {
+                self.blk_in[i] = self.in_r.pop_front().unwrap_or(0.0);
+            }
+            let _vad_r = self.state_r.process_frame(&mut self.blk_out, &self.blk_in);
+            for &s in &self.blk_out {
+                self.out_r.push_back(if s.is_finite() {
+                    (s * SCALE_OUT).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                });
+            }
+        }
+
+        for pair in samples.as_chunks_mut::<2>().0 {
+            pair[0] = self.out_l.pop_front().unwrap_or(0.0);
+            pair[1] = self.out_r.pop_front().unwrap_or(0.0);
+        }
+    }
+}
+
+fn apply_mic_dsp_pipeline(
+    mic_f32: &mut [f32],
+    mic_dsp: &mut Option<MicDspChain>,
+    mic_rnnoise: &mut Option<RnnoiseStereoProcessor>,
+) {
+    if let Some(ref mut dsp) = mic_dsp {
+        if let Some(ref mut rn) = mic_rnnoise {
+            // Optimal vocal chain: 80 Hz HPF -> RNNoise AI denoise -> Gate + Compressor + Limiter
+            dsp.process_hpf_only(mic_f32);
+            rn.process_stereo_interleaved(mic_f32);
+            dsp.process_gate_comp_limiter(mic_f32);
+        } else {
+            dsp.process_stereo_interleaved(mic_f32);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_audio_clock_and_encode(
     epoch: Instant,
@@ -1297,6 +1829,7 @@ fn run_audio_clock_and_encode(
     sys_vol: f32,
     mic_vol: f32,
     mic_dsp_enabled: bool,
+    mic_rnnoise_enabled: bool,
     mic_gate_threshold_db: f32,
     track_mode: AudioTrackMode,
     bitrate_bps: u32,
@@ -1313,6 +1846,8 @@ fn run_audio_clock_and_encode(
     unsafe {
         let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
 
+        let mut three_tracks =
+            cap_sys && cap_mic && track_mode == AudioTrackMode::MixedPlusSeparateThreeTracks;
         let mut separate = cap_sys && cap_mic && track_mode == AudioTrackMode::SeparateTwoTracks;
         let mut enc1 = match AacEncoder::new(bitrate_bps) {
             Ok(e) => e,
@@ -1328,7 +1863,7 @@ fn run_audio_clock_and_encode(
                 return;
             }
         };
-        let mut enc2 = if separate {
+        let mut enc2 = if separate || three_tracks {
             match AacEncoder::new(bitrate_bps) {
                 Ok(e) => Some(e),
                 Err(err) => {
@@ -1337,8 +1872,28 @@ fn run_audio_clock_and_encode(
                         &format!("Second AAC encoder failed (falling back to 1 track): {}", err),
                     );
                     separate = false;
+                    three_tracks = false;
                     if let Ok(mut rb) = ring.lock() {
                         rb.meta.audio_tracks = 1;
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut enc3 = if three_tracks {
+            match AacEncoder::new(bitrate_bps) {
+                Ok(e) => Some(e),
+                Err(err) => {
+                    diag::log_warn(
+                        "aac_enc",
+                        &format!("Third AAC encoder failed (falling back to 2 tracks): {}", err),
+                    );
+                    three_tracks = false;
+                    separate = true;
+                    if let Ok(mut rb) = ring.lock() {
+                        rb.meta.audio_tracks = 2;
                     }
                     None
                 }
@@ -1371,11 +1926,17 @@ fn run_audio_clock_and_encode(
         } else {
             None
         };
+        let mut mic_rnnoise = if cap_mic && mic_dsp_enabled && mic_rnnoise_enabled {
+            diag::log_info("audio", "Pure-Rust RNNoise (nnnoiseless) AI speech denoiser enabled for mic");
+            Some(RnnoiseStereoProcessor::new())
+        } else {
+            None
+        };
 
         let sys_unity = (sys_vol - 1.0).abs() < 1e-4;
         let mic_direct_ok = (mic_vol - 1.0).abs() < 1e-4 && mic_dsp.is_none();
-        let need_f32_sys = cap_sys && (!sys_unity || (cap_mic && !separate));
-        let need_f32_mic = cap_mic && (!mic_direct_ok || (cap_sys && !separate));
+        let need_f32_sys = cap_sys && (!sys_unity || three_tracks || (cap_mic && !separate));
+        let need_f32_mic = cap_mic && (!mic_direct_ok || three_tracks || (cap_sys && !separate));
 
         let mut sys_f32 = if need_f32_sys {
             vec![0.0f32; CHUNK_SAMPLES]
@@ -1388,13 +1949,19 @@ fn run_audio_clock_and_encode(
             Vec::new()
         };
         let mut pcm_out1 = vec![0i16; CHUNK_SAMPLES];
-        let mut pcm_out2 = if separate {
+        let mut pcm_out2 = if separate || three_tracks {
+            vec![0i16; CHUNK_SAMPLES]
+        } else {
+            Vec::new()
+        };
+        let mut pcm_out3 = if three_tracks {
             vec![0i16; CHUNK_SAMPLES]
         } else {
             Vec::new()
         };
         let mut pkts1 = AacPacketScratch::default();
         let mut pkts2 = AacPacketScratch::default();
+        let mut pkts3 = AacPacketScratch::default();
 
         // Drift-free rational sample clock (2048 frames @ 48kHz = 42.666...ms), re-anchored to
         // `clock_base_ns` on resume/clock-jump so post-clear tick 0 always primes with 0ms offset.
@@ -1418,6 +1985,9 @@ fn run_audio_clock_and_encode(
                     if let Some(ref mut d) = mic_dsp {
                         d.reset();
                     }
+                    if let Some(ref mut rn) = mic_rnnoise {
+                        rn.reset();
+                    }
                     sys_buf.clear_consumer();
                     mic_buf.clear_consumer();
                     if let Some(ref shm) = telemetry {
@@ -1435,12 +2005,18 @@ fn run_audio_clock_and_encode(
                 if let Some(ref mut d) = mic_dsp {
                     d.reset();
                 }
+                if let Some(ref mut rn) = mic_rnnoise {
+                    rn.reset();
+                }
                 seen_resume_gen = cur_resume_gen;
                 sys_buf.clear_consumer();
                 mic_buf.clear_consumer();
                 enc1.flush();
                 if let Some(ref mut e2) = enc2 {
                     e2.flush();
+                }
+                if let Some(ref mut e3) = enc3 {
+                    e3.flush();
                 }
                 let p_ns = paused_accum_ns.load(Ordering::Acquire);
                 let active_ns = (Instant::now().duration_since(epoch).as_nanos() as u64)
@@ -1462,11 +2038,17 @@ fn run_audio_clock_and_encode(
                 if let Some(ref mut d) = mic_dsp {
                     d.reset();
                 }
+                if let Some(ref mut rn) = mic_rnnoise {
+                    rn.reset();
+                }
                 sys_buf.clear_consumer();
                 mic_buf.clear_consumer();
                 enc1.flush();
                 if let Some(ref mut e2) = enc2 {
                     e2.flush();
+                }
+                if let Some(ref mut e3) = enc3 {
+                    e3.flush();
                 }
                 clock_base_ns = active_now_ns;
                 tick_idx = 0;
@@ -1513,7 +2095,72 @@ fn run_audio_clock_and_encode(
 
             let (sys_l, sys_r, mic_l, mic_r);
 
-            if separate {
+            if three_tracks {
+                // 3-Track MP4: Track 1 = Mixed All (default=1), Track 2 = System Audio, Track 3 = Microphone
+                let sl_sr = pop_chunk_f32(
+                    &sys_buf,
+                    &mut sys_f32,
+                    &mut tmp_f32_i16,
+                    &mut scratch_i16,
+                    sys_vol,
+                    meter_on,
+                    &mut sys_state,
+                );
+                let mut ml_mr = pop_chunk_f32(
+                    &mic_buf,
+                    &mut mic_f32,
+                    &mut tmp_f32_i16,
+                    &mut scratch_i16,
+                    mic_vol,
+                    meter_on && mic_dsp.is_none(),
+                    &mut mic_state,
+                );
+                if mic_dsp.is_some() {
+                    apply_mic_dsp_pipeline(&mut mic_f32, &mut mic_dsp, &mut mic_rnnoise);
+                    if meter_on {
+                        ml_mr = peak_stereo_f32(&mic_f32);
+                    }
+                }
+                sys_l = sl_sr.0;
+                sys_r = sl_sr.1;
+                mic_l = ml_mr.0;
+                mic_r = ml_mr.1;
+
+                for i in 0..CHUNK_SAMPLES {
+                    let mixed = soft_limit(sys_f32[i] + mic_f32[i]);
+                    pcm_out1[i] = (mixed * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+                }
+                f32_to_i16_single_clip(&sys_f32, &mut pcm_out2);
+                f32_to_i16_single_clip(&mic_f32, &mut pcm_out3);
+
+                enc1.encode_pcm_into(&pcm_out1, pts_100ns, chunk_dur_100ns, &mut pkts1);
+                if let Some(ref mut e2) = enc2 {
+                    e2.encode_pcm_into(&pcm_out2, pts_100ns, chunk_dur_100ns, &mut pkts2);
+                } else {
+                    pkts2.clear();
+                }
+                if let Some(ref mut e3) = enc3 {
+                    e3.encode_pcm_into(&pcm_out3, pts_100ns, chunk_dur_100ns, &mut pkts3);
+                } else {
+                    pkts3.clear();
+                }
+                if !pkts1.is_empty() || !pkts2.is_empty() || !pkts3.is_empty() {
+                    if let Ok(mut rb) = ring.lock() {
+                        for (bytes, pts, dur) in pkts1.iter() {
+                            rb.push_audio_slice(0, bytes, pts, dur);
+                        }
+                        for (bytes, pts, dur) in pkts2.iter() {
+                            rb.push_audio_slice(1, bytes, pts, dur);
+                        }
+                        for (bytes, pts, dur) in pkts3.iter() {
+                            rb.push_audio_slice(2, bytes, pts, dur);
+                        }
+                    }
+                    pkts1.clear();
+                    pkts2.clear();
+                    pkts3.clear();
+                }
+            } else if separate {
                 let sl_sr = if sys_unity {
                     pop_chunk_i16_direct(
                         &sys_buf,
@@ -1553,8 +2200,8 @@ fn run_audio_clock_and_encode(
                         meter_on && mic_dsp.is_none(),
                         &mut mic_state,
                     );
-                    if let Some(ref mut dsp) = mic_dsp {
-                        dsp.process_stereo_interleaved(&mut mic_f32);
+                    if mic_dsp.is_some() {
+                        apply_mic_dsp_pipeline(&mut mic_f32, &mut mic_dsp, &mut mic_rnnoise);
                         if meter_on {
                             pk = peak_stereo_f32(&mic_f32);
                         }
@@ -1634,8 +2281,8 @@ fn run_audio_clock_and_encode(
                                 meter_on && mic_dsp.is_none(),
                                 &mut mic_state,
                             );
-                            if let Some(ref mut dsp) = mic_dsp {
-                                dsp.process_stereo_interleaved(&mut mic_f32);
+                            if mic_dsp.is_some() {
+                                apply_mic_dsp_pipeline(&mut mic_f32, &mut mic_dsp, &mut mic_rnnoise);
                                 if meter_on {
                                     p = peak_stereo_f32(&mic_f32);
                                 }
@@ -1667,8 +2314,8 @@ fn run_audio_clock_and_encode(
                             meter_on && mic_dsp.is_none(),
                             &mut mic_state,
                         );
-                        if let Some(ref mut dsp) = mic_dsp {
-                            dsp.process_stereo_interleaved(&mut mic_f32);
+                        if mic_dsp.is_some() {
+                            apply_mic_dsp_pipeline(&mut mic_f32, &mut mic_dsp, &mut mic_rnnoise);
                             if meter_on {
                                 ml_mr = peak_stereo_f32(&mic_f32);
                             }
@@ -2455,5 +3102,58 @@ mod tests {
         let mut z = vec![99i16; 2048];
         assert_eq!(ring.pop_into(&mut z), 2048);
         assert!(z.iter().all(|&v| v == 0), "Wrapped push_zeros must produce exact zeros");
+    }
+
+    #[test]
+    fn rnnoise_stereo_processor_preserves_length_attenuates_noise_and_handles_nan() {
+        let mut rn = RnnoiseStereoProcessor::new();
+        // Feed 24 chunks (~1.02s) of broadband noise at -30 dBFS so RNNoise's noise estimator converges
+        let mut seed: u32 = 0x1234_5678;
+        let mut tail_rms_in = 0.0f64;
+        let mut tail_rms_out = 0.0f64;
+        for chunk_i in 0..24 {
+            let mut buf = vec![0.0f32; CHUNK_SAMPLES];
+            for s in buf.iter_mut() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let u = ((seed >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0;
+                *s = u * 0.03;
+            }
+            let in_e: f64 = buf.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            rn.process_stereo_interleaved(&mut buf);
+            let out_e: f64 = buf.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            assert!(buf.iter().all(|v| v.is_finite()), "RNNoise output must be finite");
+            if chunk_i >= 16 {
+                tail_rms_in += in_e;
+                tail_rms_out += out_e;
+            }
+        }
+        assert!(
+            tail_rms_out < tail_rms_in * 0.40,
+            "RNNoise should strongly attenuate steady broadband noise (>60% energy reduction): in={} out={}",
+            tail_rms_in,
+            tail_rms_out
+        );
+
+        // NaN / Inf resilience
+        let mut bad = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5, -0.5, 0.0];
+        rn.process_stereo_interleaved(&mut bad);
+        assert!(bad.iter().all(|v| v.is_finite()));
+        rn.reset();
+    }
+
+    #[test]
+    fn process_loopback_propvariant_layout_and_handleless_pid_lookup() {
+        // Verify RawPropVariantBlob fits cleanly inside PROPVARIANT on both x64 and x86
+        assert!(std::mem::size_of::<RawPropVariantBlob>() <= std::mem::size_of::<PROPVARIANT>());
+        assert!(std::mem::align_of::<RawPropVariantBlob>() <= std::mem::align_of::<PROPVARIANT>());
+        // Handle-less Toolhelp32 lookup should find common Windows processes (e.g. csrss/svchost/explorer)
+        // and never return None for empty or crash on nonexistent process
+        assert!(find_process_pid_by_exe_stem("").is_none());
+        assert!(find_process_pid_by_exe_stem("___definitely_not_running_replayrs_xyz___").is_none());
+        assert!(
+            find_process_pid_by_exe_stem("svchost.exe").is_some()
+                || find_process_pid_by_exe_stem("explorer").is_some(),
+            "Toolhelp32 should locate standard Windows system process without OpenProcess"
+        );
     }
 }

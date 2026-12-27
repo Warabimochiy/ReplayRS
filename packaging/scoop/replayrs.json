@@ -1,0 +1,46 @@
+{
+    "version": "2.4.0",
+    "description": "Ultra-lightweight zero-copy GPU hardware instant replay & screen recorder for Windows",
+    "homepage": "https://github.com/Warabimochiy/ReplayRS",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/Warabimochiy/ReplayRS/releases/download/v2.4.0/ReplayRS-v2.4.0-win64-portable.zip",
+            "hash": "REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS_TXT"
+        },
+        "32bit": {
+            "url": "https://github.com/Warabimochiy/ReplayRS/releases/download/v2.4.0/ReplayRS-v2.4.0-win86-portable.zip",
+            "hash": "REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS_TXT"
+        }
+    },
+    "bin": "ReplayRS.exe",
+    "shortcuts": [
+        [
+            "ReplayRS.exe",
+            "ReplayRS"
+        ],
+        [
+            "ReplayRS.exe",
+            "ReplayRS Settings",
+            "--settings"
+        ]
+    ],
+    "persist": [
+        "config.toml",
+        "portable.txt"
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/Warabimochiy/ReplayRS/releases/download/v$version/ReplayRS-v$version-win64-portable.zip"
+            },
+            "32bit": {
+                "url": "https://github.com/Warabimochiy/ReplayRS/releases/download/v$version/ReplayRS-v$version-win86-portable.zip"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt"
+        }
+    }
+}

@@ -171,6 +171,11 @@ pub fn save_snapshot_to_mp4(
             .audio_track2
             .iter()
             .map(|p| p.data.len() as u64)
+            .sum::<u64>()
+        + snapshot
+            .audio_track3
+            .iter()
+            .map(|p| p.data.len() as u64)
             .sum::<u64>();
     check_disk_space(&target_dir, payload_bytes + 64 * 1024 * 1024, lang)?;
 
@@ -254,10 +259,9 @@ unsafe fn write_mp4_passthrough(snapshot: &ReplaySnapshot, out_path: &Path) -> R
 
     let mut audio1_stream_idx: Option<u32> = None;
     let mut audio2_stream_idx: Option<u32> = None;
+    let mut audio3_stream_idx: Option<u32> = None;
 
-    // Standard ISO/IEC 14496-12 & FFmpeg/OBS order: add Audio Track 1 (System/Game) BEFORE
-    // Track 2 (Mic) so VLC, FFmpeg, Discord, Chrome, Premiere, and DaVinci Resolve all select
-    // System/Game audio as default stream 0:a:0.
+    // Standard ISO/IEC 14496-12 & FFmpeg/OBS order: add Audio Track 1 before Track 2 & Track 3.
     if !snapshot.audio_track1.is_empty() {
         let atype = build_aac_media_type(meta.audio_bitrate_bps, &meta.audio_user_data)?;
         let idx = writer
@@ -280,6 +284,17 @@ unsafe fn write_mp4_passthrough(snapshot: &ReplaySnapshot, out_path: &Path) -> R
         audio2_stream_idx = Some(idx);
     }
 
+    if !snapshot.audio_track3.is_empty() {
+        let atype = build_aac_media_type(meta.audio_bitrate_bps, &meta.audio_user_data)?;
+        let idx = writer
+            .AddStream(&atype)
+            .map_err(|e| format!("SinkWriter AddStream(audio3): {}", e))?;
+        writer
+            .SetInputMediaType(idx, &atype, None)
+            .map_err(|e| format!("SinkWriter SetInputMediaType(audio3): {}", e))?;
+        audio3_stream_idx = Some(idx);
+    }
+
     writer
         .BeginWriting()
         .map_err(|e| format!("SinkWriter BeginWriting: {}", e))?;
@@ -295,14 +310,23 @@ unsafe fn write_mp4_passthrough(snapshot: &ReplaySnapshot, out_path: &Path) -> R
                 .last()
                 .map(|p| p.pts_100ns + p.duration_100ns.max(1))
                 .unwrap_or(0),
+        )
+        .max(
+            snapshot
+                .audio_track3
+                .last()
+                .map(|p| p.pts_100ns + p.duration_100ns.max(1))
+                .unwrap_or(0),
         );
 
     let mut vi = 0usize;
     let mut a1i = 0usize;
     let mut a2i = 0usize;
+    let mut a3i = 0usize;
     let mut last_v_pts: i64 = -1;
     let mut last_a1_pts: i64 = -1;
     let mut last_a2_pts: i64 = -1;
+    let mut last_a3_pts: i64 = -1;
 
     loop {
         let v_pts = snapshot.video.get(vi).map(|p| p.pts_100ns);
@@ -316,11 +340,17 @@ unsafe fn write_mp4_passthrough(snapshot: &ReplaySnapshot, out_path: &Path) -> R
         } else {
             None
         };
+        let a3_pts = if audio3_stream_idx.is_some() {
+            snapshot.audio_track3.get(a3i).map(|p| p.pts_100ns)
+        } else {
+            None
+        };
 
         let next = [
             v_pts.map(|t| (t, 0u8)),
             a1_pts.map(|t| (t, 1u8)),
             a2_pts.map(|t| (t, 2u8)),
+            a3_pts.map(|t| (t, 3u8)),
         ]
         .into_iter()
         .flatten()
@@ -385,12 +415,28 @@ unsafe fn write_mp4_passthrough(snapshot: &ReplaySnapshot, out_path: &Path) -> R
                     )?;
                 }
             }
-            Some((_, _)) => {
+            Some((_, 2)) => {
                 let pkt = &snapshot.audio_track2[a2i];
                 a2i += 1;
                 if let Some(idx) = audio2_stream_idx {
                     let pts = pkt.pts_100ns.max(last_a2_pts + 1);
                     last_a2_pts = pts;
+                    write_sample(
+                        &writer,
+                        idx,
+                        &pkt.data,
+                        pts,
+                        pkt.duration_100ns.max(1),
+                        false,
+                    )?;
+                }
+            }
+            Some((_, _)) => {
+                let pkt = &snapshot.audio_track3[a3i];
+                a3i += 1;
+                if let Some(idx) = audio3_stream_idx {
+                    let pts = pkt.pts_100ns.max(last_a3_pts + 1);
+                    last_a3_pts = pts;
                     write_sample(
                         &writer,
                         idx,
@@ -539,6 +585,7 @@ pub fn run_live_mp4_recording(
             let mut last_v_pts: i64 = 0;
             let mut last_a1_pts: i64 = -1;
             let mut last_a2_pts: i64 = -1;
+            let mut last_a3_pts: i64 = -1;
 
             if let Err(e) = hybrid.push_video(&first_video, 0) {
                 diag::log_error("muxer", &format!("Hybrid MP4 first frame failed: {}", e));
@@ -569,6 +616,13 @@ pub fn run_live_mp4_recording(
                             let rel = (a.pts_100ns - base_pts).max(last_a2_pts + 1);
                             last_a2_pts = rel;
                             let _ = hybrid.push_audio(1, &a, rel);
+                        }
+                    }
+                    LivePacket::Audio { track: 2, pkt: a } => {
+                        if a.pts_100ns >= base_pts {
+                            let rel = (a.pts_100ns - base_pts).max(last_a3_pts + 1);
+                            last_a3_pts = rel;
+                            let _ = hybrid.push_audio(2, &a, rel);
                         }
                     }
                     LivePacket::Bookmark(b) => {
@@ -653,8 +707,9 @@ unsafe fn stream_live_packets_to_mp4(
 
     let mut audio1_idx: Option<u32> = None;
     let mut audio2_idx: Option<u32> = None;
+    let mut audio3_idx: Option<u32> = None;
     let audio_ready = !meta.audio_user_data.is_empty();
-    // Standard ISO/IEC 14496-12 & FFmpeg/OBS order: Track 1 (System/Game) before Track 2 (Mic).
+    // Standard ISO/IEC 14496-12 & FFmpeg/OBS order: Track 1 before Track 2 & Track 3.
     if meta.audio_tracks >= 1 && audio_ready {
         let atype = build_aac_media_type(meta.audio_bitrate_bps, &meta.audio_user_data)?;
         let idx = writer
@@ -675,6 +730,16 @@ unsafe fn stream_live_packets_to_mp4(
             .map_err(|e| format!("SetInputMediaType(a2): {e}"))?;
         audio2_idx = Some(idx);
     }
+    if meta.audio_tracks >= 3 && audio_ready {
+        let atype = build_aac_media_type(meta.audio_bitrate_bps, &meta.audio_user_data)?;
+        let idx = writer
+            .AddStream(&atype)
+            .map_err(|e| format!("AddStream(a3): {e}"))?;
+        writer
+            .SetInputMediaType(idx, &atype, None)
+            .map_err(|e| format!("SetInputMediaType(a3): {e}"))?;
+        audio3_idx = Some(idx);
+    }
 
     writer
         .BeginWriting()
@@ -683,8 +748,10 @@ unsafe fn stream_live_packets_to_mp4(
     let mut last_v_pts: i64 = 0;
     let mut last_a1_pts: i64 = -1;
     let mut last_a2_pts: i64 = -1;
+    let mut last_a3_pts: i64 = -1;
     let mut last_a1_end: i64 = 0;
     let mut last_a2_end: i64 = 0;
+    let mut last_a3_end: i64 = 0;
     let mut pending_v = Some((first_video, 0i64));
     let mut is_first_live_video = true;
 
@@ -746,6 +813,17 @@ unsafe fn stream_live_packets_to_mp4(
                     }
                 }
             }
+            LivePacket::Audio { track: 2, pkt: a } => {
+                if let Some(idx) = audio3_idx {
+                    if a.pts_100ns >= base_pts {
+                        let rel = (a.pts_100ns - base_pts).max(last_a3_pts + 1);
+                        let dur = a.duration_100ns.max(1);
+                        last_a3_pts = rel;
+                        last_a3_end = rel + dur;
+                        write_sample(&writer, idx, &a.data, rel, dur, false)?;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -753,7 +831,10 @@ unsafe fn stream_live_packets_to_mp4(
     let mut final_end_pts = last_v_pts;
     if let Some((prev_v, prev_rel)) = pending_v.take() {
         let base_dur = prev_v.duration_100ns.max(1);
-        let tail_end = last_a1_end.max(last_a2_end).max(prev_rel + base_dur);
+        let tail_end = last_a1_end
+            .max(last_a2_end)
+            .max(last_a3_end)
+            .max(prev_rel + base_dur);
         let dur = (tail_end - prev_rel).clamp(base_dur, 30_000_000);
         write_sample(
             &writer,
@@ -775,6 +856,11 @@ unsafe fn stream_live_packets_to_mp4(
     }
     if let Some(idx) = audio2_idx {
         if last_a2_pts < 0 {
+            let _ = writer.SendStreamTick(idx, final_end_pts.max(0));
+        }
+    }
+    if let Some(idx) = audio3_idx {
+        if last_a3_pts < 0 {
             let _ = writer.SendStreamTick(idx, final_end_pts.max(0));
         }
     }

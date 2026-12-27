@@ -49,7 +49,7 @@
 | **アイドル時 SSD 書き込み** | `0 ops / 0 B`（RAM バッファ時） | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
 | **設定 UI CPU / メモリ** | `0.000%` / `502.86 MB` WS（`992.78 MB` Priv＋`404.76 MB` VRAM 常駐） | **`0.000%` / `0 MB`**（未起動） | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
 | **常駐 Private RAM / ハンドル / スレッド** | `854.4 MB` / `2,147` / `112`（全体 `2.10 GB` / `8,428` / `297`） | `~82–87 MB` WS / **`1,333` ハンドル** | — |
-| **インストール / バイナリ容量** | `559.6 MB`（`CNext`・UI 258 DLL ロード） | **`~5.6 MB`** 単体 `.exe`（インストーラー `5.74 MiB`） | **約 99 分の 1** |
+| **インストール / バイナリ容量** | `559.6 MB`（`CNext`・UI 258 DLL ロード） | **`6.8 MB`** 単体 `.exe`（RNNoise 内蔵） | **約 82 分の 1** |
 
 <sub>\* AMD サンプル: `unknown_replay_2026.12.27-21.45.mp4`（`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB、`>17.5 ms = 0`、361 IDR）。 \*\* ReplayRS 実録画: `VALORANT_2026-12-26_22-28-14.mp4`（1440p60 HEVC / 180.23 s、`>17.5 ms = 0`）。全 4 プロセス内訳は [docs/BENCHMARKS.md](docs/BENCHMARKS.md) を参照。</sub>
 
@@ -97,8 +97,8 @@
 | --- | --- |
 | **キャプチャ** | モニター全体 (`DXGI` カーソル即時リトライ + Hybrid GPU 時 `WGC` 自動フォールバック) · 特定ウィンドウ (**PUBG 等の排他フルスクリーン最小化 `[Min]`・仮想デスクトップ検出** / WGC 遅延アタッチ＆復帰自動再接続) · マルチモニター対応ドラッグ範囲指定 (`Region`) · ハードウェア HDR→SDR トーンマッピング · `15–120 fps` |
 | **エンコード & バッファ** | **AV1 / HEVC / H.264** · マルチベンダー HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · **EcoQoS 解除 (`StateMask=0`) + MMCSS + オプション `+1` GPU 優先度** · 最小化 NV12 プール (`6–8`, キュー `3–5`) & WGC `2` バッファ (`93.89 MB` VRAM) · **BT.709 入出力色空間一致 + 5 秒 MFT ハング監視 + TDR HRESULT 診断** · **チャンクドスラブリングバッファ (`Arc<SlabChunk>`, 割当 >99% 削減)** · **深部静止時 DXGI C-State 省電力 (`Trim()` 併用)** · `5–600 秒` RAM バッファ |
-| **オーディオ** | イベント駆動 **WASAPI**（システム音＋マイク同時収録） · **ロックフリー SPSC リング (`32,768` サンプル) + 22 ms 低遅延オフセット補正＆最小キュー深度 EMA ドリフト PLL + 有理数 AAC PTS (`0.000 ms/hr` ドリフト)** · **純 Rust マイク DSP（80 Hz HPF + 150 ms ホールド付ノイズゲート + コンプ/リミッター）** · `DATA_DISCONTINUITY` 監視 · 既定デバイス自動追従 (`IMMNotificationClient`) · BT HFP / 5.1・7.1 リサンプラー · ISO 準拠 1/2 トラック AAC-LC（`System Audio` / `Microphone`） |
-| **保存 & 手動録画** | **Rust 製 1 パス・ネイティブ FastStart MP4**（1.35 GiB を **`402.3 ms`** で即時保存） · **クラッシュ耐性 Pure-Rust Hybrid MP4 手動録画**（1 秒 GOP ごとに順次フラッシュ・停止時は ms 級ゼロコピー Soft-Remux・未完了 MP4 修復 UI 付） · **第 2 クイック保存ホットキー（例：直近 30 秒・追加 RAM 0）＆タイムライン・ブックマーク（QuickTime MP4 チャプター埋込）** · **無劣化 1 秒 GOP 高速トリミング・ワンクリック Discord 10/20 MiB 自動圧縮・クリップボードコピー (`CF_HDROP`)** · 専用ホットキースレッド・スリープ/ロック/バッテリー/プライバシー保護自動一時停止 |
+| **オーディオ** | イベント駆動 **WASAPI** ＋ **ハンドルレス Process Loopback（アプリ別音声分離／Discord・Spotify 除外・Win11 24H2+ 公式対応）** · **ロックフリー SPSC リング (`32,768` サンプル) + 22 ms 最小深度 EMA ドリフト PLL + 有理数 AAC PTS (`0.000 ms/hr`)** · **純 Rust マイク DSP（80 Hz HPF + オプション純 Rust RNNoise AI 降噪 + 150 ms ゲート + コンプ/リミッター）** · **ISO 準拠 1 / 2 / 3 トラック AAC-LC（3 トラック: Track 1 合成 default=1 ＋ ゲーム ＋ マイク分離）** · 既定デバイス自動追従 · BT HFP / 5.1・7.1 リサンプラー |
+| **保存 & 手動録画** | **Rust 製 1 パス FastStart MP4**（1.35 GiB を **`402–422 ms`** で即時保存） · **クラッシュ耐性 Pure-Rust Hybrid MP4 手動録画**（1 秒 GOP 順次フラッシュ・停止 ms 級ゼロコピー Soft-Remux・未完了修復 UI） · **第 2 クイック保存・タイムラインブックマーク（MP4 チャプター埋込＋YouTube 形式コピー）・RawInput ゲームパッドホットキー（ゼロポーリング）・アプリ別自動プロファイル（3 秒防振）** · **無劣化 1 秒 GOP トリミング・GPU `VideoProcessor` 加速 Discord 10/20 MiB 自動圧縮（`1.15–1.31 s`）・`CF_HDROP` クリップボードコピー** · スリープ/ロック/バッテリー/プライバシー保護自動一時停止 |
 | **UI・HUD・トレイ・更新** | Apple HIG × Fluent 2 × Linear 思想の 7 ページ設定 UI (`Ctrl+K` 多言語検索・ライブ反映) · **アプリ内バージョン表示＆WinHTTP＋SHA-256 自動アップデート** · **ソフトウェア Direct2D** Acrylic 通知 HUD & `● REC` ピル（VRAM リーク `0.00 MB`・映り込み防止デフォルト ON） · 3 状態トレイ自動復旧 · 合成音「Velvet Double Tap」 |
 | **多言語 & 移行** | **4 言語ランタイム即時切替** (`Auto` / `JA` / `EN` / `ZH-CN` / `KO`) · ポータブルモード · 旧 `AmdReplayRS` からの設定＆自動起動の透過マイグレーション |
 
@@ -174,7 +174,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ 実機検証済 | Windows 11 Pro 26H2 (Build 26300) で全機能・プロファイリング確認 |
 | **OS** | Windows 10 (1809–22H2) | 🧪 実装済・実機未検証 | Build 判定・API フォールバック実装済。実機 Win10 総合検証は未実施 |
-| **アーキテクチャ** | x64 (`x86_64`) & x86 (`i686`) | ✅ 実機検証済 | 両ターゲット CI（`VCRUNTIME140` 依存ゼロ確認 + Linux Miri コア検証）＆ ユニットテスト 78/78（ルート 71 + `replayrs-core` 7）、x64 実機 E2E 12/12（HW + WinHTTP + Hybrid 修復/無劣化トリム/Discord 10MB 圧縮/MP4 チャプター `ffmpeg` 検証） |
+| **アーキテクチャ** | x64 (`x86_64`) & x86 (`i686`) | ✅ 実機検証済 | 両ターゲット CI（`VCRUNTIME140` ゼロ確認 + ヘッドレス WARP+CPU MFT E2E + Linux Miri コア検証）＆ ユニットテスト **83/83**（ルート 76 + `replayrs-core` 7）、x64 実機 E2E **13/13**（Process Loopback・3 トラック MP4・RNNoise・GPU VP Discord 10MB 圧縮・Hybrid 修復・無劣化トリム・MP4 チャプター `ffmpeg` 検証） |
 | **アーキテクチャ** | ARM64 (`aarch64`) | ⚠️ 未検証 | Win11 ARM64 で x64 エミュレーション導入可。ネイティブビルド未検証 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 実機検証済 | Radeon RX 9070 XT で H.264 / HEVC / AV1 HW 録画・リプレイ確認（VRAM `93.89 MB`） |
 | **GPU** | NVIDIA (NVENC) | ✅ テスター検証済 | NVIDIA GeForce RTX 5070 Ti 環境でのテスター動作チェック完了 |
@@ -182,7 +182,7 @@ flowchart TB
 | **GPU** | CPU ソフトウェア H.264 | ✅ 実機検証済 | `hw_e2e_software_cpu_fallback_h264` で MP4 生成確認済 |
 | **キャプチャ** | DXGI / Region / WGC Window & Monitor | ✅ 実機検証済 | 2560×1440@200Hz (125% DPI) + 1080×1920 環境で検証済 |
 | **キャプチャ** | HDR10 / scRGB → SDR トーンマッピング | 🧪 実装済・実機未検証 | `DuplicateOutput1` / WGC fp16 実装済。物理 HDR モニター未検証 |
-| **オーディオ** | WASAPI ループバック・マイク・1/2 トラック AAC | ✅ 実機検証済 | 1/2 トラック分離・再生を HW E2E テストで検証済 |
+| **オーディオ** | WASAPI ループバック・Process Loopback (Win11 24H2+)・マイク DSP/RNNoise・1/2/3 トラック AAC | ✅ 実機検証済 | Win11 Build 26300 で Process Loopback 起動・3 トラック (`Mixed`/`System`/`Mic`)・RNNoise を HW E2E ＆ `ffprobe` で検証済 |
 | **オーディオ** | Bluetooth HFP / 5.1・7.1 サラウンド変換 | 🧪 テスト済・実機未検証 | 位相連続リサンプラー＆ダウンミックスはユニットテスト済。実機未検証 |
 | **出力 / 配布** | MP4 FastStart & Universal Installer | ✅ 実機検証済 | `moov`/`stco`/`co64` 検証＆Inno Setup 6.7.3 導入・削除確認 |
 | **対象外** | Windows 7/8/8.1・macOS/Linux・RTMP 配信 | ❌ 非対応 | Windows 10/11 ネイティブ録画専用設計 |
@@ -200,7 +200,7 @@ flowchart TB
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# ユニットテスト 78 件（ルート 71 + replayrs-core 7、ハードウェア非依存） / 実機 HW (11) + WinHTTP (1) E2E テスト 12 件
+# ユニット＋ヘッドレス CI E2E テスト 83 件（ルート 76 + replayrs-core 7） / 実機 HW (12) + WinHTTP (1) E2E テスト 13 件
 cargo test --workspace
 cargo test -- --ignored --test-threads=1
 

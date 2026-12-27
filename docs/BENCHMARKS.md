@@ -52,7 +52,7 @@ Measured with AMD Adrenalin Instant Replay re-enabled under the **exact same cap
 | **Idle SSD Writes** | `0 ops / 0 B` (RAM buffer mode) | **`0 ops / 0 B`** | Both keep ring buffer in RAM |
 | **Settings UI CPU / Resident Memory** | `RadeonSoftware`: `0.000%` / `502.86 MB` WS (`992.78 MB` Priv + `404.76 MB` VRAM, stays resident when closed) | **`0.000%` / `0 MB`** (closed) · `88.7–98.0 MB` WS (open) | Fully isolated child process |
 | **Private RAM / Handles / Threads** | `AMDRSServ`: `854.36 MB` Priv / `2,147` handles / `112` threads (suite: **`2,102.40 MB` Priv / `8,428` handles / `297` threads**) | Daemon `~82–87 MB` WS / **`1,333` handles** | Orders of magnitude fewer OS resources |
-| **Install / Binary Footprint** | `559.6 MB` (`CNext` dir; `RadeonSoftware.exe` `27.96 MB`, `AMDRSServ.exe` `2.55 MB`) | **`~5.6 MB`** single `.exe` (`5.74 MiB` installer) | **~99× smaller** footprint |
+| **Install / Binary Footprint** | `559.6 MB` (`CNext` dir; `RadeonSoftware.exe` `27.96 MB`, `AMDRSServ.exe` `2.55 MB`) | **`6.83 MB`** single `.exe` (incl. embedded RNNoise) | **~82× smaller** footprint |
 
 \* *AMD clip sample*: `unknown_replay_2026.12.27-21.45.mp4` (`2560×1440@60fps` HEVC Main, `360.015 s`, `447.37 MB`, `21,601` frames, `361` keyframes / `1.00 s` GOP, `>17.5 ms = 0`, saved directly by AMD ReLive).  
 \*\* *ReplayRS clip sample*: `VALORANT_2026-12-26_22-28-14.mp4` (`2560×1440@60fps` HEVC Main, `180.23 s`, `749.79 MB`, real-world gameplay; `>17.5 ms = 0`, AAC `stts=1` `8,443 × 21.333 ms`).
@@ -144,20 +144,21 @@ Measured on the same `2560×1440 @ 60 fps` HEVC `30 Mbps` / RX 9070 XT testbed (
 
 > **Honest measurement note**: During the `v2.3.0` 3 s desktop sampling window, the display was receiving live updates, so `eng_0_engtype_3d` measured `0.515–0.518%` and post-7 s `Video Codec Engine` measured `13.193%` (compared with the `v2.1.1` completely untouched static screen test of `0.72–1.34%` VCN and `0.01%` 3D). `WASAPI DATA_DISCONTINUITY observed (count=1)` appeared once immediately upon stream open and did not increment during continuous capture.
 
-### F. `v2.3.0` → `v2.4.0` Crash-Resilience, Slab Pool, Discord Auto-Compression & Verification Summary
+### F. `v2.3.0` → `v2.4.0` Crash-Resilience, Slab Pool, Process Loopback, 3-Track MP4, RNNoise & GPU Discord Auto-Compression
 
-Measured on the same `2560×1440 @ 60 fps` HEVC `30 Mbps` / RX 9070 XT testbed (`12/12` release E2E tests, live `v2.4.0` daemon verification, and PE import audit on both x64 and x86):
+Measured on the same `2560×1440 @ 60 fps` HEVC `30 Mbps` / RX 9070 XT / Win11 Build 26300 testbed (`83/83` workspace unit + headless CPU-MFT CI E2E tests on x64 & x86, `13/13` live release E2E tests, live `v2.4.0` daemon verification, and PE import audit):
 
 | Metric | `v2.3.0` | `v2.4.0` | Notes |
 | --- | :---: | :---: | --- |
-| **Dedicated VRAM (Live Daemon, 1440p60 HEVC)** | `93.89 MB` | **`93.89 MB`** | Zero VRAM regression; `VCN = 0.00%` static idle |
-| **360 s / 1.35 GiB FastStart Save Time** | `408.7 ms` (`3,375.3 MiB/s`) | **`402.3 ms` (`3,429.3 MiB/s`)** | `21.1 ms` index · `0.8 ms` `moov` · `0.1 ms` `set_len` · `379.9 ms` write+flush |
+| **Dedicated VRAM / Working Set (Live Daemon)** | `93.89 MB` VRAM | **`93.89 MB` VRAM · `84.23 MB` WS** | Zero VRAM regression; RNNoise = 0 B RAM when off |
+| **360 s / 1.35 GiB FastStart Save Time** | `408.7 ms` (`3,375.3 MiB/s`) | **`402.3 – 422.1 ms` (`3,268 – 3,429 MiB/s`)** | `21–30 ms` index · `0.8–0.9 ms` `moov` · `0.1 ms` `set_len` · `380–391 ms` write+flush |
 | **Ring Buffer Heap Allocations (Multi-Hour)** | Per-packet `Arc<[u8]>` | **Chunked `SlabPool` (`Arc<SlabChunk>`)** | **>99% fewer heap allocations** (`2 MiB` x64 / `1 MiB` x86 slabs), Miri-verified |
-| **Live Recording Crash Resilience** | Progressive `IMFSinkWriter` | **Pure-Rust Hybrid MP4 + Repair UI** | 1 s GOP `moof+mdat` flush + ms-level zero-copy Soft-Remux; verified w/ HW crash truncation + `ffmpeg -v error` |
-| **1-Click Discord 10 MiB Compression (1440p60 → 1080p60)** | — | **`3.12 s` (`1.46 MiB`, FastStart)** | Isolated `--settings` UI (`0%` daemon impact, zero FFmpeg, `ffmpeg -v error` 0 errors) |
-| **MP4 Chapter Markers (`tref/chap` + `text`)** | — | **Verified via `ffmpeg -i`** | Zero overhead when unused; UTF-8 titles parsed cleanly by `ffmpeg` / VLC / Resolve |
-| **Release Binary Size (`llvm-mingw`, zero CRT DLL)** | x64 `5.67 MB` | **x64 `5.64 MB` (`5,911,552 B`) · x86 `5.56 MB` (`5,828,608 B`)** | Zero `VCRUNTIME140.dll` / `MSVCP140.dll` across both architectures |
-| **Test Suite & Static Analysis** | `49` unit / `10/10` E2E | **`78/78` unit (x64 & x86) · `12/12` E2E (`59.90 s`) · Linux Miri + Clippy** | `71` root + `7` `replayrs-core` (incl. `MicDspChain`), `0` warnings, `0` drops |
+| **Live Recording Crash Resilience** | Progressive `IMFSinkWriter` | **Pure-Rust Hybrid MP4 + Repair UI (1/2/3-Track)** | 1 s GOP `moof+mdat` flush + ms-level zero-copy Soft-Remux; verified w/ HW crash truncation + `ffmpeg -v error` |
+| **1-Click Discord 10 MiB Compression (1440p60 → 1080p60)** | — | **`1.15 – 1.31 s` (`0.95 – 1.45 MiB`, FastStart)** | **GPU `ID3D11VideoProcessor` downscale** (~2.5× faster than CPU bilinear `3.12 s`), `0%` daemon impact, zero FFmpeg |
+| **Process Loopback + 3-Track MP4 + RNNoise** | — | **Verified Live on Win11 24H2+ (Build 26300)** | Handle-less `ActivateAudioInterfaceAsync`, `ffprobe`: `["1,1,Mixed Audio", "2,0,System Audio", "3,0,Microphone"]` |
+| **MP4 Chapter Markers (`tref/chap` + `text`)** | — | **Verified via `ffmpeg -i` + YouTube/EDL Export** | Zero overhead when unused; UTF-8 titles parsed cleanly by `ffmpeg` / VLC / Resolve |
+| **Release Binary Size (`llvm-mingw`, zero CRT DLL)** | x64 `5.67 MB` | **x64 `6.83 MB` (`7,163,904 B`) · x86 `6.13 MB` (`6,430,208 B`)** | Includes pure-Rust RNNoise (`+1.25 MB` x64 / `+0.60 MB` x86); zero `VCRUNTIME140.dll` / `MSVCP140.dll` |
+| **Test Suite & Static Analysis** | `49` unit / `10/10` E2E | **`83/83` unit+CI E2E (x64 & x86) · `13/13` live E2E (`64.42 s`) · Linux Miri + Clippy** | `76` root (incl. headless WARP + CPU H.264 MFT E2E) + `7` `replayrs-core`, `0` warnings, `0` drops |
 
 ---
 

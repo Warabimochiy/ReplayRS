@@ -1256,6 +1256,7 @@ mod hw_e2e_tests {
             video,
             audio_track1: a1,
             audio_track2: Vec::new(),
+            audio_track3: Vec::new(),
             bookmarks: Vec::new(),
         };
         let bench_path = out_dir.join("bench_150mb.mp4");
@@ -1454,6 +1455,7 @@ mod hw_e2e_tests {
             video,
             audio_track1: a1,
             audio_track2: Vec::new(),
+            audio_track3: Vec::new(),
             bookmarks: Vec::new(),
         };
 
@@ -1652,6 +1654,404 @@ mod hw_e2e_tests {
             "Compressed clip must be >50KB and <=10 MiB, got {} bytes",
             rep.output_bytes
         );
+        assert!(muxer::verify_mp4_is_faststart(&dst_path).unwrap());
+        verify_mp4_with_ffmpeg(&dst_path);
+
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    /// Headless CI E2E Test (runs automatically on GitHub Actions `windows-latest` x64 & x86 with
+    /// ZERO physical GPU or display required!):
+    ///   WARP D3D11 NV12 -> Microsoft CPU H.264 MFT -> ReplayRingBuffer (3-track AAC + chapters)
+    ///   -> 1-pass FastStart MP4 (`mp4_fast`)
+    ///   -> Crash-resilient Hybrid MP4 + simulated power-loss truncation + `repair_hybrid_mp4`
+    ///   -> Lossless GOP trim (`mp4_trim`)
+    ///   -> 1-click Discord 10 MiB auto-compression (`discord_compress`)
+    ///   -> Verify every single output MP4 parses cleanly AND decodes frames via `IMFSourceReader`!
+    #[test]
+    fn headless_cpu_mft_full_pipeline_e2e() {
+        use crate::capture::{SlotLease, TrackedNv12Frame};
+        use crate::compat::GpuVendor;
+        use crate::config::{EncoderQualityPreset, RateControlMode};
+        use crate::hybrid_mp4::{repair_hybrid_mp4, HybridMp4Writer};
+        use crate::ring_buffer::{
+            EncodedAudioPacket, PacketBytes, ReplayRingBuffer, StreamMeta,
+        };
+        use crate::video_enc::{EncoderStartOptions, GpuVideoFrame, HardwareVideoEncoder};
+        use std::sync::atomic::AtomicU32;
+        use std::sync::{Arc, Mutex};
+        use windows::Win32::Graphics::Direct3D::{
+            D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+        };
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+        use windows::Win32::Media::MediaFoundation::{
+            IMFDXGIDeviceManager, MFCreateDXGIDeviceManager,
+        };
+
+        let out_dir = std::env::temp_dir().join(format!(
+            "replayrs_headless_cpu_mft_e2e_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&out_dir);
+        fs::create_dir_all(&out_dir).expect("create headless e2e dir");
+
+        let (w, h, fps) = (320u32, 240u32, 30u32);
+        let aac_user_data = vec![0u8, 0, 0x29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x90];
+
+        unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let mf_ok = MFStartup(MF_VERSION, 0).is_ok();
+            if !mf_ok {
+                if com_ok {
+                    CoUninitialize();
+                }
+                panic!("MFStartup failed in headless CI");
+            }
+
+            let res = (|| -> Result<(), String> {
+                let mut dev_opt: Option<ID3D11Device> = None;
+                let mut ctx_opt: Option<ID3D11DeviceContext> = None;
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&[D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev_opt),
+                    None,
+                    Some(&mut ctx_opt),
+                )
+                .map_err(|e| format!("WARP D3D11CreateDevice: {}", e))?;
+                let dev = dev_opt.ok_or("WARP device null")?;
+                let ctx = ctx_opt.ok_or("WARP ctx null")?;
+
+                let mut reset_token = 0u32;
+                let mut dxgi_mgr_opt: Option<IMFDXGIDeviceManager> = None;
+                MFCreateDXGIDeviceManager(&mut reset_token, &mut dxgi_mgr_opt)
+                    .map_err(|e| format!("MFCreateDXGIDeviceManager: {}", e))?;
+                let dxgi_mgr = dxgi_mgr_opt.ok_or("dxgi_mgr null")?;
+                dxgi_mgr
+                    .ResetDevice(&dev, reset_token)
+                    .map_err(|e| format!("ResetDevice: {}", e))?;
+
+                // Build a synthetic NV12 color-bar frame on WARP D3D11
+                let mut nv12 = vec![128u8; (w as usize) * (h as usize) * 3 / 2];
+                for y in 0..(h as usize) {
+                    for x in 0..(w as usize) {
+                        nv12[y * (w as usize) + x] = (32 + ((x * 180) / w as usize)) as u8;
+                    }
+                }
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: 0,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let init = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: nv12.as_ptr() as *const _,
+                    SysMemPitch: w,
+                    SysMemSlicePitch: 0,
+                };
+                let mut tex_opt: Option<ID3D11Texture2D> = None;
+                dev.CreateTexture2D(&desc, Some(&init), Some(&mut tex_opt))
+                    .map_err(|e| format!("CreateTexture2D(NV12): {}", e))?;
+                let tex = tex_opt.ok_or("NV12 tex null")?;
+
+                let ring = Arc::new(Mutex::new(ReplayRingBuffer::new(
+                    StreamMeta {
+                        width: w,
+                        height: h,
+                        fps,
+                        codec: VideoCodec::H264,
+                        video_bitrate_bps: 1_500_000,
+                        video_seq_header: Vec::new(),
+                        audio_tracks: 3,
+                        audio_bitrate_bps: 128_000,
+                        audio_user_data: aac_user_data.clone(),
+                    },
+                    5,
+                    1,
+                )));
+
+                let enc = HardwareVideoEncoder::start(
+                    dxgi_mgr,
+                    dev,
+                    ctx,
+                    EncoderStartOptions {
+                        codec: VideoCodec::H264,
+                        encoder_preference: EncoderPreference::Software,
+                        auto_codec_fallback: true,
+                        allow_software_fallback: true,
+                        quality_preset: EncoderQualityPreset::Speed,
+                        low_vram_dpb: false,
+                        rate_control: RateControlMode::Vbr,
+                        adapter_vendor: GpuVendor::Microsoft,
+                        width: w,
+                        height: h,
+                        fps,
+                        bitrate_bps: 1_500_000,
+                        gop_sec: 1,
+                    },
+                    ring.clone(),
+                )?;
+
+                // Push 60 frames (2.0s @ 30fps) through the real Microsoft CPU H.264 MFT
+                let slot_counter = Arc::new(AtomicU32::new(0));
+                let frame_dur = (10_000_000u64 / fps as u64) as i64;
+                for f in 0..60i64 {
+                    let pts = ((f as u128 * 10_000_000) / fps as u128) as i64;
+                    if f == 30 {
+                        enc.request_keyframe();
+                    }
+                    for _ in 0..40 {
+                        let frame = GpuVideoFrame {
+                            tracked: TrackedNv12Frame {
+                                texture: tex.clone(),
+                                lease: SlotLease::acquire(&slot_counter),
+                            },
+                            pts_100ns: pts,
+                            duration_100ns: frame_dur,
+                        };
+                        if enc.submit_frame(frame) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                enc.stop();
+
+                // Populate 3-track AAC-LC packets + 2 chapter bookmarks into the ring buffer
+                let mut snap = {
+                    let mut rb = ring.lock().unwrap();
+                    // Minimal valid silent AAC-LC raw frame (stereo 48kHz)
+                    let silent_aac: &[u8] = &[0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C];
+                    for a in 0..93i64 {
+                        let pts = ((a as u128 * 1024 * 10_000_000) / 48_000) as i64;
+                        for trk in 0..3 {
+                            rb.push_audio(
+                                trk,
+                                EncodedAudioPacket {
+                                    data: PacketBytes::from(silent_aac),
+                                    pts_100ns: pts,
+                                    duration_100ns: 213_333,
+                                },
+                            );
+                        }
+                    }
+                    rb.push_bookmark("CI Midpoint".to_string(), 10_000_000);
+                    rb.snapshot(5).ok_or("Empty snapshot after CPU H.264 MFT encode")?
+                };
+                if snap.video.len() < 30 {
+                    return Err(format!(
+                        "Expected >=30 encoded CPU H.264 frames, got {}",
+                        snap.video.len()
+                    ));
+                }
+                // Ensure second bookmark sits cleanly at 1.0s inside snapshot
+                snap.bookmarks = vec![
+                    crate::ring_buffer::BookmarkEvent {
+                        pts_100ns: 10_000_000,
+                        label: "CI Midpoint".to_string(),
+                    },
+                ];
+
+                // 1. Single-pass 3-track FastStart MP4 + Chapters
+                let snap_path = out_dir.join("headless_3track_chapters.mp4");
+                mp4_fast::write_snapshot_mp4_single_pass(&snap, &snap_path)?;
+                assert!(muxer::verify_mp4_is_faststart(&snap_path)?);
+                let sum = mp4_trim::inspect_mp4_summary(&snap_path)?;
+                assert_eq!(sum.audio_tracks, 3, "Expected 3 audio tracks in snapshot MP4");
+                assert_eq!(sum.chapter_count, 2, "Expected Start + CI Midpoint chapters");
+                let (vf, _, _, _, _, _, _) = inspect_mp4(&snap_path)?;
+                assert!(vf >= 30, "IMFSourceReader decoded {} frames from CPU H.264 MP4", vf);
+
+                // 2. Hybrid MP4 3-track live write -> simulated crash truncation -> in-place repair
+                let hyb_path = out_dir.join("headless_hybrid_3track.mp4");
+                {
+                    let mut hw =
+                        HybridMp4Writer::create(&hyb_path, snap.meta.clone(), &snap.video[0])?;
+                    for v in &snap.video {
+                        hw.push_video(v, v.pts_100ns)?;
+                    }
+                    for a in &snap.audio_track1 {
+                        hw.push_audio(0, a, a.pts_100ns)?;
+                    }
+                    for a in &snap.audio_track2 {
+                        hw.push_audio(1, a, a.pts_100ns)?;
+                    }
+                    for a in &snap.audio_track3 {
+                        hw.push_audio(2, a, a.pts_100ns)?;
+                    }
+                    hw.flush_fragment()?;
+                    // Drop without finalize() -> simulates sudden power loss!
+                }
+                // Append corrupt trailing crash debris to test atomic rollback during repair
+                {
+                    use std::io::Write;
+                    let mut f = fs::OpenOptions::new()
+                        .append(true)
+                        .open(&hyb_path)
+                        .map_err(|e| format!("append debris: {e}"))?;
+                    f.write_all(&[0, 0, 0, 64, b'm', b'o', b'o', b'f', 0xDE, 0xAD, 0xBE, 0xEF])
+                        .map_err(|e| format!("write debris: {e}"))?;
+                }
+                let rep = repair_hybrid_mp4(&hyb_path)?;
+                assert!(rep.video_frames >= 30);
+                let rep_sum = mp4_trim::inspect_mp4_summary(&hyb_path)?;
+                assert_eq!(rep_sum.audio_tracks, 3, "Repaired Hybrid MP4 must keep 3 audio tracks");
+
+                // 3. Lossless GOP trim preserving all 3 audio tracks
+                let trim_path = out_dir.join("headless_trimmed.mp4");
+                let trim_rep = mp4_trim::trim_mp4_lossless(&snap_path, &trim_path, 0.8, 2.5)?;
+                assert!(trim_rep.video_frames >= 15);
+                assert!(muxer::verify_mp4_is_faststart(&trim_path)?);
+                let trim_sum = mp4_trim::inspect_mp4_summary(&trim_path)?;
+                assert_eq!(trim_sum.audio_tracks, 3);
+
+                // 4. Discord 10 MiB auto-compression (with automatic SW H.264 MFT fallback)
+                let disc_path = discord_compress::make_discord_output_path(&snap_path, 10);
+                let drep = discord_compress::compress_mp4_for_discord(
+                    &snap_path,
+                    &disc_path,
+                    10,
+                    None,
+                    |_| {},
+                )?;
+                assert!(drep.output_bytes > 1024 && drep.output_bytes <= 10 * 1024 * 1024);
+                assert!(muxer::verify_mp4_is_faststart(&disc_path)?);
+                let (dvf, _, _, _, _, _, _) = inspect_mp4(&disc_path)?;
+                assert!(dvf >= 15, "Compressed Discord MP4 must decode cleanly ({} frames)", dvf);
+
+                Ok(())
+            })();
+
+            let _ = MFShutdown();
+            if com_ok {
+                CoUninitialize();
+            }
+            let _ = fs::remove_dir_all(&out_dir);
+            res.expect("headless_cpu_mft_full_pipeline_e2e failed");
+        }
+    }
+
+    #[test]
+    #[ignore = "Live HW E2E test: Win11 24H2+ Process Loopback + 3-Track MP4 (Mixed+Sys+Mic) + RNNoise + GPU VP Discord 10 MiB"]
+    fn hw_e2e_v240_process_loopback_three_track_rnnoise() {
+        let out_dir = std::env::temp_dir().join("replayrs_hw_e2e_v240_full");
+        let _ = fs::remove_dir_all(&out_dir);
+        let _ = fs::create_dir_all(&out_dir);
+
+        // 1. Live Win11 24H2+ Process Loopback activation check (ExcludeProcess on svchost)
+        let (pl_sup, pl_24h2) = audio::process_loopback_supported_build();
+        println!("Process Loopback OS probe: supported={}, official_24h2={}", pl_sup, pl_24h2);
+        if pl_sup {
+            let target_pid = audio::find_process_pid_by_exe_stem("svchost")
+                .or_else(|| audio::find_process_pid_by_exe_stem("explorer"))
+                .expect("find standard OS process PID without OpenProcess");
+            unsafe {
+                let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+                let client = audio::activate_process_loopback_client(
+                    target_pid,
+                    config::ProcessLoopbackMode::ExcludeProcess,
+                )
+                .expect("Live Win11 Process Loopback activation must succeed");
+                drop(client);
+                if com_ok {
+                    CoUninitialize();
+                }
+            }
+            println!("Live Process Loopback ActivateAudioInterfaceAsync(PID={}) OK!", target_pid);
+        }
+
+        // 2. Live 1440p60 HEVC 3-Track MP4 (Mixed default + System + Mic w/ Pure-Rust RNNoise + Process Loopback Exclude)
+        let mut cfg = config::AppConfig::default();
+        cfg.output_dir = out_dir.to_string_lossy().to_string();
+        cfg.organize_by_app = false;
+        cfg.capture_target = CaptureTargetMode::Monitor;
+        cfg.capture_backend = CaptureBackend::DxgiDuplication;
+        cfg.resolution_preset = ResolutionPreset::Native;
+        cfg.fps = 60;
+        cfg.codec = VideoCodec::Hevc;
+        cfg.encoder_preference = EncoderPreference::HardwareOnly;
+        cfg.video_bitrate_mbps = 30;
+        cfg.keyframe_interval_sec = 1;
+        cfg.replay_duration_sec = 4;
+        cfg.capture_system_audio = true;
+        cfg.process_loopback_mode = config::ProcessLoopbackMode::ExcludeProcess;
+        cfg.process_loopback_target_exe = "svchost".to_string();
+        cfg.capture_mic_audio = true;
+        cfg.mic_dsp_enabled = true;
+        cfg.mic_rnnoise_enabled = true;
+        cfg.audio_track_mode = AudioTrackMode::MixedPlusSeparateThreeTracks;
+        cfg.filename_prefix = "ThreeTrackPL".to_string();
+
+        let eng = ReplayEngine::start(cfg, None).expect("start 3-track + ProcessLoopback + RNNoise engine");
+        thread::sleep(Duration::from_millis(1200));
+        sound::play_save_chime(1.0);
+        eng.add_bookmark("3-Track Highlight".to_string()).expect("add bookmark");
+        thread::sleep(Duration::from_millis(2200));
+
+        let (src_path, dur) = eng.save_replay().expect("save 3-track replay");
+        eng.stop();
+        assert!(dur >= 2.5, "Expected >=2.5s clip, got {:.2}s", dur);
+        verify_mp4_with_ffmpeg(&src_path);
+
+        let sum = mp4_trim::inspect_mp4_summary(&src_path).expect("inspect 3-track mp4");
+        assert_eq!(sum.audio_tracks, 3, "Expected 3 audio tracks");
+        assert!(sum.chapter_count >= 2, "Expected embedded chapter markers");
+
+        // Verify ffprobe sees exact 3 audio tracks: Track 1 Mixed Audio (default=1), Track 2 System Audio (0), Track 3 Microphone (0)
+        let ffprobe = std::path::Path::new(r"C:\Program Files\LosslessCut\resources\ffprobe.exe");
+        if ffprobe.exists() {
+            let out = std::process::Command::new(ffprobe)
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a",
+                    "-show_entries",
+                    "stream=index:stream_disposition=default:stream_tags=handler_name",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(&src_path)
+                .output()
+                .expect("ffprobe 3-track");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let lines: Vec<&str> = stdout.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+            println!("ffprobe 3-track streams: {:?}", lines);
+            assert_eq!(lines.len(), 3, "ffprobe must detect 3 audio streams: {:?}", lines);
+            assert!(lines[0].contains(",1,") && lines[0].contains("Mixed Audio"), "Track 1 must be default Mixed Audio: {:?}", lines);
+            assert!(lines[1].contains(",0,") && lines[1].contains("System Audio"), "Track 2 must be System Audio: {:?}", lines);
+            assert!(lines[2].contains(",0,") && lines[2].contains("Microphone"), "Track 3 must be Microphone: {:?}", lines);
+        }
+
+        // 3. GPU ID3D11VideoProcessor Discord 10 MiB Auto-Compression benchmark on the 1440p60 3-track clip!
+        let dst_path = discord_compress::make_discord_output_path(&src_path, 10);
+        let t0 = Instant::now();
+        let drep = discord_compress::compress_mp4_for_discord(&src_path, &dst_path, 10, None, |_| {})
+            .expect("GPU VP Discord 10 MiB compress");
+        println!(
+            "GPU VP Discord 10 MiB compress OK: {:.2} MiB ({}x{} @ {}fps) in {} ms",
+            drep.output_bytes as f64 / (1024.0 * 1024.0),
+            drep.out_width,
+            drep.out_height,
+            drep.out_fps,
+            t0.elapsed().as_millis()
+        );
+        assert!(drep.output_bytes > 50_000 && drep.output_bytes <= 10 * 1024 * 1024);
         assert!(muxer::verify_mp4_is_faststart(&dst_path).unwrap());
         verify_mp4_with_ffmpeg(&dst_path);
 

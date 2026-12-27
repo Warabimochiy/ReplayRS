@@ -162,23 +162,40 @@ impl MicDspChain {
         self.lim_gain = 1.0;
     }
 
-    /// Process stereo interleaved `f32` samples `[L0, R0, L1, R1, ...]` in-place.
+    /// Process stereo interleaved `f32` samples `[L0, R0, L1, R1, ...]` in-place (full chain).
     pub fn process_stereo_interleaved(&mut self, samples: &mut [f32]) {
+        self.process_hpf_only(samples);
+        self.process_gate_comp_limiter(samples);
+    }
+
+    /// Stage 1 only: sanitize samples and apply 80 Hz 2nd-order Butterworth HPF in-place.
+    /// Useful when inserting an external neural denoiser (e.g. RNNoise) between HPF and gate/dynamics.
+    pub fn process_hpf_only(&mut self, samples: &mut [f32]) {
+        for pair in samples.as_chunks_mut::<2>().0 {
+            let mut l = sanitize_sample(pair[0]);
+            let mut r = sanitize_sample(pair[1]);
+
+            if self.hpf_enabled {
+                l = apply_biquad(l, &mut self.hpf_l, self.b0, self.b1, self.b2, self.a1, self.a2);
+                r = apply_biquad(r, &mut self.hpf_r, self.b0, self.b1, self.b2, self.a1, self.a2);
+            }
+
+            pair[0] = l;
+            pair[1] = r;
+        }
+    }
+
+    /// Stages 2–4: Noise Gate (hysteresis + hold grace) -> Soft-Knee Vocal Compressor -> -1.0 dBFS Peak Limiter.
+    pub fn process_gate_comp_limiter(&mut self, samples: &mut [f32]) {
         const COMP_THRESH_DB: f32 = -18.0;
         const COMP_RATIO: f32 = 3.0;
         const COMP_KNEE_DB: f32 = 6.0;
         const COMP_MAKEUP_LIN: f32 = 1.412_537_6; // +3.0 dB
         const LIM_CEILING: f32 = 0.891_250_9; // -1.0 dBFS
 
-        for pair in samples.chunks_exact_mut(2) {
+        for pair in samples.as_chunks_mut::<2>().0 {
             let mut l = sanitize_sample(pair[0]);
             let mut r = sanitize_sample(pair[1]);
-
-            // 1. 80 Hz 2nd-order Butterworth HPF (Direct Form II Transposed)
-            if self.hpf_enabled {
-                l = apply_biquad(l, &mut self.hpf_l, self.b0, self.b1, self.b2, self.a1, self.a2);
-                r = apply_biquad(r, &mut self.hpf_r, self.b0, self.b1, self.b2, self.a1, self.a2);
-            }
 
             // 2. Noise Gate with 6 dB hysteresis & grace/hold period
             if self.gate_enabled {
@@ -375,7 +392,7 @@ mod tests {
         dsp.reset();
         let frames = 4_800;
         let mut sine = vec![0.0f32; frames * 2];
-        for (i, pair) in sine.chunks_exact_mut(2).enumerate() {
+        for (i, pair) in sine.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let v = 0.4 * (2.0 * PI * 1000.0 * (i as f32) / 48_000.0).sin();
             pair[0] = v;
             pair[1] = v;
@@ -404,7 +421,7 @@ mod tests {
         // 1. Quiet fan hum at -54 dBFS (~0.002) should remain muted
         let frames = 2_400; // 50 ms
         let mut quiet = vec![0.0f32; frames * 2];
-        for (i, pair) in quiet.chunks_exact_mut(2).enumerate() {
+        for (i, pair) in quiet.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let v = 0.002 * (2.0 * PI * 500.0 * (i as f32) / 48_000.0).sin();
             pair[0] = v;
             pair[1] = v;
@@ -418,7 +435,7 @@ mod tests {
 
         // 2. Speech burst at -12 dBFS (~0.25) opens gate quickly
         let mut loud = vec![0.0f32; frames * 2];
-        for (i, pair) in loud.chunks_exact_mut(2).enumerate() {
+        for (i, pair) in loud.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let v = 0.25 * (2.0 * PI * 500.0 * (i as f32) / 48_000.0).sin();
             pair[0] = v;
             pair[1] = v;
@@ -432,7 +449,7 @@ mod tests {
         // 3. Soft trailing syllable (-46 dBFS, below close threshold) stays audible during 100ms hold
         let hold_frames = 2_400; // 50 ms (< 100 ms grace period)
         let mut trail = vec![0.0f32; hold_frames * 2];
-        for (i, pair) in trail.chunks_exact_mut(2).enumerate() {
+        for (i, pair) in trail.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let v = 0.005 * (2.0 * PI * 500.0 * (i as f32) / 48_000.0).sin();
             pair[0] = v;
             pair[1] = v;
@@ -460,7 +477,7 @@ mod tests {
         // Loud 1 kHz burst at full scale (1.0): peak limiter must hold output <= 0.90 (-1 dBFS)
         let frames = 4_800;
         let mut loud = vec![0.0f32; frames * 2];
-        for (i, pair) in loud.chunks_exact_mut(2).enumerate() {
+        for (i, pair) in loud.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let v = 1.0 * (2.0 * PI * 1000.0 * (i as f32) / 48_000.0).sin();
             pair[0] = v;
             pair[1] = v;

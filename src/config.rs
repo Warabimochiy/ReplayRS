@@ -95,6 +95,88 @@ pub enum ResolutionPreset {
 pub enum AudioTrackMode {
     MixedSingleTrack,
     SeparateTwoTracks,
+    /// 3-track ISO MP4: Track 1 = Mixed All (default=1 for Discord/Chrome/Photos),
+    /// Track 2 = System Audio, Track 3 = Microphone (for Premiere / DaVinci Resolve).
+    MixedPlusSeparateThreeTracks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ProcessLoopbackMode {
+    #[default]
+    Disabled,
+    /// Capture ONLY the target process tree's audio (handle-less PID-only WASAPI Process Loopback).
+    IncludeProcess,
+    /// Capture all system audio EXCEPT the target process tree (e.g. exclude Discord/Spotify).
+    ExcludeProcess,
+}
+
+/// Optional per-application automatic capture/encoding profile override.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppProfile {
+    pub enabled: bool,
+    pub name: String,
+    /// Target executable stem (e.g. "VALORANT-Win64-Shipping" or "Cyberpunk2077", `.exe` optional).
+    pub process_exe: String,
+    pub resolution_preset: Option<ResolutionPreset>,
+    pub fps: Option<u32>,
+    pub video_bitrate_mbps: Option<u32>,
+    pub replay_duration_sec: Option<u32>,
+    pub codec: Option<VideoCodec>,
+}
+
+impl Default for AppProfile {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            name: String::new(),
+            process_exe: String::new(),
+            resolution_preset: None,
+            fps: None,
+            video_bitrate_mbps: None,
+            replay_duration_sec: None,
+            codec: None,
+        }
+    }
+}
+
+impl AppProfile {
+    pub fn matches_exe(&self, fg_exe_stem: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let target = self
+            .process_exe
+            .trim()
+            .trim_end_matches(".exe")
+            .trim_end_matches(".EXE");
+        let fg = fg_exe_stem
+            .trim()
+            .trim_end_matches(".exe")
+            .trim_end_matches(".EXE");
+        !target.is_empty() && !fg.is_empty() && target.eq_ignore_ascii_case(fg)
+    }
+
+    pub fn apply_to(&self, base: &AppConfig) -> AppConfig {
+        let mut eff = base.clone();
+        if let Some(res) = self.resolution_preset {
+            eff.resolution_preset = res;
+        }
+        if let Some(fps) = self.fps {
+            eff.fps = fps;
+        }
+        if let Some(mbps) = self.video_bitrate_mbps {
+            eff.video_bitrate_mbps = mbps;
+        }
+        if let Some(dur) = self.replay_duration_sec {
+            eff.replay_duration_sec = dur;
+        }
+        if let Some(codec) = self.codec {
+            eff.codec = codec;
+        }
+        eff.sanitize();
+        eff
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -248,6 +330,14 @@ pub struct AppConfig {
     pub record_hotkey: HotkeyConfig,
     pub enable_bookmark_hotkey: bool,
     pub bookmark_hotkey: HotkeyConfig,
+    /// Zero-polling RawInput (`RIDEV_INPUTSINK`) background gamepad save hotkey.
+    pub enable_gamepad_hotkey: bool,
+    /// Primary HID gamepad button usage index (`1..=32`, default `7` = Xbox View/Back/Select).
+    pub gamepad_save_btn1: u16,
+    /// Optional secondary HID chord button (`0` = single button, default `9` = L3 stick click).
+    pub gamepad_save_btn2: u16,
+    /// Optional per-application automatic encoding/duration profile overrides.
+    pub app_profiles: Vec<AppProfile>,
 
     // Video & Capture Target
     pub capture_target: CaptureTargetMode,
@@ -282,10 +372,13 @@ pub struct AppConfig {
     pub capture_system_audio: bool,
     pub system_audio_device_id: String, // empty = Windows Default
     pub system_audio_volume: f32,       // 0.0..2.0
+    pub process_loopback_mode: ProcessLoopbackMode,
+    pub process_loopback_target_exe: String,
     pub capture_mic_audio: bool,
     pub mic_audio_device_id: String, // empty = Windows Default
     pub mic_audio_volume: f32,       // 0.0..2.0
     pub mic_dsp_enabled: bool,
+    pub mic_rnnoise_enabled: bool,
     pub mic_gate_threshold_db: f32, // -80.0..-6.0 dBFS
     pub audio_track_mode: AudioTrackMode,
     pub audio_bitrate_kbps: u32, // 96 / 128 / 160 / 192
@@ -360,6 +453,10 @@ impl Default for AppConfig {
                 shift: false,
                 vk_code: 0x42, // 'B'
             },
+            enable_gamepad_hotkey: false,
+            gamepad_save_btn1: 7, // View / Back / Share
+            gamepad_save_btn2: 9, // L3 / Left Stick Click
+            app_profiles: Vec::new(),
 
             capture_target: CaptureTargetMode::Monitor,
             capture_backend: CaptureBackend::Auto,
@@ -392,10 +489,13 @@ impl Default for AppConfig {
             capture_system_audio: true,
             system_audio_device_id: String::new(),
             system_audio_volume: 1.0,
+            process_loopback_mode: ProcessLoopbackMode::Disabled,
+            process_loopback_target_exe: String::new(),
             capture_mic_audio: true,
             mic_audio_device_id: String::new(),
             mic_audio_volume: 1.0,
             mic_dsp_enabled: false,
+            mic_rnnoise_enabled: false,
             mic_gate_threshold_db: -42.0,
             audio_track_mode: AudioTrackMode::MixedSingleTrack,
             audio_bitrate_kbps: 192,
@@ -443,10 +543,17 @@ impl AppConfig {
             || self.capture_system_audio != other.capture_system_audio
             || self.system_audio_device_id != other.system_audio_device_id
             || (self.system_audio_volume - other.system_audio_volume).abs() > 0.001
+            || self.process_loopback_mode != other.process_loopback_mode
+            || (self.process_loopback_mode != ProcessLoopbackMode::Disabled
+                && !self
+                    .process_loopback_target_exe
+                    .trim()
+                    .eq_ignore_ascii_case(other.process_loopback_target_exe.trim()))
             || self.capture_mic_audio != other.capture_mic_audio
             || self.mic_audio_device_id != other.mic_audio_device_id
             || (self.mic_audio_volume - other.mic_audio_volume).abs() > 0.001
             || self.mic_dsp_enabled != other.mic_dsp_enabled
+            || (self.mic_dsp_enabled && self.mic_rnnoise_enabled != other.mic_rnnoise_enabled)
             || (self.mic_dsp_enabled
                 && (self.mic_gate_threshold_db - other.mic_gate_threshold_db).abs() > 0.1)
             || self.audio_track_mode != other.audio_track_mode
@@ -474,11 +581,22 @@ impl AppConfig {
         ) {
             (false, false, _) => 0.0,
             (true, true, AudioTrackMode::SeparateTwoTracks) => 2.0,
+            (true, true, AudioTrackMode::MixedPlusSeparateThreeTracks) => 3.0,
             _ => 1.0,
         };
         let audio_bytes_per_sec = audio_tracks * (self.audio_bitrate_kbps as f64) * 1_000.0 / 8.0;
         let total_sec = (self.replay_duration_sec + self.keyframe_interval_sec.max(1)) as f64;
         ((video_bytes_per_sec + audio_bytes_per_sec) * total_sec) / (1024.0 * 1024.0)
+    }
+
+    /// Match an enabled per-app profile against `fg_exe_stem` and return `(index, effective_cfg)`.
+    pub fn match_app_profile(&self, fg_exe_stem: &str) -> Option<(usize, AppConfig)> {
+        for (i, p) in self.app_profiles.iter().enumerate() {
+            if p.matches_exe(fg_exe_stem) {
+                return Some((i, p.apply_to(self)));
+            }
+        }
+        None
     }
 
     pub fn reset_preserving_user_paths(&self) -> Self {
@@ -525,6 +643,27 @@ impl AppConfig {
         } else {
             -42.0
         };
+        self.gamepad_save_btn1 = self.gamepad_save_btn1.clamp(1, 32);
+        if self.gamepad_save_btn2 > 32 {
+            self.gamepad_save_btn2 = 0;
+        }
+        if self.gamepad_save_btn2 == self.gamepad_save_btn1 {
+            self.gamepad_save_btn2 = 0;
+        }
+        if self.app_profiles.len() > 32 {
+            self.app_profiles.truncate(32);
+        }
+        for p in &mut self.app_profiles {
+            if let Some(ref mut fps) = p.fps {
+                *fps = (*fps).clamp(15, 120);
+            }
+            if let Some(ref mut mbps) = p.video_bitrate_mbps {
+                *mbps = (*mbps).clamp(2, 150);
+            }
+            if let Some(ref mut dur) = p.replay_duration_sec {
+                *dur = (*dur).clamp(5, 600);
+            }
+        }
         self.save_sound_volume = if self.save_sound_volume.is_finite() {
             self.save_sound_volume.clamp(0.0, 2.0)
         } else {
@@ -1038,5 +1177,49 @@ video_bitrate_mbps = 25
 
         b.mic_dsp_enabled = true;
         assert!(a.requires_engine_restart(&b));
+
+        // Per-App Auto Profiles, Process Loopback, RNNoise, 3-track MP4 & Gamepad sanitize
+        let mut base = AppConfig::default();
+        base.audio_track_mode = AudioTrackMode::MixedPlusSeparateThreeTracks;
+        assert!(base.estimated_ram_mb() > a.estimated_ram_mb());
+
+        base.app_profiles.push(AppProfile {
+            enabled: true,
+            name: "Valorant".to_string(),
+            process_exe: "VALORANT-Win64-Shipping.exe".to_string(),
+            resolution_preset: Some(ResolutionPreset::P1080),
+            fps: Some(120),
+            video_bitrate_mbps: Some(40),
+            replay_duration_sec: Some(90),
+            codec: Some(VideoCodec::H264),
+        });
+        let (idx, eff) = base
+            .match_app_profile("valorant-win64-shipping")
+            .expect("profile should match case-insensitively without .exe");
+        assert_eq!(idx, 0);
+        assert_eq!(eff.fps, 120);
+        assert_eq!(eff.video_bitrate_mbps, 40);
+        assert_eq!(eff.replay_duration_sec, 90);
+        assert_eq!(eff.codec, VideoCodec::H264);
+        assert_eq!(eff.resolution_preset, ResolutionPreset::P1080);
+        assert!(base.match_app_profile("notepad").is_none());
+
+        // Gamepad same-button deduplication & bounds clamping
+        base.gamepad_save_btn1 = 99;
+        base.gamepad_save_btn2 = 32;
+        base.sanitize();
+        assert_eq!(base.gamepad_save_btn1, 32);
+        assert_eq!(base.gamepad_save_btn2, 0);
+
+        // Process loopback & RNNoise restart checks
+        let mut pl = AppConfig::default();
+        pl.process_loopback_mode = ProcessLoopbackMode::ExcludeProcess;
+        pl.process_loopback_target_exe = "Discord".to_string();
+        assert!(a.requires_engine_restart(&pl));
+        let mut rn = AppConfig::default();
+        rn.mic_dsp_enabled = true;
+        let mut rn2 = rn.clone();
+        rn2.mic_rnnoise_enabled = true;
+        assert!(rn.requires_engine_restart(&rn2));
     }
 }

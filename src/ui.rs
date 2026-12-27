@@ -1,9 +1,10 @@
+use crate::audio;
 use crate::brand_icon::{self, IconState};
 use crate::compat::{self, CompatReport};
 use crate::config::{
-    self, vk_to_name, AppConfig, AudioTrackMode, CaptureBackend, CaptureTargetMode,
-    EncoderPreference, EncoderQualityPreset, HotkeyConfig, OverlayCorner, ProcessPriority,
-    RateControlMode, ResolutionPreset, VideoCodec,
+    self, vk_to_name, AppConfig, AppProfile, AudioTrackMode, CaptureBackend, CaptureTargetMode,
+    EncoderPreference, EncoderQualityPreset, HotkeyConfig, OverlayCorner, ProcessLoopbackMode,
+    ProcessPriority, RateControlMode, ResolutionPreset, VideoCodec,
 };
 use crate::devices::{
     enumerate_audio_devices, enumerate_capturable_windows, enumerate_monitors,
@@ -163,6 +164,7 @@ struct RecentClip {
     size_mb: f64,
     modified_label: String,
     modified_time: SystemTime,
+    has_chapters: bool,
 }
 
 struct SearchEntry {
@@ -223,14 +225,14 @@ fn build_search_index(lang: ResolvedLang) -> Vec<SearchEntry> {
             card_key: "audio_sys",
             title: tr.aud_card_sys,
             desc: tr.aud_toggle_sys_hint,
-            keywords: "system audio loopback game speaker headset ゲーム音 システム 出力 音量 系统声音 播放 시스템 오디오",
+            keywords: "system audio loopback game speaker headset process exclude include discord spotify アプリ別 分離 除外 システム 音量 音频 隔离 排除 앱별 분리 제외",
         },
         SearchEntry {
             page: NavPage::BasicAudio,
             card_key: "audio_mic",
             title: tr.aud_card_mic,
             desc: tr.aud_toggle_mic_hint,
-            keywords: "mic microphone voice マイク 入力 ゲイン 麦克风 增益 마이크 게인",
+            keywords: "mic microphone voice dsp rnnoise noise gate compressor limiter hpf マイク ノイズ抑制 ゲート 麦克风 降噪 마이크 노이즈 억제",
         },
         SearchEntry {
             page: NavPage::BasicOverlaySave,
@@ -251,7 +253,7 @@ fn build_search_index(lang: ResolvedLang) -> Vec<SearchEntry> {
             card_key: "save_hotkeys",
             title: tr.ovs_card_hotkeys,
             desc: tr.ovs_hk_supported_hint,
-            keywords: "hotkey shortcut keybind conflict ホットキー ショートカット キー 競合 快捷键 冲突 단축키 충돌",
+            keywords: "hotkey shortcut keybind conflict quick save bookmark chapter gamepad controller rawinput xbox dualsense ホットキー ブックマーク チャプター ゲームパッド コントローラー 快捷键 书签 手柄 단축키 북마크 게임패드",
         },
         SearchEntry {
             page: NavPage::BasicOverlaySave,
@@ -259,6 +261,13 @@ fn build_search_index(lang: ResolvedLang) -> Vec<SearchEntry> {
             title: tr.ovs_card_sound,
             desc: tr.ovs_toggle_sound_hint,
             keywords: "sound chime velvet audio volume 確認音 効果音 音量 提示音 音效 확인음 볼륨",
+        },
+        SearchEntry {
+            page: NavPage::AdvPrivacyBehavior,
+            card_key: "adv_profiles",
+            title: tr.prv_card_profiles,
+            desc: tr.prv_profiles_hint,
+            keywords: "profile per app game auto switch fps bitrate プロファイル アプリ別 自動切替 配置文件 自动切换 앱별 프로필 자동 전환",
         },
         SearchEntry {
             page: NavPage::AdvEncode,
@@ -2151,6 +2160,7 @@ impl SettingsApp {
         let mut clip_to_delete: Option<PathBuf> = None;
         let mut clip_to_copy: Option<PathBuf> = None;
         let mut clip_to_trim: Option<PathBuf> = None;
+        let mut clip_to_chapters: Option<PathBuf> = None;
         let mut clip_to_discord: Option<(PathBuf, String, u32)> = None;
         let mut cancel_discord = false;
         let mut next_pending_delete: Option<Option<PathBuf>> = None;
@@ -2288,6 +2298,12 @@ impl SettingsApp {
                                     }
                                     ui.add_space(4.0);
                                 }
+                                if clip.has_chapters {
+                                    if subtle_chip_button(ui, tr.ov_btn_chapters).clicked() {
+                                        clip_to_chapters = Some(clip.path.clone());
+                                    }
+                                    ui.add_space(4.0);
+                                }
                                 if subtle_chip_button(ui, tr.ov_btn_trim_30s).clicked() {
                                     clip_to_trim = Some(clip.path.clone());
                                 }
@@ -2361,6 +2377,19 @@ impl SettingsApp {
         if let Some(copy_path) = clip_to_copy {
             match mp4_trim::copy_file_to_clipboard(&copy_path) {
                 Ok(()) => self.set_toast(tr.toast_clip_copied, false),
+                Err(e) => self.set_toast(e, true),
+            }
+        }
+        if let Some(chap_path) = clip_to_chapters {
+            match mp4_trim::extract_mp4_chapters(&chap_path) {
+                Ok(chs) if !chs.is_empty() => {
+                    let yt = mp4_trim::format_chapters_youtube(&chs);
+                    match mp4_trim::copy_text_to_clipboard(&yt) {
+                        Ok(()) => self.set_toast(tr.toast_chapters_copied, false),
+                        Err(e) => self.set_toast(e, true),
+                    }
+                }
+                Ok(_) => self.set_toast("No chapters found in MP4", true),
                 Err(e) => self.set_toast(e, true),
             }
         }
@@ -2950,6 +2979,55 @@ impl SettingsApp {
                 });
 
                 hairline_divider(ui, 6.0);
+                setting_row(ui, tr.aud_pl_label, tr.aud_pl_hint, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if pill_button(
+                            ui,
+                            tr.aud_pl_off,
+                            self.cfg.process_loopback_mode == ProcessLoopbackMode::Disabled,
+                        ) {
+                            self.cfg.process_loopback_mode = ProcessLoopbackMode::Disabled;
+                        }
+                        if pill_button(
+                            ui,
+                            tr.aud_pl_include,
+                            self.cfg.process_loopback_mode == ProcessLoopbackMode::IncludeProcess,
+                        ) {
+                            self.cfg.process_loopback_mode = ProcessLoopbackMode::IncludeProcess;
+                        }
+                        if pill_button(
+                            ui,
+                            tr.aud_pl_exclude,
+                            self.cfg.process_loopback_mode == ProcessLoopbackMode::ExcludeProcess,
+                        ) {
+                            self.cfg.process_loopback_mode = ProcessLoopbackMode::ExcludeProcess;
+                        }
+                    });
+                });
+                if self.cfg.process_loopback_mode != ProcessLoopbackMode::Disabled {
+                    ui.add_space(4.0);
+                    setting_row(ui, tr.aud_pl_target_label, "Discord / Spotify / Game.exe", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.cfg.process_loopback_target_exe)
+                                    .desired_width(180.0),
+                            );
+                            if subtle_chip_button(ui, "Discord").clicked() {
+                                self.cfg.process_loopback_target_exe = "Discord".to_string();
+                            }
+                            if subtle_chip_button(ui, "Spotify").clicked() {
+                                self.cfg.process_loopback_target_exe = "Spotify".to_string();
+                            }
+                        });
+                    });
+                    let (pl_sup, pl_24h2) = audio::process_loopback_supported_build();
+                    if !pl_sup || !pl_24h2 {
+                        ui.add_space(4.0);
+                        warning_banner(ui, tr.aud_pl_warn_pre24h2);
+                    }
+                }
+
+                hairline_divider(ui, 6.0);
                 let active_lbl = if !self.live.sys_audio_dev.is_empty() {
                     truncate_chars(&self.live.sys_audio_dev, 36)
                 } else {
@@ -3029,6 +3107,13 @@ impl SettingsApp {
                     &mut self.cfg.mic_dsp_enabled,
                 );
                 if self.cfg.mic_dsp_enabled {
+                    ui.add_space(4.0);
+                    toggle_setting_row(
+                        ui,
+                        tr.aud_mic_rnnoise_toggle,
+                        tr.aud_mic_rnnoise_hint,
+                        &mut self.cfg.mic_rnnoise_enabled,
+                    );
                     ui.add_space(4.0);
                     setting_row(ui, tr.aud_mic_gate_label, "-60 .. -18 dBFS", |ui| {
                         let mut db = self.cfg.mic_gate_threshold_db.round() as i32;
@@ -3396,6 +3481,45 @@ impl SettingsApp {
                     });
                 });
             }
+
+            hairline_divider(ui, 8.0);
+
+            toggle_setting_row(
+                ui,
+                tr.ovs_gamepad_toggle,
+                tr.ovs_gamepad_hint,
+                &mut self.cfg.enable_gamepad_hotkey,
+            );
+            if self.cfg.enable_gamepad_hotkey {
+                ui.add_space(6.0);
+                setting_row(ui, tr.ovs_gamepad_buttons, "Button 1 + Button 2 (0 = single)", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let mut b1 = self.cfg.gamepad_save_btn1;
+                        let mut b2 = self.cfg.gamepad_save_btn2;
+                        ui.label(egui::RichText::new("Btn1:").size(11.5).color(TEXT_SECONDARY));
+                        if ui.add(egui::DragValue::new(&mut b1).range(1..=32)).changed() {
+                            self.cfg.gamepad_save_btn1 = b1;
+                        }
+                        ui.label(egui::RichText::new("+ Btn2:").size(11.5).color(TEXT_SECONDARY));
+                        if ui.add(egui::DragValue::new(&mut b2).range(0..=32)).changed() {
+                            self.cfg.gamepad_save_btn2 = if b2 == b1 { 0 } else { b2 };
+                        }
+                        ui.add_space(6.0);
+                        if subtle_chip_button(ui, "View+L3 (7+9)").clicked() {
+                            self.cfg.gamepad_save_btn1 = 7;
+                            self.cfg.gamepad_save_btn2 = 9;
+                        }
+                        if subtle_chip_button(ui, "View+Menu (7+8)").clicked() {
+                            self.cfg.gamepad_save_btn1 = 7;
+                            self.cfg.gamepad_save_btn2 = 8;
+                        }
+                        if subtle_chip_button(ui, "LB+RB (5+6)").clicked() {
+                            self.cfg.gamepad_save_btn1 = 5;
+                            self.cfg.gamepad_save_btn2 = 6;
+                        }
+                    });
+                });
+            }
         });
 
         ui.add_space(12.0);
@@ -3644,13 +3768,13 @@ impl SettingsApp {
         // Card 4: Audio Track Architecture & AAC Bitrate
         let hl_tr = self.card_highlight("adv_audio_tracks");
         bento_card(ui, Some(tr.enc_card_audio), hl_tr, |ui| {
-            let gap = 10.0f32;
-            let half_w = ((ui.available_width() - gap) / 2.0).floor();
+            let gap = 8.0f32;
+            let third_w = ((ui.available_width() - gap * 2.0) / 3.0).floor().max(130.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 if selectable_tile(
                     ui,
-                    half_w,
+                    third_w,
                     tr.enc_track_mixed,
                     tr.enc_track_mixed_desc,
                     self.cfg.audio_track_mode == AudioTrackMode::MixedSingleTrack,
@@ -3659,12 +3783,21 @@ impl SettingsApp {
                 }
                 if selectable_tile(
                     ui,
-                    half_w,
+                    third_w,
                     tr.enc_track_sep,
                     tr.enc_track_sep_desc,
                     self.cfg.audio_track_mode == AudioTrackMode::SeparateTwoTracks,
                 ) {
                     self.cfg.audio_track_mode = AudioTrackMode::SeparateTwoTracks;
+                }
+                if selectable_tile(
+                    ui,
+                    third_w,
+                    tr.enc_track_three,
+                    tr.enc_track_three_desc,
+                    self.cfg.audio_track_mode == AudioTrackMode::MixedPlusSeparateThreeTracks,
+                ) {
+                    self.cfg.audio_track_mode = AudioTrackMode::MixedPlusSeparateThreeTracks;
                 }
             });
 
@@ -3740,6 +3873,68 @@ impl SettingsApp {
                         egui::TextEdit::singleline(&mut self.cfg.privacy_auto_pause_apps)
                             .desired_width(320.0),
                     );
+                });
+            }
+        });
+
+        ui.add_space(12.0);
+
+        // Card 2.5: Per-App Auto Profiles
+        let hl_prof = self.card_highlight("adv_profiles");
+        bento_card(ui, Some(tr.prv_card_profiles), hl_prof, |ui| {
+            ui.label(
+                egui::RichText::new(tr.prv_profiles_hint)
+                    .size(11.2)
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(6.0);
+            let mut remove_idx: Option<usize> = None;
+            for (idx, prof) in self.cfg.app_profiles.iter_mut().enumerate() {
+                if idx > 0 {
+                    hairline_divider(ui, 4.0);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut prof.enabled, "");
+                    ui.label(egui::RichText::new("Exe:").size(11.0).color(TEXT_SECONDARY));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut prof.process_exe)
+                            .hint_text("Game.exe")
+                            .desired_width(130.0),
+                    );
+                    let mut fps_val = prof.fps.unwrap_or(self.cfg.fps);
+                    ui.label(egui::RichText::new("FPS:").size(11.0).color(TEXT_SECONDARY));
+                    if ui.add(egui::DragValue::new(&mut fps_val).range(15..=120)).changed() {
+                        prof.fps = Some(fps_val);
+                    }
+                    let mut mbps_val = prof.video_bitrate_mbps.unwrap_or(self.cfg.video_bitrate_mbps);
+                    ui.label(egui::RichText::new("Mbps:").size(11.0).color(TEXT_SECONDARY));
+                    if ui.add(egui::DragValue::new(&mut mbps_val).range(2..=150)).changed() {
+                        prof.video_bitrate_mbps = Some(mbps_val);
+                    }
+                    let mut dur_val = prof.replay_duration_sec.unwrap_or(self.cfg.replay_duration_sec);
+                    ui.label(egui::RichText::new("Sec:").size(11.0).color(TEXT_SECONDARY));
+                    if ui.add(egui::DragValue::new(&mut dur_val).range(5..=600)).changed() {
+                        prof.replay_duration_sec = Some(dur_val);
+                    }
+                    if subtle_chip_button(ui, "×").clicked() {
+                        remove_idx = Some(idx);
+                    }
+                });
+            }
+            if let Some(i) = remove_idx {
+                self.cfg.app_profiles.remove(i);
+            }
+            ui.add_space(6.0);
+            if self.cfg.app_profiles.len() < 32 && subtle_chip_button(ui, tr.prv_profiles_add).clicked() {
+                self.cfg.app_profiles.push(AppProfile {
+                    enabled: true,
+                    name: String::new(),
+                    process_exe: String::new(),
+                    resolution_preset: None,
+                    fps: Some(self.cfg.fps),
+                    video_bitrate_mbps: Some(self.cfg.video_bitrate_mbps),
+                    replay_duration_sec: Some(self.cfg.replay_duration_sec),
+                    codec: None,
                 });
             }
         });
@@ -5155,6 +5350,11 @@ fn scan_recent_clips(root_dir: &str, root_label: &str, max_items: usize) -> Vec<
 
     found.sort_by(|a, b| b.modified_time.cmp(&a.modified_time));
     found.truncate(max_items);
+    for clip in &mut found {
+        clip.has_chapters = mp4_trim::inspect_mp4_summary(&clip.path)
+            .map(|s| s.chapter_count > 0)
+            .unwrap_or(false);
+    }
     found
 }
 
@@ -5173,6 +5373,7 @@ fn build_clip_entry(path: &Path, app_name: &str) -> Option<RecentClip> {
         size_mb: meta.len() as f64 / (1024.0 * 1024.0),
         modified_label: dt.format("%m/%d %H:%M").to_string(),
         modified_time: modified,
+        has_chapters: false,
     })
 }
 

@@ -562,8 +562,16 @@ impl CompatReport {
             arch_label
         ));
         s.push_str(&format!("UI Language: {} ({})\n", lang.native_name(), lang.iso_code()));
+        let (pl_sup, pl_24h2) = crate::audio::process_loopback_supported_build();
+        let pl_status = if pl_24h2 {
+            "Win11_24H2+_Official"
+        } else if pl_sup {
+            "Legacy_With_OBS8064_Guard"
+        } else {
+            "Unsupported(<20348)"
+        };
         s.push_str(&format!(
-            "OS: {} | WDA_Exclude={} | WGC={} | WGC_Borderless={} | DWM={} | MPO={}\n",
+            "OS: {} | WDA_Exclude={} | WGC={} | WGC_Borderless={} | DWM={} | MPO={} | ProcessLoopback={}\n",
             self.os.display_label(),
             self.os.supports_wda_exclude,
             self.os.supports_wgc,
@@ -573,7 +581,8 @@ impl CompatReport {
                 "Disabled (OverlayTestMode=5)"
             } else {
                 "Enabled (Default)"
-            }
+            },
+            pl_status
         ));
         if self.media_feature_pack_missing {
             s.push_str(

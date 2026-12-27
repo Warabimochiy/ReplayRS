@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: Warabimochiy.ReplayRS
+PackageVersion: 2.4.0
+InstallerLocale: en-US
+MinimumOSVersion: 10.0.17763.0
+InstallerType: inno
+Scope: user
+UpgradeBehavior: install
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Warabimochiy/ReplayRS/releases/download/v2.4.0/ReplayRS-Setup.exe
+    InstallerSha256: REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS_TXT
+  - Architecture: x86
+    InstallerUrl: https://github.com/Warabimochiy/ReplayRS/releases/download/v2.4.0/ReplayRS-Setup.exe
+    InstallerSha256: REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS_TXT
+ManifestType: installer
+ManifestVersion: 1.6.0
