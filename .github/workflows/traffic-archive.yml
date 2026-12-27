@@ -112,16 +112,7 @@ jobs:
           mkdir -p snapshots
           cp "$SNAP_FILE" "snapshots/${DATE}.json"
           if [ ! -f README.md ]; then
-            python3 -c '
-open("README.md", "w", encoding="utf-8").write(
-"# ReplayRS Traffic & Release Stats Archive\n\n"
-"Automated weekly snapshots collected by `.github/workflows/traffic-archive.yml` "
-"so GitHub'\''s 14-day rolling Traffic window is preserved indefinitely without external analytics.\n\n"
-"- Release download counts and stars/forks are always recorded with the default `GITHUB_TOKEN`.\n"
-"- To also archive `traffic/views`, `traffic/clones`, `popular/referrers`, and `popular/paths`, "
-"add a repository secret named `TRAFFIC_PAT` with `Administration: Read` (fine-grained) or `repo` (classic) scope.\n"
-)
-'
+            python3 -c 'open("README.md", "w", encoding="utf-8").write("# ReplayRS Traffic & Release Stats Archive\n\nAutomated weekly snapshots collected by `.github/workflows/traffic-archive.yml` so GitHub\x27s 14-day rolling Traffic window is preserved indefinitely without external analytics.\n\n- Release download counts and stars/forks are always recorded with the default `GITHUB_TOKEN`.\n- To also archive `traffic/views`, `traffic/clones`, `popular/referrers`, and `popular/paths`, add a repository secret named `TRAFFIC_PAT` with `Administration: Read` (fine-grained) or `repo` (classic) scope.\n")'
           fi
 
           git add README.md "snapshots/${DATE}.json"
