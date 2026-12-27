@@ -43,14 +43,15 @@
 | **GPU `Video Codec Engine`（1440p60 HEVC）** | `68.26%`（最大 `69.56%`） | **`13.03%`**（アクティブ） / **`0.72–1.34%`**（5 秒静止参考値） | AMD 比 **約 5〜95 分の 1** |
 | **GPU `3D` / `Compute` エンジン使用率** | `Compute`: `1.90%`（`3D`: `0.00%`） | `3D`: **`0.52%`**（デスクトップ更新あり） | `v2.1.1` 完全静止計測では `0.01%` |
 | **360 秒 / 1.35 GiB FastStart 保存時間** | 非 FastStart（末尾 `moov`・未計測） | **`408.7 ms` (`3,375.3 MiB/s`)** | `v2.1.1` (`4.2–4.7 s`) 比 **約 10 倍高速**（1 パス MP4） |
-| **MP4 構造 / `stts` / AAC ドリフト** | 末尾 `moov`・`colr`/`pasp` なし・`stts=5`\* | **`moov@32`・`stts=1`（`10,814f`）・`0.000 ms/hr`**\*\* | `pasp`・`colr`・`hvcC`・`esds` 準拠 |
+| **MP4 構造 / `stts` / AAC ドリフト** | 末尾 `moov`・`colr`/`pasp` なし・`stts=45`（`16.602–16.667 ms`, `>17.5 ms = 0`）\* | **`moov@32`・`stts=1`（`10,814f`）・`0.000 ms/hr`**\*\* | `pasp`・`colr`・`hvcC`・`esds` 準拠 |
+| **6 分 1440p60 HEVC ピーク IDR（1 秒 GOP）** | `2,174.5 KB`（平均 `957.3 KB`・デスクトップ `10.4 Mbps`）\* | **`1,355 KB`（平均 `623 KB`・ゲーム `30 Mbps`）** | **ピーク `-37.7%`**（1.0 秒 VBV 平滑化） |
 | **Win11 EcoQoS / 外部ランタイム依存** | `Ctrl=0x0`（既定）・`VCRUNTIME140`＋Qt6 80 個＋WebEngine | **`StateMask=0x0`（解除済）/ `VCRUNTIME140` 依存ゼロ** | `+crt-static` 単体実行可能 |
 | **アイドル時 SSD 書き込み** | `0 ops / 0 B`（RAM バッファ時） | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
 | **設定 UI CPU / メモリ** | `0.000%` / `502.86 MB` WS（`992.78 MB` Priv＋`404.76 MB` VRAM 常駐） | **`0.000%` / `0 MB`**（未起動） | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
 | **常駐 Private RAM / ハンドル / スレッド** | `854.4 MB` / `2,147` / `112`（全体 `2.10 GB` / `8,428` / `297`） | `~82–87 MB` WS / **`1,333` ハンドル** | — |
 | **インストール / バイナリ容量** | `559.6 MB`（`CNext`・UI 258 DLL ロード） | **`~5.7 MB`** 単体 `.exe`（インストーラー `5.74 MiB`） | **約 98 分の 1** |
 
-<sub>\* AMD サンプル: `unknown_replay_2026.12.27-21.02.mp4`（720p H.264 / 17.95 s、最大フレーム間隔 4.1 s）。 \*\* ReplayRS 実録画: `VALORANT_2026-12-26_22-28-14.mp4`（1440p60 HEVC / 180.23 s、`>17.5 ms = 0`）。全 4 プロセス内訳は [docs/BENCHMARKS.md](docs/BENCHMARKS.md) を参照。</sub>
+<sub>\* AMD サンプル: `unknown_replay_2026.12.27-21.45.mp4`（`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB、`>17.5 ms = 0`、361 IDR）。 \*\* ReplayRS 実録画: `VALORANT_2026-12-26_22-28-14.mp4`（1440p60 HEVC / 180.23 s、`>17.5 ms = 0`）。全 4 プロセス内訳は [docs/BENCHMARKS.md](docs/BENCHMARKS.md) を参照。</sub>
 
 <details>
 <summary><strong>バージョン別の最適化推移を見る（プロトタイプ → v1.0 → v2.0.0 → v2.3.0）</strong></summary>

@@ -43,14 +43,15 @@
 | **GPU `Video Codec Engine`（1440p60 HEVC）** | `68.26%`（峰值 `69.56%`） | **`13.03%`**（活跃） / **`0.72–1.34%`**（静止 5 秒参考值） | 较 AMD **低约 5～95 倍** |
 | **GPU `3D` / `Compute` 引擎占用** | `Compute`: `1.90%`（`3D`: `0.00%`） | `3D`: **`0.52%`**（桌面活跃采样） | `v2.1.1` 完全静止采样为 `0.01%` |
 | **360 秒 / 1.35 GiB FastStart 保存耗时** | 非 FastStart（末尾 `moov` · 未测） | **`408.7 ms` (`3,375.3 MiB/s`)** | 较 `v2.1.1`（`4.2–4.7 s`）**提速约 10 倍**（单遍 MP4） |
-| **MP4 结构 / `stts` / AAC 漂移** | 末尾 `moov` · 无 `colr`/`pasp` · `stts=5`\* | **`moov@32` · `stts=1`（`10,814f`）· `0.000 ms/hr`**\*\* | 已验证 `pasp` · `colr` · `hvcC` · `esds` |
+| **MP4 结构 / `stts` / AAC 漂移** | 末尾 `moov` · 无 `colr`/`pasp` · `stts=45`（`16.602–16.667 ms`, `>17.5 ms = 0`）\* | **`moov@32` · `stts=1`（`10,814f`）· `0.000 ms/hr`**\*\* | 已验证 `pasp` · `colr` · `hvcC` · `esds` |
+| **6 分钟 1440p60 HEVC 峰值 IDR（1 秒 GOP）** | `2,174.5 KB`（平均 `957.3 KB` · 桌面 `10.4 Mbps`）\* | **`1,355 KB`（平均 `623 KB` · 游戏 `30 Mbps`）** | **峰值 `-37.7%`**（1.0 秒 VBV 平滑） |
 | **Win11 EcoQoS / 外部运行库依赖** | `Ctrl=0x0`（默认）· `VCRUNTIME140`＋80 个 Qt6＋WebEngine | **`StateMask=0x0`（已禁用）/ 零 `VCRUNTIME140`** | `+crt-static` 独立单文件运行 |
 | **空闲时 SSD 写入** | `0 ops / 0 B`（RAM 缓冲模式） | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
 | **设置 UI CPU / 内存占用** | `0.000%` / `502.86 MB` WS（`992.78 MB` Priv＋`404.76 MB` 显存常驻） | **`0.000%` / `0 MB`**（未启动） | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
 | **后台私有内存 / 句柄 / 线程** | `854.4 MB` / `2,147` / `112`（整套 `2.10 GB` / `8,428` / `297`） | `~82–87 MB` WS / **`1,333` 句柄** | — |
 | **安装体积 / 可执行文件大小** | `559.6 MB`（`CNext` 目录 · UI 加载 258 DLL） | **`~5.7 MB`** 单 `.exe`（安装包 `5.74 MiB`） | **缩小约 98 倍** |
 
-<sub>\* AMD 样本：`unknown_replay_2026.12.27-21.02.mp4`（720p H.264 / 17.95 s，最大帧间隔 4.1 s）。\*\* ReplayRS 实录：`VALORANT_2026-12-26_22-28-14.mp4`（1440p60 HEVC / 180.23 s，`>17.5 ms = 0`）。完整 4 进程明细请参阅 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。</sub>
+<sub>\* AMD 样本：`unknown_replay_2026.12.27-21.45.mp4`（`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB，`>17.5 ms = 0`，361 IDR）。\*\* ReplayRS 实录：`VALORANT_2026-12-26_22-28-14.mp4`（1440p60 HEVC / 180.23 s，`>17.5 ms = 0`）。完整 4 进程明细请参阅 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。</sub>
 
 <details>
 <summary><strong>展开各版本优化历程（原型 → v1.0 → v2.0.0 → v2.3.0）</strong></summary>

@@ -43,14 +43,15 @@
 | **GPU `Video Codec Engine` (1440p60 HEVC)** | `68.26%` (최대 `69.56%`) | **`13.03%`** (활성) / **`0.72–1.34%`** (5초 정지 참고치) | AMD 대비 **약 5~95배 절감** |
 | **GPU `3D` / `Compute` 엔진 사용률** | `Compute`: `1.90%` (`3D`: `0.00%`) | `3D`: **`0.52%`** (데스크톱 갱신 샘플) | `v2.1.1` 완전 정지 측정 시 `0.01%` |
 | **360초 / 1.35 GiB FastStart 저장 시간** | 비 FastStart (후미 `moov` · 미측정) | **`408.7 ms` (`3,375.3 MiB/s`)** | `v2.1.1` (`4.2–4.7 s`) 대비 **약 10배 고속** (단일 패스 MP4) |
-| **MP4 구조 / `stts` / AAC 드리프트** | 후미 `moov` · `colr`/`pasp` 없음 · `stts=5`\* | **`moov@32` · `stts=1` (`10,814f`) · `0.000 ms/hr`**\*\* | `pasp` · `colr` · `hvcC` · `esds` 검증 |
+| **MP4 구조 / `stts` / AAC 드리프트** | 후미 `moov` · `colr`/`pasp` 없음 · `stts=45` (`16.602–16.667 ms`, `>17.5 ms = 0`)\* | **`moov@32` · `stts=1` (`10,814f`) · `0.000 ms/hr`**\*\* | `pasp` · `colr` · `hvcC` · `esds` 검증 |
+| **6분 1440p60 HEVC 피크 IDR (1초 GOP)** | `2,174.5 KB` (평균 `957.3 KB` · 데스크톱 `10.4 Mbps`)\* | **`1,355 KB` (평균 `623 KB` · 게임 `30 Mbps`)** | **피크 `-37.7%`** (1.0초 VBV 스무딩) |
 | **Win11 EcoQoS / 외부 런타임 의존** | `Ctrl=0x0` (기본) · `VCRUNTIME140` + Qt6 80개 + WebEngine | **`StateMask=0x0` (해제) / `VCRUNTIME140` 의존 0** | `+crt-static` 단독 실행 |
 | **유휴 시 SSD 쓰기** | `0 ops / 0 B` (RAM 버퍼 모드) | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
 | **설정 UI CPU / 메모리** | `0.000%` / `502.86 MB` WS (`992.78 MB` Priv + `404.76 MB` VRAM 상주) | **`0.000%` / `0 MB`** (미실행) | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
 | **상주 Private RAM / 핸들 / 스레드** | `854.4 MB` / `2,147` / `112` (전체 `2.10 GB` / `8,428` / `297`) | `~82–87 MB` WS / **`1,333` 핸들** | — |
 | **설치 / 바이너리 크기** | `559.6 MB` (`CNext` · UI 258 DLL 로드) | **`~5.7 MB`** 단일 `.exe` (설치 파일 `5.74 MiB`) | **약 98배 소형** |
 
-<sub>\* AMD 샘플: `unknown_replay_2026.12.27-21.02.mp4` (720p H.264 / 17.95 s, 최대 프레임 간격 4.1 s). \*\* ReplayRS 실녹화: `VALORANT_2026-12-26_22-28-14.mp4` (1440p60 HEVC / 180.23 s, `>17.5 ms = 0`). 4개 프로세스 상세 내역은 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 참고.</sub>
+<sub>\* AMD 샘플: `unknown_replay_2026.12.27-21.45.mp4` (`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB, `>17.5 ms = 0`, 361 IDR). \*\* ReplayRS 실녹화: `VALORANT_2026-12-26_22-28-14.mp4` (1440p60 HEVC / 180.23 s, `>17.5 ms = 0`). 4개 프로세스 상세 내역은 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 참고.</sub>
 
 <details>
 <summary><strong>버전별 최적화 추이 보기 (프로토타입 → v1.0 → v2.0.0 → v2.3.0)</strong></summary>

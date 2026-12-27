@@ -43,14 +43,15 @@ Frames travel from capture through NV12 conversion and hardware encoding entirel
 | **GPU `Video Codec Engine` (1440p60 HEVC)** | `68.26%` avg (max `69.56%`) | **`13.03%`** (Active) / **`0.72–1.34%`** (5 s Static ref.) | **~5×–95× lower** than AMD |
 | **GPU `3D` / `Compute` Engine** | `Compute`: `1.90%` (`3D`: `0.00%`) | `3D`: **`0.52%`** (Active desktop) | `0.01%` in `v2.1.1` static measurement |
 | **360 s / 1.35 GiB FastStart Save Time** | Non-FastStart (`moov` at EOF, unmeasured) | **`408.7 ms` (`3,375.3 MiB/s`)** | **~10× faster** vs. `v2.1.1` (`4.2–4.7 s`) |
-| **MP4 Container / `stts` / AAC Drift** | `moov` at EOF · no `colr`/`pasp` · `stts=5`\* | **`moov@32` · `stts=1` (`10,814f`) · `0.000 ms/hr`**\*\* | `pasp` · `colr` · `hvcC` · `esds` verified |
+| **MP4 Container / `stts` / AAC Drift** | `moov` at EOF · no `colr`/`pasp` · `stts=45` (`16.602–16.667 ms`, `>17.5 ms = 0`)\* | **`moov@32` · `stts=1` (`10,814f`) · `0.000 ms/hr`**\*\* | `pasp` · `colr` · `hvcC` · `esds` verified |
+| **6-Min 1440p60 HEVC Peak IDR (1 s GOP)** | `2,174.5 KB` (`avg 957.3 KB`, `10.4 Mbps` desktop)\* | **`1,355 KB` (`avg 623 KB`, `30 Mbps` gameplay)** | **`-37.7%` peak spike** (1.0 s VBV smoothing) |
 | **Win11 EcoQoS / Runtime Dependency** | `Ctrl=0x0` (default) · `VCRUNTIME140` + `80` Qt6 + WebEngine | **`StateMask=0x0` (opt-out) / Zero `VCRUNTIME140`** | Static CRT (`+crt-static`) standalone binary |
 | **Idle SSD Writes** | `0 ops / 0 B` (RAM buffer mode) | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
 | **Settings UI CPU / Memory** | `0.000%` / `502.86 MB` WS (`992.78 MB` Priv + `404.76 MB` VRAM, always resident) | **`0.000%` / `0 MB`** (closed) | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
 | **Private RAM / Handles / Threads** | `854.4 MB` / `2,147` / `112` (suite `2.10 GB` / `8,428` / `297`) | `~82–87 MB` WS / **`1,333` handles** | — |
 | **Install / Binary Size** | `559.6 MB` (`CNext` dir, `258` DLLs in UI) | **`~5.7 MB`** single `.exe` (`5.74 MiB` installer) | **~98× smaller** |
 
-<sub>\* AMD sample: `unknown_replay_2026.12.27-21.02.mp4` (720p H.264 / 17.95 s, max delta 4.1 s). \*\* ReplayRS clip: `VALORANT_2026-12-26_22-28-14.mp4` (1440p60 HEVC / 180.23 s, `>17.5 ms = 0`). Full 4-process breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).</sub>
+<sub>\* AMD sample: `unknown_replay_2026.12.27-21.45.mp4` (`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB, `>17.5 ms = 0`, 361 IDR). \*\* ReplayRS clip: `VALORANT_2026-12-26_22-28-14.mp4` (1440p60 HEVC / 180.23 s, `>17.5 ms = 0`). Full 4-process breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).</sub>
 
 <details>
 <summary><strong>Expand version-by-version optimization history (Prototype → v1.0 → v2.0.0 → v2.3.0)</strong></summary>
