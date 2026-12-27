@@ -46,7 +46,7 @@ Measured with AMD Adrenalin Instant Replay re-enabled under the **exact same cap
 | **GPU `3D` / `Compute` Engine** | `Compute 0`: `1.90%` avg (max `1.91%`), `3D`: `0.00%` | `3D`: **`0.52%`** (active desktop) / **`0.01%`** (static ref.) | No compute shader overhead in ReplayRS |
 | **360 s / 1.35 GiB FastStart Save Time** | `—` (unmeasured; Non-FastStart `moov` at EOF) | **`402.3 ms` (`3,429.3 MiB/s`)** | Pure-Rust 1-pass `mp4_fast` |
 | **MP4 Container / `stts` / AAC Drift** | Non-FastStart (`ftyp→free→mdat→moov@EOF`), no `colr`/`pasp`, `stts=45` (`16.602–16.667 ms`, `>17.5 ms = 0`), video `360.015 s` / audio `359.936 s`\* | **FastStart (`moov@32`)**, `hvcC`+`esds`+`colr`+`pasp`, **`stts=1` (`10,814 × 16.667 ms`)**, **`0.000 ms/hr`** AAC drift\*\* | Read-only inspection of saved clips |
-| **6-Min 1440p60 HEVC Peak IDR Keyframe (1 s GOP)** | `2,174.5 KB` peak (`avg 957.3 KB`, `10.4 Mbps` desktop)\* | **`1,355 KB` peak (`avg 623 KB`, `30 Mbps` gameplay)** | **`-37.7%` smaller peak IDR spike** (1.0 s VBV buffer smoothing) |
+| **6-Min 1440p60 HEVC Peak IDR Keyframe (1 s GOP)** | `2,174.5 KB` peak (`avg 957.3 KB`, `10.4 Mbps` desktop)\* | **`1,355 KB` peak (`avg 623 KB`, `30 Mbps` gameplay)**† | **`-37.7%` smaller peak IDR spike** (1.0 s VBV buffer smoothing) |
 | **Win11 EcoQoS (`ProcessPowerThrottling`)** | `ControlMask=0x0 StateMask=0x0` (default OS policy) | **`ControlMask=0x5 StateMask=0x0`** (explicit opt-out) | Prevents E-core / timer throttling on hybrid CPUs |
 | **External Runtime Dependencies** | `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`, `MSVCP140.dll`, **80 Qt6 DLLs**, Chromium WebEngine (`Qt6WebEngineCore.dll`), `avcodec-62.dll` | **Zero** (`+crt-static` standalone exe) | No VC++ Redistributable required |
 | **Idle SSD Writes** | `0 ops / 0 B` (RAM buffer mode) | **`0 ops / 0 B`** | Both keep ring buffer in RAM |
@@ -55,7 +55,8 @@ Measured with AMD Adrenalin Instant Replay re-enabled under the **exact same cap
 | **Install / Binary Footprint** | `559.6 MB` (`CNext` dir; `RadeonSoftware.exe` `27.96 MB`, `AMDRSServ.exe` `2.55 MB`) | **`6.83 MB`** single `.exe` (incl. embedded RNNoise) | **~82× smaller** footprint |
 
 \* *AMD clip sample*: `unknown_replay_2026.12.27-21.45.mp4` (`2560×1440@60fps` HEVC Main, `360.015 s`, `447.37 MB`, `21,601` frames, `361` keyframes / `1.00 s` GOP, `>17.5 ms = 0`, saved directly by AMD ReLive).  
-\*\* *ReplayRS clip sample*: `VALORANT_2026-12-26_22-28-14.mp4` (`2560×1440@60fps` HEVC Main, `180.23 s`, `749.79 MB`, real-world gameplay; `>17.5 ms = 0`, AAC `stts=1` `8,443 × 21.333 ms`).
+\*\* *ReplayRS clip sample*: `VALORANT_2026-12-26_22-28-14.mp4` (`2560×1440@60fps` HEVC Main, `180.23 s` / 3-min real-world gameplay — MP4 container & `stts` inspection; `749.79 MB`, `>17.5 ms = 0`, AAC `stts=1` `8,443 × 21.333 ms`).  
+† *ReplayRS 6-min Peak IDR sample*: live `Muse Dash` gameplay capture from Section 3C (`2560×1440@60fps` HEVC `30 Mbps` / `360 s` / `21,640` frames / `1 s` GOP, `v2.1.1`, `1.0 s` VBV smoothing).
 
 #### Breakdown of Resident AMD Adrenalin Processes (`2026-12-27`, 31.40 s)
 
@@ -146,7 +147,7 @@ Measured on the same `2560×1440 @ 60 fps` HEVC `30 Mbps` / RX 9070 XT testbed (
 
 ### F. `v2.3.0` → `v2.4.1` Crash-Resilience, Slab Pool, Process Loopback, 3-Track MP4, Mono-Fast RNNoise & GPU Discord Auto-Compression
 
-Measured on the same `2560×1440 @ 60 fps` HEVC `30 Mbps` / RX 9070 XT / Win11 Build 26300 testbed (`84/84` workspace unit + headless CPU-MFT CI E2E tests on x64 & x86, `13/13` live release E2E tests, live `v2.4.1` daemon verification, and PE import audit):
+Measured on the same `2560×1440 @ 60 fps` HEVC `30 Mbps` / RX 9070 XT / Win11 Build 26300 testbed (`96/96` workspace unit + headless CPU-MFT CI E2E tests on x64 & x86, `13/13` live release E2E tests, live `v2.4.1` daemon verification, and PE import audit):
 
 | Metric | `v2.3.0` | `v2.4.1` | Notes |
 | --- | :---: | :---: | --- |

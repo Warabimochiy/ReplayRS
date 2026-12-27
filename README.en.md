@@ -44,14 +44,14 @@ Frames travel from capture through NV12 conversion and hardware encoding entirel
 | **GPU `3D` / `Compute` Engine** | `Compute`: `1.90%` (`3D`: `0.00%`) | `3D`: **`0.52%`** (Active desktop) | `0.01%` in `v2.1.1` static measurement |
 | **360 s / 1.35 GiB FastStart Save Time** | Non-FastStart (`moov` at EOF, unmeasured) | **`402.3 ms` (`3,429.3 MiB/s`)** | **~10× faster** vs. `v2.1.1` (`4.2–4.7 s`) |
 | **MP4 Container / `stts` / AAC Drift** | `moov` at EOF · no `colr`/`pasp` · `stts=45` (`16.602–16.667 ms`, `>17.5 ms = 0`)\* | **`moov@32` · `stts=1` (`10,814f`) · `0.000 ms/hr`**\*\* | `pasp` · `colr` · `hvcC` · `esds` verified |
-| **6-Min 1440p60 HEVC Peak IDR (1 s GOP)** | `2,174.5 KB` (`avg 957.3 KB`, `10.4 Mbps` desktop)\* | **`1,355 KB` (`avg 623 KB`, `30 Mbps` gameplay)** | **`-37.7%` peak spike** (1.0 s VBV smoothing) |
+| **6-Min 1440p60 HEVC Peak IDR (1 s GOP)** | `2,174.5 KB` (`avg 957.3 KB`, `10.4 Mbps` desktop)\* | **`1,355 KB` (`avg 623 KB`, `30 Mbps` gameplay)**† | **`-37.7%` peak spike** (1.0 s VBV smoothing) |
 | **Win11 EcoQoS / Runtime Dependency** | `Ctrl=0x0` (default) · `VCRUNTIME140` + `80` Qt6 + WebEngine | **`StateMask=0x0` (opt-out) / Zero `VCRUNTIME140`** | Static CRT (`+crt-static`) standalone binary |
 | **Idle SSD Writes** | `0 ops / 0 B` (RAM buffer mode) | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
 | **Settings UI CPU / Memory** | `0.000%` / `502.86 MB` WS (`992.78 MB` Priv + `404.76 MB` VRAM, always resident) | **`0.000%` / `0 MB`** (closed) | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
 | **Private RAM / Handles / Threads** | `854.4 MB` / `2,147` / `112` (suite `2.10 GB` / `8,428` / `297`) | `~82–87 MB` WS / **`1,333` handles** | — |
 | **Install / Binary Size** | `559.6 MB` (`CNext` dir, `258` DLLs in UI) | **`6.8 MB`** single `.exe` (incl. embedded RNNoise) | **~82× smaller** |
 
-<sub>\* AMD sample: `unknown_replay_2026.12.27-21.45.mp4` (`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB, `>17.5 ms = 0`, 361 IDR). \*\* ReplayRS clip: `VALORANT_2026-12-26_22-28-14.mp4` (1440p60 HEVC / 180.23 s, `>17.5 ms = 0`). Full 4-process breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).</sub>
+<sub>\* AMD sample: `unknown_replay_2026.12.27-21.45.mp4` (`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB, `>17.5 ms = 0`, 361 IDR). \*\* ReplayRS 3-min clip (MP4 container & `stts` inspection): `VALORANT_2026-12-26_22-28-14.mp4` (1440p60 HEVC / 180.23 s, `>17.5 ms = 0`). † ReplayRS 6-min clip (Peak IDR measurement): live `Muse Dash` gameplay (`2560×1440@60fps` HEVC `30 Mbps` / `360 s` / `21,640` frames / `1 s` GOP, `v2.1.1`, `1.0 s` VBV smoothing). Full 4-process breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).</sub>
 
 <details>
 <summary><strong>Expand version-by-version optimization history (Prototype → v1.0 → v2.0.0 → v2.4.1)</strong></summary>
@@ -61,7 +61,7 @@ Frames travel from capture through NV12 conversion and hardware encoding entirel
 | Capture Daemon CPU (Spin-loop → `v1.0` → `v2.4.1`) | `~20%` (1C) → `7.20%` (`0.45%` total) | **`3.42%`** (`0.214%` total) | **`-52.4%` vs. `v1.0`** |
 | Idle Disk Writes (`v1.0` initial → `v2.4.1`) | `5 ops / 5 s` (status file writes) | **`0 ops / 0 B`** | **Zero idle SSD writes** |
 | Dedicated VRAM (`v2.2.0` → `v2.4.1`) | `127.88 MB` (NV12 12–16 / WGC 3) | **`93.89 MB`** (NV12 6–8 / WGC 2) | **`-33.99 MB` (`-26.6%`)** |
-| 1440p60 HEVC Active / Static VCN | `38.0–38.9%` (constant) | **Active `13.03%` / Static `0.00–1.34%`** | **`-66%` to `-100%`** |
+| 1440p60 HEVC Active / Static VCN | `38.0–38.9%` (constant) | **Active `13.03%` / 5 s Static `0.72–1.34%`** | **`-66%` to `-98%`** |
 | 360 s / 1.35 GiB FastStart Save | `4.2–4.7 s` (`IMFSinkWriter` + 2-pass rewrite) | **`402.3 ms` (`3,429.3 MiB/s`)** (1-pass `mp4_fast`) | **~10× faster (instant save)** |
 | MP4 `stts` Entries / AAC PTS Drift | `20,951` entries / `5.625 ms/hr` | **`1` entry (`16.667 ms`) / `0.000 ms/hr`** | **Exact rational PTS + SPSC audio** |
 | Settings UI Idle CPU / Working Set | `~9.3%` (1C) / JA `144.3 MB` · ZH `212.7 MB` | **`0.000%`** / **JA `88.7–98.0 MB`** · **ZH `91.1 MB`** | **Zero idle repaints / `-32%` to `-57%`** |
