@@ -754,6 +754,18 @@ impl ReplayEngine {
         self.audio_shared.request_redetect();
     }
 
+    /// Record a timeline chapter bookmark at the current encoded video PTS (both in RAM ring
+    /// buffer and forwarded to any active Hybrid MP4 live recording).
+    pub fn add_bookmark(&self, label: String) -> Option<crate::ring_buffer::BookmarkEvent> {
+        if self.is_paused() {
+            return None;
+        }
+        self.ring
+            .lock()
+            .ok()
+            .map(|mut rb| rb.push_bookmark(label, 0))
+    }
+
     pub fn stats(&self) -> BufferStats {
         self.ring
             .lock()

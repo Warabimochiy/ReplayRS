@@ -1021,6 +1021,7 @@ mod tests {
             video,
             audio_track1: a1,
             audio_track2: Vec::new(),
+            bookmarks: Vec::new(),
         };
         write_snapshot_mp4_single_pass(&snap, &src).expect("write src");
 
@@ -1193,6 +1194,25 @@ mod tests {
             inspect_mp4_summary(&bad).is_err(),
             "Corrupt 64-bit top-level box with size64 < 16 must be rejected cleanly"
         );
+
+        // Deterministic fuzz-style malformed inputs must never panic
+        let cases: &[&[u8]] = &[
+            &[],
+            &[0, 0, 0, 0],
+            &[0xFF, 0xFF, 0xFF, 0xFF, b'm', b'o', b'o', b'v'],
+            &[0, 0, 0, 8, b'm', b'o', b'o', b'v'],
+            &[0, 0, 0, 16, b'm', b'o', b'o', b'v', 0, 0, 0, 8, b't', b'r', b'a', b'k'],
+            &[0, 0, 0, 20, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0, 0, 0, 0, 0, 0, 0, 0],
+        ];
+        for (idx, payload) in cases.iter().enumerate() {
+            let p = dir.join(format!("fuzz_{}.mp4", idx));
+            std::fs::write(&p, payload).unwrap();
+            assert!(
+                inspect_mp4_summary(&p).is_err(),
+                "Malformed case {} must return Err cleanly",
+                idx
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

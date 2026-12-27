@@ -29,40 +29,40 @@
 Frames travel from capture through NV12 conversion and hardware encoding entirely inside GPU memory (VRAM), storing only encoded bitstreams in a chunked slab (`Arc<SlabChunk>`) RAM ring buffer. Because the settings UI runs in an isolated child process, the background daemon runs at **0.214% total CPU** when the UI is closed—**~16× lighter** than AMD Adrenalin's conventional `AMDRSServ` background replay service on the same PC.
 
 <div align="center">
-  <img src="assets/benchmark_en.svg" alt="ReplayRS v2.3.0 vs AMDRSServ Performance Benchmark Chart" width="100%" />
+  <img src="assets/benchmark_en.svg" alt="ReplayRS v2.4.0 vs AMDRSServ Performance Benchmark Chart" width="100%" />
 </div>
 
 > **Testbed (same host)**: Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / Dual DisplayPort (`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` Portrait)  
 > **Identical Capture Profile**: `2560×1440@60fps`, HEVC `30 Mbps`, `360 s` RAM buffer, `192 kbps` audio (AMD `HKCU:\Software\AMD\DVR` sampled live for 31.40 s on `2026-12-27`; ReplayRS 10 s sample + saved clip analysis)
 
-| Metric | Conventional (`AMDRSServ` / Adrenalin) | `ReplayRS v2.3.0` (UI Closed) | `ReplayRS v2.3.0` (UI Visible-Silent) |
+| Metric | Conventional (`AMDRSServ` / Adrenalin) | `ReplayRS v2.4.0` (UI Closed) | `ReplayRS v2.4.0` (UI Visible-Silent) |
 | --- | :---: | :---: | :---: |
 | **Daemon CPU (1-Core Equiv.)** | `37.76–55.6%` (`38.71%` w/ `AMDRSSrcExt`) | **`3.42%`** (~11×–16× lighter) | `5.43%` |
 | **Daemon CPU (Total 16T)** | `2.36–3.5%` | **`0.214%`** | `0.339%` |
 | **Dedicated VRAM (1440p60 HEVC)** | `1,855.09 MB` (full suite **`2,365.32 MB`**) | **`93.89 MB`** (**~20×–25× less**) | Software D2D HUD leak: **`0.00 MB`** |
 | **GPU `Video Codec Engine` (1440p60 HEVC)** | `68.26%` avg (max `69.56%`) | **`13.03%`** (Active) / **`0.72–1.34%`** (5 s Static ref.) | **~5×–95× lower** than AMD |
 | **GPU `3D` / `Compute` Engine** | `Compute`: `1.90%` (`3D`: `0.00%`) | `3D`: **`0.52%`** (Active desktop) | `0.01%` in `v2.1.1` static measurement |
-| **360 s / 1.35 GiB FastStart Save Time** | Non-FastStart (`moov` at EOF, unmeasured) | **`408.7 ms` (`3,375.3 MiB/s`)** | **~10× faster** vs. `v2.1.1` (`4.2–4.7 s`) |
+| **360 s / 1.35 GiB FastStart Save Time** | Non-FastStart (`moov` at EOF, unmeasured) | **`402.3 ms` (`3,429.3 MiB/s`)** | **~10× faster** vs. `v2.1.1` (`4.2–4.7 s`) |
 | **MP4 Container / `stts` / AAC Drift** | `moov` at EOF · no `colr`/`pasp` · `stts=45` (`16.602–16.667 ms`, `>17.5 ms = 0`)\* | **`moov@32` · `stts=1` (`10,814f`) · `0.000 ms/hr`**\*\* | `pasp` · `colr` · `hvcC` · `esds` verified |
 | **6-Min 1440p60 HEVC Peak IDR (1 s GOP)** | `2,174.5 KB` (`avg 957.3 KB`, `10.4 Mbps` desktop)\* | **`1,355 KB` (`avg 623 KB`, `30 Mbps` gameplay)** | **`-37.7%` peak spike** (1.0 s VBV smoothing) |
 | **Win11 EcoQoS / Runtime Dependency** | `Ctrl=0x0` (default) · `VCRUNTIME140` + `80` Qt6 + WebEngine | **`StateMask=0x0` (opt-out) / Zero `VCRUNTIME140`** | Static CRT (`+crt-static`) standalone binary |
 | **Idle SSD Writes** | `0 ops / 0 B` (RAM buffer mode) | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
 | **Settings UI CPU / Memory** | `0.000%` / `502.86 MB` WS (`992.78 MB` Priv + `404.76 MB` VRAM, always resident) | **`0.000%` / `0 MB`** (closed) | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
 | **Private RAM / Handles / Threads** | `854.4 MB` / `2,147` / `112` (suite `2.10 GB` / `8,428` / `297`) | `~82–87 MB` WS / **`1,333` handles** | — |
-| **Install / Binary Size** | `559.6 MB` (`CNext` dir, `258` DLLs in UI) | **`~5.7 MB`** single `.exe` (`5.74 MiB` installer) | **~98× smaller** |
+| **Install / Binary Size** | `559.6 MB` (`CNext` dir, `258` DLLs in UI) | **`~5.6 MB`** single `.exe` (`5.74 MiB` installer) | **~99× smaller** |
 
 <sub>\* AMD sample: `unknown_replay_2026.12.27-21.45.mp4` (`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB, `>17.5 ms = 0`, 361 IDR). \*\* ReplayRS clip: `VALORANT_2026-12-26_22-28-14.mp4` (1440p60 HEVC / 180.23 s, `>17.5 ms = 0`). Full 4-process breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).</sub>
 
 <details>
-<summary><strong>Expand version-by-version optimization history (Prototype → v1.0 → v2.0.0 → v2.3.0)</strong></summary>
+<summary><strong>Expand version-by-version optimization history (Prototype → v1.0 → v2.0.0 → v2.4.0)</strong></summary>
 
-| Metric | Previous / Baseline | `ReplayRS v2.3.0` | Improvement |
+| Metric | Previous / Baseline | `ReplayRS v2.4.0` | Improvement |
 | --- | :---: | :---: | :---: |
-| Capture Daemon CPU (Spin-loop → `v1.0` → `v2.3.0`) | `~20%` (1C) → `7.20%` (`0.45%` total) | **`3.42%`** (`0.214%` total) | **`-52.4%` vs. `v1.0`** |
-| Idle Disk Writes (`v1.0` initial → `v2.3.0`) | `5 ops / 5 s` (status file writes) | **`0 ops / 0 B`** | **Zero idle SSD writes** |
-| Dedicated VRAM (`v2.2.0` → `v2.3.0`) | `127.88 MB` (NV12 12–16 / WGC 3) | **`93.89 MB`** (NV12 6–8 / WGC 2) | **`-33.99 MB` (`-26.6%`)** |
-| 1440p60 HEVC Active / Static VCN | `38.0–38.9%` (constant) | **Active `13.03%` / Static `0.72–1.34%`** | **`-66%` to `-97%`** |
-| 360 s / 1.35 GiB FastStart Save | `4.2–4.7 s` (`IMFSinkWriter` + 2-pass rewrite) | **`408.7 ms` (`3,375.3 MiB/s`)** (1-pass `mp4_fast`) | **~10× faster (instant save)** |
+| Capture Daemon CPU (Spin-loop → `v1.0` → `v2.4.0`) | `~20%` (1C) → `7.20%` (`0.45%` total) | **`3.42%`** (`0.214%` total) | **`-52.4%` vs. `v1.0`** |
+| Idle Disk Writes (`v1.0` initial → `v2.4.0`) | `5 ops / 5 s` (status file writes) | **`0 ops / 0 B`** | **Zero idle SSD writes** |
+| Dedicated VRAM (`v2.2.0` → `v2.4.0`) | `127.88 MB` (NV12 12–16 / WGC 3) | **`93.89 MB`** (NV12 6–8 / WGC 2) | **`-33.99 MB` (`-26.6%`)** |
+| 1440p60 HEVC Active / Static VCN | `38.0–38.9%` (constant) | **Active `13.03%` / Static `0.00–1.34%`** | **`-66%` to `-100%`** |
+| 360 s / 1.35 GiB FastStart Save | `4.2–4.7 s` (`IMFSinkWriter` + 2-pass rewrite) | **`402.3 ms` (`3,429.3 MiB/s`)** (1-pass `mp4_fast`) | **~10× faster (instant save)** |
 | MP4 `stts` Entries / AAC PTS Drift | `20,951` entries / `5.625 ms/hr` | **`1` entry (`16.667 ms`) / `0.000 ms/hr`** | **Exact rational PTS + SPSC audio** |
 | Settings UI Idle CPU / Working Set | `~9.3%` (1C) / JA `144.3 MB` · ZH `212.7 MB` | **`0.000%`** / **JA `88.7–98.0 MB`** · **ZH `91.1 MB`** | **Zero idle repaints / `-32%` to `-57%`** |
 | Audio Clock-Drift & Win11 Scheduling | Mutex queue / default EcoQoS | **Lock-free SPSC + min-depth PLL / `StateMask=0`** | **Zero-lock audio & no E-core throttle** |
@@ -97,8 +97,8 @@ Extract a Portable ZIP from [GitHub Releases](https://github.com/Warabimochiy/Re
 | --- | --- |
 | **Capture** | Full Monitor (`DXGI` instant cursor retry + automatic `WGC` fallback on hybrid GPUs) · Per-Window (**Minimized exclusive-fullscreen `[Min]` & Virtual Desktop discovery for PUBG etc.** / deferred WGC attach & auto re-attach) · Multi-monitor mixed-DPI interactive Region crop · Hardware HDR→SDR tone mapping · `15–120 fps` |
 | **Encoding & Buffer** | **AV1 / HEVC / H.264** · Multi-vendor HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · **EcoQoS opt-out (`StateMask=0`) + MMCSS (`Capture`/`Pro Audio`) + opt-in `+1` GPU priority** · Compact NV12 pool (`6–8`, queue `3–5`) & WGC `2` buffers (`93.89 MB` VRAM) · `ICodecAPI::IsModifiable` hygiene / `Speed`·`Balanced` / optional `DPB=1` · **Smart Idle VFR (`Trim()`)** · Exact rational `60.000 fps` · `5–600 s` RAM buffer |
-| **Audio** | Event-driven **WASAPI** (system loopback + mic) · **Lock-free SPSC ring (`32,768` samples) + 22 ms offset-compensated min-queue-depth EMA drift PLL + exact rational AAC PTS (`0.000 ms/hr` drift)** · `DATA_DISCONTINUITY` tracking · Auto default-device switching (`IMMNotificationClient`) · Built-in BT HFP & 5.1/7.1 resampler/downmixer · ISO-standard 1/2-track AAC-LC (`System Audio` / `Microphone`) |
-| **Saving & Live Rec** | **Pure-Rust 1-Pass FastStart MP4** (`1.35 GiB` in **`408.7 ms`**) · **Crash-Resilient Pure-Rust Hybrid MP4 Live Rec** (1 s GOP fragment flush + ms-level zero-copy Soft-Remux + in-place Repair UI) · **Chunked Slab Ring Buffer (`Arc<SlabChunk>`, >99% fewer allocs)** · **Secondary Quick Save hotkey (e.g. last 30 s, 0 extra RAM)** · **Lossless 1 s GOP trim & `CF_HDROP` clipboard copy (`Ctrl+V` into Discord)** · Sleep/Lock/Battery auto-pause & 5 s MFT hang watchdog |
+| **Audio** | Event-driven **WASAPI** (system loopback + mic) · **Lock-free SPSC ring (`32,768` samples) + 22 ms offset-compensated min-queue-depth EMA drift PLL + exact rational AAC PTS (`0.000 ms/hr` drift)** · **Pure-Rust Mic DSP (80 Hz HPF + 150 ms hold Noise Gate + Compressor / Limiter)** · `DATA_DISCONTINUITY` tracking · Auto default-device switching (`IMMNotificationClient`) · Built-in BT HFP & 5.1/7.1 resampler/downmixer · ISO-standard 1/2-track AAC-LC (`System Audio` / `Microphone`) |
+| **Saving & Live Rec** | **Pure-Rust 1-Pass FastStart MP4** (`1.35 GiB` in **`402.3 ms`**) · **Crash-Resilient Pure-Rust Hybrid MP4 Live Rec** (1 s GOP fragment flush + ms-level zero-copy Soft-Remux + in-place Repair UI) · **Chunked Slab Ring Buffer (`Arc<SlabChunk>`, >99% fewer allocs)** · **Secondary Quick Save hotkey (e.g. last 30 s, 0 extra RAM) & Timeline Bookmarks (QuickTime MP4 chapter markers)** · **Lossless 1 s GOP trim, 1-click Discord 10/20 MiB auto-compression & `CF_HDROP` clipboard copy (`Ctrl+V` into Discord)** · Sleep/Lock/Battery/Privacy auto-pause & 5 s MFT hang watchdog |
 | **UI, HUD, Tray & Updates** | 7-page Apple HIG × Fluent 2 × Linear dark UI (`Ctrl+K` multilingual search & live non-disruptive config reload) · **Built-in version display & WinHTTP + SHA-256 auto-updater** · **Software Direct2D** Acrylic HUD toast & `● REC` pill (`0.00 MB` VRAM leak · `WDA_EXCLUDEFROMCAPTURE` default ON) · Self-healing 3-state tray · Synthesized "Velvet Double Tap" chime |
 | **i18n & Migration** | **4-language runtime hot-reload** (`Auto` / `JA` / `EN` / `ZH-CN` / `KO`) · Portable mode · Transparent legacy `AmdReplayRS` config & autostart migration |
 
@@ -137,7 +137,7 @@ flowchart TB
     ENC["Async HW MFT Encoder · EcoQoS Off + MMCSS<br/>(AMD / NVIDIA / Intel / DX12 · SW Fallback)"]
     AUDIO["WASAPI Loopback & Mic · Lock-Free SPSC<br/>(2048f AAC-LC · Min-Depth PLL · Rational PTS)"]
     RING["Chunked Slab RAM Ring (Arc&lt;SlabChunk&gt;)<br/>0 ops / 0 B Idle SSD Writes"]
-    MUX["1-Pass FastStart MP4 &amp; Crash-Resilient Hybrid MP4<br/>(408.7 ms / 1.35 GiB · Zero-Copy Soft-Remux)"]
+    MUX["1-Pass FastStart MP4 &amp; Crash-Resilient Hybrid MP4<br/>(402.3 ms / 1.35 GiB · Chapters · Soft-Remux)"]
     CAP -->|"VRAM Zero-Copy"| VP -->|"SlotLease / IMFTrackedSample"| ENC
     ENC --> RING
     AUDIO --> RING
@@ -159,7 +159,7 @@ All icons are generated procedurally in Rust via a supersampled SDF squircle ren
 | <img src="assets/app_preview_256.png" alt="Active Icon" width="68" /> | <img src="assets/icon_rec_preview_128.png" alt="Live Recording Icon" width="68" /> | <img src="assets/icon_pause_preview_128.png" alt="Paused Icon" width="68" /> |
 | Obsidian + Ruby Core | Glowing Ruby Rim + Core | Muted Graphite + Pause Bars |
 
-For full color tokens, synchronization invariants, and all 26 module specs (+ `crates/replayrs-core`), see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+For full color tokens, synchronization invariants, and all 27 module specs (+ `crates/replayrs-core`), see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -174,7 +174,7 @@ We explicitly distinguish **live-verified hardware** from **implemented but not 
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ Verified Live | Tested on Windows 11 Pro 26H2 (Build 26300) |
 | **OS** | Windows 10 (1809–22H2) | 🧪 Implemented / Unverified on HW | Build checks & API fallbacks implemented; physical Win10 host untested |
-| **Arch** | x64 (`x86_64`) & x86 (`i686`) | ✅ Verified Live | CI (zero `VCRUNTIME140` gate + Linux Miri core check) + 69/69 workspace unit tests (`65` root + `4` `replayrs-core`) on both targets; x64 live HW + `ffmpeg` E2E verified |
+| **Arch** | x64 (`x86_64`) & x86 (`i686`) | ✅ Verified Live | CI (zero `VCRUNTIME140` gate + Linux Miri core check) + 78/78 workspace unit tests (`71` root + `7` `replayrs-core`) on both targets; x64 live HW + `ffmpeg` 12/12 E2E verified (incl. Hybrid repair, lossless trim, Discord 10 MiB compress & MP4 chapters) |
 | **Arch** | ARM64 (`aarch64`) | ⚠️ Unverified | Runs under Win11 x64 emulation; native ARM64 build untested |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ Verified Live | Verified H.264 / HEVC / AV1 HW capture on Radeon RX 9070 XT (`93.89 MB` VRAM) |
 | **GPU** | NVIDIA (NVENC) | ✅ Tester Verified | Tester verification completed on NVIDIA GeForce RTX 5070 Ti |
@@ -200,7 +200,7 @@ Prerequisites: **Rust (stable, edition 2021)** + **Visual Studio Build Tools (Wi
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# Run 69 hardware-independent workspace unit tests (65 root + 4 replayrs-core) / 11 live E2E tests (10 HW + 1 WinHTTP)
+# Run 78 hardware-independent workspace unit tests (71 root + 7 replayrs-core) / 12 live E2E tests (11 HW + 1 WinHTTP)
 cargo test --workspace
 cargo test -- --ignored --test-threads=1
 

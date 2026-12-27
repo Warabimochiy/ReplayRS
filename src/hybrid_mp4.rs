@@ -19,12 +19,13 @@
 use crate::audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use crate::config::VideoCodec;
 use crate::mp4_fast::{
-    build_colr_bt709, build_dinf, build_edts_delay, build_esds, build_hdlr, build_mdhd, build_mvhd,
-    build_pasp_1_1, build_stss, build_stsz, build_stts, build_tkhd, build_video_config_box,
-    extract_audio_specific_config, for_each_av1_obu_range, is_stripped_nal, make_box,
-    make_full_box, pts_100ns_to_48k, pts_100ns_to_90k, MOVIE_TIMESCALE,
+    build_chapter_trak, build_colr_bt709, build_dinf, build_edts_delay, build_esds, build_hdlr,
+    build_mdhd, build_mvhd, build_pasp_1_1, build_stss, build_stsz, build_stts, build_tkhd,
+    build_tref_chap, build_video_config_box, extract_audio_specific_config,
+    for_each_av1_obu_range, is_stripped_nal, make_box, make_full_box, prepare_chapters,
+    pts_100ns_to_48k, pts_100ns_to_90k, PreparedChapters, MOVIE_TIMESCALE,
 };
-use crate::ring_buffer::{EncodedAudioPacket, EncodedVideoPacket, StreamMeta};
+use crate::ring_buffer::{BookmarkEvent, EncodedAudioPacket, EncodedVideoPacket, StreamMeta};
 use crate::video_enc::for_each_annex_b_nalu_range;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -127,6 +128,7 @@ pub struct HybridMp4Writer {
     v_index: TrackProgressiveIndex,
     a1_index: TrackProgressiveIndex,
     a2_index: TrackProgressiveIndex,
+    bookmarks: Vec<BookmarkEvent>,
     nominal_v_delta_90k: u32,
     exact_fps: bool,
     finalized: bool,
@@ -211,6 +213,7 @@ impl HybridMp4Writer {
             v_index: TrackProgressiveIndex::default(),
             a1_index: TrackProgressiveIndex::default(),
             a2_index: TrackProgressiveIndex::default(),
+            bookmarks: Vec::new(),
             nominal_v_delta_90k,
             exact_fps,
             finalized: false,
@@ -351,6 +354,16 @@ impl HybridMp4Writer {
             });
         }
         Ok(())
+    }
+
+    /// Record a timeline chapter bookmark (relative PTS in 100ns ticks from recording start).
+    pub fn push_bookmark(&mut self, rel_pts_100ns: i64, label: String) {
+        if self.bookmarks.len() < 512 {
+            self.bookmarks.push(BookmarkEvent {
+                pts_100ns: rel_pts_100ns.max(0),
+                label,
+            });
+        }
     }
 
     /// Flush all pending video & audio samples in the current GOP as a self-contained `moof`+`mdat`.
@@ -525,6 +538,24 @@ impl HybridMp4Writer {
             return Err("No video frames recorded".to_string());
         }
 
+        let v_dur_90k = self.v_index.total_duration;
+        let a1_dur_90k = ((self.a1_index.total_duration as u128 * MOVIE_TIMESCALE as u128
+            + (AUDIO_SAMPLE_RATE as u128 - 1))
+            / AUDIO_SAMPLE_RATE as u128) as u64;
+        let a2_dur_90k = ((self.a2_index.total_duration as u128 * MOVIE_TIMESCALE as u128
+            + (AUDIO_SAMPLE_RATE as u128 - 1))
+            / AUDIO_SAMPLE_RATE as u128) as u64;
+        let movie_dur_90k = v_dur_90k.max(a1_dur_90k).max(a2_dur_90k).max(1);
+
+        let chapters = prepare_chapters(&self.bookmarks, movie_dur_90k);
+        let chapter_abs_offset = self.current_pos;
+        if let Some(ref ch) = chapters {
+            self.writer
+                .write_all(&ch.mdat_bytes)
+                .map_err(|e| format!("write chapters payload: {}", e))?;
+            self.current_pos = self.current_pos.saturating_add(ch.mdat_bytes.len() as u64);
+        }
+
         let final_moov_offset = self.current_pos;
         let final_moov = build_progressive_moov(
             self.meta.width.max(2),
@@ -534,6 +565,7 @@ impl HybridMp4Writer {
             self.audio_stsd.as_deref(),
             &self.a1_index,
             &self.a2_index,
+            chapters.as_ref().map(|c| (c, chapter_abs_offset)),
         );
 
         self.writer
@@ -1061,6 +1093,7 @@ fn build_co64_abs(chunks: &[TrackChunkAbs]) -> Vec<u8> {
     make_full_box(b"co64", 0, 0, &b)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_progressive_moov(
     width: u32,
     height: u32,
@@ -1069,6 +1102,7 @@ fn build_progressive_moov(
     audio_stsd: Option<&[u8]>,
     a1_index: &TrackProgressiveIndex,
     a2_index: &TrackProgressiveIndex,
+    chapters: Option<(&PreparedChapters, u64)>,
 ) -> Vec<u8> {
     let has_a1 = a1_index.total_samples > 0 && audio_stsd.is_some();
     let has_a2 = a2_index.total_samples > 0 && audio_stsd.is_some();
@@ -1120,7 +1154,7 @@ fn build_progressive_moov(
         idxs.push(a2_index);
     }
 
-    build_progressive_moov_from_refs(&templates, &idxs)
+    build_progressive_moov_from_refs(&templates, &idxs, chapters)
 }
 
 fn build_progressive_moov_from_templates(
@@ -1128,12 +1162,13 @@ fn build_progressive_moov_from_templates(
     indices: &[TrackProgressiveIndex],
 ) -> Vec<u8> {
     let refs: Vec<&TrackProgressiveIndex> = indices.iter().collect();
-    build_progressive_moov_from_refs(templates, &refs)
+    build_progressive_moov_from_refs(templates, &refs, None)
 }
 
 fn build_progressive_moov_from_refs(
     templates: &[InitTrackTemplate],
     indices: &[&TrackProgressiveIndex],
+    chapters: Option<(&PreparedChapters, u64)>,
 ) -> Vec<u8> {
     let base_v_100ns = templates
         .iter()
@@ -1162,6 +1197,14 @@ fn build_progressive_moov_from_refs(
         max_movie_dur_90k = max_movie_dur_90k.max(start_off_90k.saturating_add(media_90k));
     }
 
+    let chap_tid = if chapters.is_some() {
+        let id = next_tid;
+        next_tid += 1;
+        Some(id)
+    } else {
+        None
+    };
+
     let mut body = Vec::new();
     body.extend_from_slice(&build_mvhd(max_movie_dur_90k, next_tid));
 
@@ -1170,6 +1213,7 @@ fn build_progressive_moov_from_refs(
             continue;
         }
         let is_audio = &t.handler_type == b"soun";
+        let is_video = &t.handler_type == b"vide";
         let ts = t.timescale.max(1) as u128;
         let media_90k =
             ((idx.total_duration as u128 * MOVIE_TIMESCALE as u128 + (ts - 1)) / ts) as u64;
@@ -1217,11 +1261,20 @@ fn build_progressive_moov_from_refs(
             t.tkhd_flags,
             t.alternate_group,
         ));
+        if is_video {
+            if let Some(ctid) = chap_tid {
+                trak.extend_from_slice(&build_tref_chap(ctid));
+            }
+        }
         if start_off_90k > 0 {
             trak.extend_from_slice(&build_edts_delay(start_off_90k, media_90k));
         }
         trak.extend_from_slice(&make_box(b"mdia", &mdia));
         body.extend_from_slice(&make_box(b"trak", &trak));
+    }
+
+    if let (Some(ctid), Some((ch, ch_off))) = (chap_tid, chapters) {
+        body.extend_from_slice(&build_chapter_trak(ctid, ch, ch_off, true));
     }
 
     make_box(b"moov", &body)
@@ -1963,6 +2016,53 @@ mod tests {
             rep.duration_sec
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_mp4_embeds_quicktime_chapters_in_soft_remux() {
+        let dir = std::env::temp_dir().join("replayrs_hybrid_chapters");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("live_chapters.mp4");
+
+        let meta = sample_meta(0);
+        let kf = EncodedVideoPacket {
+            data: PacketBytes::from([0, 0, 0, 1, 0x65, 0x88, 0x84, 0x11, 0x22].as_slice()),
+            pts_100ns: 0,
+            duration_100ns: 166_667,
+            is_keyframe: true,
+        };
+        let pf = EncodedVideoPacket {
+            data: PacketBytes::from([0, 0, 0, 1, 0x41, 0x9A, 0x33, 0x44].as_slice()),
+            pts_100ns: 0,
+            duration_100ns: 166_667,
+            is_keyframe: false,
+        };
+
+        let mut writer = HybridMp4Writer::create(&out, meta, &kf).expect("create");
+        for f in 0..120i64 {
+            let pts = ((f as u128 * 10_000_000) / 60) as i64;
+            writer
+                .push_video(if f % 60 == 0 { &kf } else { &pf }, pts)
+                .unwrap();
+        }
+        writer.push_bookmark(5_000_000, "Boss Phase 2".to_string());
+        writer.push_bookmark(15_000_000, "GG! 勝利".to_string());
+        let dur = writer.finalize().expect("finalize");
+        assert!((dur - 2.0).abs() < 0.05);
+
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(bytes.windows(4).any(|w| w == b"tref"));
+        assert!(bytes.windows(4).any(|w| w == b"chap"));
+        assert!(bytes.windows(4).any(|w| w == b"gmhd"));
+        assert!(bytes.windows(b"Boss Phase 2".len()).any(|w| w == b"Boss Phase 2"));
+        assert!(bytes
+            .windows("GG! 勝利".as_bytes().len())
+            .any(|w| w == "GG! 勝利".as_bytes()));
+
+        let sum = crate::mp4_trim::inspect_mp4_summary(&out).expect("inspect hybrid chapters");
+        assert_eq!(sum.video_frames, 120);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

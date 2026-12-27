@@ -29,40 +29,40 @@
 从画面采集、NV12 转换到硬件编码均在 GPU 显存（VRAM）内以零拷贝方式全程完成，仅将编码后的码流保存在分块 Slab（`Arc<SlabChunk>`）内存环形缓冲区中。设置 UI 运行在完全隔离的独立子进程内，关闭 UI 后后台守护进程的总 CPU 占用仅为 **0.214%**（在相同 PC 上较 AMD Adrenalin 的 `AMDRSServ` **轻量约 16 倍**）。
 
 <div align="center">
-  <img src="assets/benchmark_zh_cn.svg" alt="ReplayRS v2.3.0 与 AMDRSServ 性能基准对比图" width="100%" />
+  <img src="assets/benchmark_zh_cn.svg" alt="ReplayRS v2.4.0 与 AMDRSServ 性能基准对比图" width="100%" />
 </div>
 
 > **测试环境（同一台 PC）**：Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / 双 DisplayPort（`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` 竖屏）  
 > **相同录制配置**：`2560×1440@60fps` · HEVC `30 Mbps` · `360 秒` RAM 缓冲 · 音频 `192 kbps`（AMD `HKCU:\Software\AMD\DVR` 于 `2026-12-27` 连续采样 31.40 秒；ReplayRS 10 秒采样＋实录视频解析）
 
-| 指标 | 传统方案 (`AMDRSServ` / Adrenalin) | `ReplayRS v2.3.0`（UI 关闭） | `ReplayRS v2.3.0`（UI 打开·静音） |
+| 指标 | 传统方案 (`AMDRSServ` / Adrenalin) | `ReplayRS v2.4.0`（UI 关闭） | `ReplayRS v2.4.0`（UI 打开·静音） |
 | --- | :---: | :---: | :---: |
 | **常驻守护进程 CPU（单核等效）** | `37.76–55.6%`（含 `AMDRSSrcExt` `38.71%`） | **`3.42%`**（约 11～16 倍轻量） | `5.43%` |
 | **常驻守护进程 CPU（总计 16 线程）** | `2.36–3.5%` | **`0.214%`** | `0.339%` |
 | **常驻专用显存（1440p60 HEVC）** | `1,855.09 MB`（整套 **`2,365.32 MB`**） | **`93.89 MB`**（**约 20～25 分之一**） | 软件 D2D 浮层显存泄漏 **`0.00 MB`** |
 | **GPU `Video Codec Engine`（1440p60 HEVC）** | `68.26%`（峰值 `69.56%`） | **`13.03%`**（活跃） / **`0.72–1.34%`**（静止 5 秒参考值） | 较 AMD **低约 5～95 倍** |
 | **GPU `3D` / `Compute` 引擎占用** | `Compute`: `1.90%`（`3D`: `0.00%`） | `3D`: **`0.52%`**（桌面活跃采样） | `v2.1.1` 完全静止采样为 `0.01%` |
-| **360 秒 / 1.35 GiB FastStart 保存耗时** | 非 FastStart（末尾 `moov` · 未测） | **`408.7 ms` (`3,375.3 MiB/s`)** | 较 `v2.1.1`（`4.2–4.7 s`）**提速约 10 倍**（单遍 MP4） |
+| **360 秒 / 1.35 GiB FastStart 保存耗时** | 非 FastStart（末尾 `moov` · 未测） | **`402.3 ms` (`3,429.3 MiB/s`)** | 较 `v2.1.1`（`4.2–4.7 s`）**提速约 10 倍**（单遍 MP4） |
 | **MP4 结构 / `stts` / AAC 漂移** | 末尾 `moov` · 无 `colr`/`pasp` · `stts=45`（`16.602–16.667 ms`, `>17.5 ms = 0`）\* | **`moov@32` · `stts=1`（`10,814f`）· `0.000 ms/hr`**\*\* | 已验证 `pasp` · `colr` · `hvcC` · `esds` |
 | **6 分钟 1440p60 HEVC 峰值 IDR（1 秒 GOP）** | `2,174.5 KB`（平均 `957.3 KB` · 桌面 `10.4 Mbps`）\* | **`1,355 KB`（平均 `623 KB` · 游戏 `30 Mbps`）** | **峰值 `-37.7%`**（1.0 秒 VBV 平滑） |
 | **Win11 EcoQoS / 外部运行库依赖** | `Ctrl=0x0`（默认）· `VCRUNTIME140`＋80 个 Qt6＋WebEngine | **`StateMask=0x0`（已禁用）/ 零 `VCRUNTIME140`** | `+crt-static` 独立单文件运行 |
 | **空闲时 SSD 写入** | `0 ops / 0 B`（RAM 缓冲模式） | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
 | **设置 UI CPU / 内存占用** | `0.000%` / `502.86 MB` WS（`992.78 MB` Priv＋`404.76 MB` 显存常驻） | **`0.000%` / `0 MB`**（未启动） | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
 | **后台私有内存 / 句柄 / 线程** | `854.4 MB` / `2,147` / `112`（整套 `2.10 GB` / `8,428` / `297`） | `~82–87 MB` WS / **`1,333` 句柄** | — |
-| **安装体积 / 可执行文件大小** | `559.6 MB`（`CNext` 目录 · UI 加载 258 DLL） | **`~5.7 MB`** 单 `.exe`（安装包 `5.74 MiB`） | **缩小约 98 倍** |
+| **安装体积 / 可执行文件大小** | `559.6 MB`（`CNext` 目录 · UI 加载 258 DLL） | **`~5.6 MB`** 单 `.exe`（安装包 `5.74 MiB`） | **缩小约 99 倍** |
 
 <sub>\* AMD 样本：`unknown_replay_2026.12.27-21.45.mp4`（`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB，`>17.5 ms = 0`，361 IDR）。\*\* ReplayRS 实录：`VALORANT_2026-12-26_22-28-14.mp4`（1440p60 HEVC / 180.23 s，`>17.5 ms = 0`）。完整 4 进程明细请参阅 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。</sub>
 
 <details>
-<summary><strong>展开各版本优化历程（原型 → v1.0 → v2.0.0 → v2.3.0）</strong></summary>
+<summary><strong>展开各版本优化历程（原型 → v1.0 → v2.0.0 → v2.4.0）</strong></summary>
 
-| 项目 | 传统 / 旧版本 | `ReplayRS v2.3.0` | 提升幅度 |
+| 项目 | 传统 / 旧版本 | `ReplayRS v2.4.0` | 提升幅度 |
 | --- | :---: | :---: | :---: |
-| 采集常驻 CPU（自旋原型 → `v1.0` → `v2.3.0`） | `~20%` (1C) → `7.20%` (`0.45%` 总) | **`3.42%`** (`0.214%` 总) | **较 `v1.0` `-52.4%`** |
-| 空闲时磁盘写入（`v1.0` 初期 → `v2.3.0`） | `5 ops / 5 s`（状态文件写入） | **`0 ops / 0 B`** | **空闲写入完全清零** |
-| 常驻专用显存（`v2.2.0` → `v2.3.0`） | `127.88 MB`（NV12 12–16 / WGC 3） | **`93.89 MB`**（NV12 6–8 / WGC 2） | **`-33.99 MB` (`-26.6%`)** |
-| 1440p60 HEVC 活跃 / 静止 VCN | `38.0–38.9%`（常驻） | **活跃 `13.03%` / 完全静止 `0.72–1.34%`** | **`-66%` ～ `-97%`** |
-| 360 秒 / 1.35 GiB FastStart 保存 | `4.2–4.7 s`（`IMFSinkWriter` + 双遍重写） | **`408.7 ms` (`3,375.3 MiB/s`)**（单遍 `mp4_fast`） | **提速约 10 倍（消除保存延迟）** |
+| 采集常驻 CPU（自旋原型 → `v1.0` → `v2.4.0`） | `~20%` (1C) → `7.20%` (`0.45%` 总) | **`3.42%`** (`0.214%` 总) | **较 `v1.0` `-52.4%`** |
+| 空闲时磁盘写入（`v1.0` 初期 → `v2.4.0`） | `5 ops / 5 s`（状态文件写入） | **`0 ops / 0 B`** | **空闲写入完全清零** |
+| 常驻专用显存（`v2.2.0` → `v2.4.0`） | `127.88 MB`（NV12 12–16 / WGC 3） | **`93.89 MB`**（NV12 6–8 / WGC 2） | **`-33.99 MB` (`-26.6%`)** |
+| 1440p60 HEVC 活跃 / 静止 VCN | `38.0–38.9%`（常驻） | **活跃 `13.03%` / 完全静止 `0.00–1.34%`** | **`-66%` ～ `-100%`** |
+| 360 秒 / 1.35 GiB FastStart 保存 | `4.2–4.7 s`（`IMFSinkWriter` + 双遍重写） | **`402.3 ms` (`3,429.3 MiB/s`)**（单遍 `mp4_fast`） | **提速约 10 倍（消除保存延迟）** |
 | MP4 `stts` 条目 / AAC PTS 漂移 | `20,951` 条 / `5.625 ms/hr` | **`1` 条（`16.667 ms`）/ `0.000 ms/hr`** | **有理数网格 PTS + SPSC 音频** |
 | 设置 UI 空闲 CPU / 工作集内存 | `~9.3%` (1C) / JA `144.3 MB` · ZH `212.7 MB` | **`0.000%`** / **JA `88.7–98.0 MB`** · **ZH `91.1 MB`** | **空闲重绘归零 / `-32% ～ -57%`** |
 | 音频时钟漂移与 Win11 调度 | 互斥锁队列 / 默认 EcoQoS | **无锁 SPSC + 最小深度 PLL / `StateMask=0`** | **防断音、防能效核限频** |
@@ -97,8 +97,8 @@
 | --- | --- |
 | **画面采集** | 整个显示器（`DXGI` 光标即时重试 + 双显卡自动回退 `WGC`） · 指定窗口（**支持 PUBG 等独占全屏最小化 `[Min]` 与虚拟桌面发现** / WGC 延迟挂载与恢复自动重连） · 多显示器混合 DPI 交互式自定义区域框选（`Region`） · 硬件 HDR→SDR 色调映射 · `15–120 fps` |
 | **编码与缓冲** | **AV1 / HEVC / H.264** · 多厂商硬件 MFT（`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`） · **禁用 EcoQoS（`StateMask=0`）+ MMCSS + 可选 `+1` GPU 优先级** · 精简 NV12 池（`6–8`, 队列 `3–5`）与 WGC `2` 缓冲（`93.89 MB` 显存） · `ICodecAPI::IsModifiable` 检查 / `Speed`·`Balanced` / 可选 `DPB=1` · **静态智能 VFR（含 `Trim()`）** · 有理数 `60.000 fps` · `5–600 秒` RAM 缓冲 |
-| **音频处理** | 事件驱动 **WASAPI**（系统声音 + 麦克风同时采集） · **无锁 SPSC 环形缓冲（`32,768` 采样）+ 22 ms 偏移补偿最小队列深度 EMA 漂移 PLL + 有理数 AAC PTS（`0.000 ms/hr` 漂移）** · `DATA_DISCONTINUITY` 计数 · 默认设备自动跟随 · 蓝牙 HFP / 5.1·7.1 混缩 · ISO 标准单/双轨 AAC-LC（`System Audio` / `Microphone`） |
-| **保存与录制** | **纯 Rust 单遍原生 FastStart MP4**（1.35 GiB 仅 **`408.7 ms`**） · **抗崩溃纯 Rust Hybrid MP4 手动录制**（每 1 秒 GOP 落盘 · 停止毫秒级零拷贝 Soft-Remux · 内置修复工具） · **分块 Slab 环形缓冲（`Arc<SlabChunk>`，堆分配减少 >99%）** · **第二快速保存快捷键（如最近 30 秒，零额外 RAM）** · **无损 1 秒 GOP 剪辑与剪贴板文件复制（`CF_HDROP`，Discord `Ctrl+V` 即发）** · 休眠/锁屏/电池自动暂停与 5 秒 MFT 卡死看门狗 |
+| **音频处理** | 事件驱动 **WASAPI**（系统声音 + 麦克风同时采集） · **无锁 SPSC 环形缓冲（`32,768` 采样）+ 22 ms 偏移补偿最小队列深度 EMA 漂移 PLL + 有理数 AAC PTS（`0.000 ms/hr` 漂移）** · **纯 Rust 麦克风 DSP（80Hz 高通 + 150ms 保持噪声门 + 压缩器/限幅器）** · `DATA_DISCONTINUITY` 计数 · 默认设备自动跟随 · 蓝牙 HFP / 5.1·7.1 混缩 · ISO 标准单/双轨 AAC-LC（`System Audio` / `Microphone`） |
+| **保存与录制** | **纯 Rust 单遍原生 FastStart MP4**（1.35 GiB 仅 **`402.3 ms`**） · **抗崩溃纯 Rust Hybrid MP4 手动录制**（每 1 秒 GOP 落盘 · 停止毫秒级零拷贝 Soft-Remux · 内置修复工具） · **分块 Slab 环形缓冲（`Arc<SlabChunk>`，堆分配减少 >99%）** · **第二快速保存快捷键（如最近 30 秒，零额外 RAM）与时间轴书签（QuickTime MP4 章节标记）** · **无损 1 秒 GOP 剪辑、一键 Discord 10/20 MiB 自动压缩与剪贴板文件复制（`CF_HDROP`，Discord `Ctrl+V` 即发）** · 休眠/锁屏/电池/隐私自动暂停与 5 秒 MFT 卡死看门狗 |
 | **UI · 浮层 · 托盘 · 更新** | Apple HIG × Fluent 2 × Linear 7 页深色设置 UI（`Ctrl+K` 多语言搜索 · 实时生效） · **内置版本显示与 WinHTTP + SHA-256 自动更新** · **软件 Direct2D** 亚克力通知浮层与 `● REC` 指示条（显存泄漏 `0.00 MB` · 隐私防录默认开启） · 自愈 3 状态托盘 · 合成提示音「Velvet Double Tap」 |
 | **多语言与迁移** | **4 种语言运行时即时切换**（`Auto` / `JA` / `EN` / `ZH-CN` / `KO`） · 便携模式 · 自动无感迁移旧版 `AmdReplayRS` 配置与开机自启 |
 
@@ -137,7 +137,7 @@ flowchart TB
     ENC["Async HW MFT Encoder · 禁用 EcoQoS + MMCSS<br/>(AMD / NVIDIA / Intel / DX12 · SW 回退)"]
     AUDIO["WASAPI Loopback & Mic · 无锁 SPSC<br/>(2048 帧 AAC-LC · 最小深度 PLL · 有理数 PTS)"]
     RING["Chunked Slab RAM Ring (Arc&lt;SlabChunk&gt;)<br/>0 ops / 0 B 空闲 SSD 写入"]
-    MUX["单遍 FastStart MP4 &amp; 抗崩溃 Hybrid MP4<br/>(408.7 ms / 1.35 GiB · 零拷贝 Soft-Remux)"]
+    MUX["单遍 FastStart MP4 &amp; 抗崩溃 Hybrid MP4<br/>(402.3 ms / 1.35 GiB · 章节 · Soft-Remux)"]
     CAP -->|"VRAM 零拷贝"| VP -->|"SlotLease / IMFTrackedSample"| ENC
     ENC --> RING
     AUDIO --> RING
@@ -159,7 +159,7 @@ flowchart TB
 | <img src="assets/app_preview_256.png" alt="Active Icon" width="68" /> | <img src="assets/icon_rec_preview_128.png" alt="Live Recording Icon" width="68" /> | <img src="assets/icon_pause_preview_128.png" alt="Paused Icon" width="68" /> |
 | 黑曜石 + 红宝石核心 | 发光红宝石边框 + 强化核心 | 柔和石墨灰 + 暂停双竖条 |
 
-完整配色令牌与 `crates/replayrs-core` ＋全部 26 个模块的详细设计请参阅 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（英文）。
+完整配色令牌与 `crates/replayrs-core` ＋全部 27 个模块的详细设计请参阅 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)（英文）。
 
 ---
 
@@ -174,7 +174,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **操作系统** | Windows 11 (x64) | ✅ 实机已验证 | 已在 Windows 11 Pro 26H2 (Build 26300) 完成全功能与性能采样验证 |
 | **操作系统** | Windows 10 (1809–22H2) | 🧪 已实现 · 实机未验证 | 已实现 Build 检测与 API 回退；尚未在物理 Win10 主机上全面测试 |
-| **架构** | x64 (`x86_64`) & x86 (`i686`) | ✅ 实机已验证 | 双目标 CI（零 `VCRUNTIME140` 校验 + Linux Miri 核心验证）与 69/69 工作区单元测试（根包 65 + `replayrs-core` 4）；x64 实机 HW + `ffmpeg` E2E 已验证 |
+| **架构** | x64 (`x86_64`) & x86 (`i686`) | ✅ 实机已验证 | 双目标 CI（零 `VCRUNTIME140` 校验 + Linux Miri 核心验证）与 78/78 工作区单元测试（根包 71 + `replayrs-core` 7）；x64 实机 HW + `ffmpeg` 12/12 E2E 已验证（含 Hybrid 修复、无损剪辑、Discord 10MB 压缩与 MP4 章节） |
 | **架构** | ARM64 (`aarch64`) | ⚠️ 未验证 | 可在 Win11 ARM64 上通过 x64 模拟运行；原生 ARM64 构建未测试 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 实机已验证 | 已在 Radeon RX 9070 XT 上验证 H.264 / HEVC / AV1 硬件录制与回放（显存 `93.89 MB`） |
 | **GPU** | NVIDIA (NVENC) | ✅ 测试者已验证 | 已完成 NVIDIA GeForce RTX 5070 Ti 环境实机测试验证 |
@@ -200,7 +200,7 @@ flowchart TB
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# 运行 69 项硬件无关工作区单元测试（根包 65 + replayrs-core 4）/ 11 项实机 E2E 测试（10 项 HW + 1 项 WinHTTP）
+# 运行 78 项硬件无关工作区单元测试（根包 71 + replayrs-core 7）/ 12 项实机 E2E 测试（11 项 HW + 1 项 WinHTTP）
 cargo test --workspace
 cargo test -- --ignored --test-threads=1
 

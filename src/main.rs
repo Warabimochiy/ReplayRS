@@ -8,6 +8,7 @@ mod compat;
 mod config;
 mod devices;
 mod diag;
+mod discord_compress;
 mod engine;
 mod hybrid_mp4;
 mod i18n;
@@ -1255,6 +1256,7 @@ mod hw_e2e_tests {
             video,
             audio_track1: a1,
             audio_track2: Vec::new(),
+            bookmarks: Vec::new(),
         };
         let bench_path = out_dir.join("bench_150mb.mp4");
         let tb = Instant::now();
@@ -1452,6 +1454,7 @@ mod hw_e2e_tests {
             video,
             audio_track1: a1,
             audio_track2: Vec::new(),
+            bookmarks: Vec::new(),
         };
 
         let bench_path = out_dir.join("bench_1350mb.mp4");
@@ -1562,6 +1565,95 @@ mod hw_e2e_tests {
         );
         assert!(tvf >= 45, "Expected >=45 decoded trimmed frames, got {}", tvf);
         assert_eq!(tacnt, 1);
+
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    #[ignore = "Live HW E2E test: records real 1440p60 HEVC clip with MP4 chapters + Discord 10 MiB auto-compression"]
+    fn hw_e2e_discord_compress_and_chapters() {
+        let out_dir = std::env::temp_dir().join("replayrs_hw_e2e_discord_chapters");
+        let _ = fs::remove_dir_all(&out_dir);
+        let _ = fs::create_dir_all(&out_dir);
+
+        let mut cfg = config::AppConfig::default();
+        cfg.output_dir = out_dir.to_string_lossy().to_string();
+        cfg.organize_by_app = false;
+        cfg.capture_target = CaptureTargetMode::Monitor;
+        cfg.capture_backend = CaptureBackend::DxgiDuplication;
+        cfg.resolution_preset = ResolutionPreset::Native;
+        cfg.fps = 60;
+        cfg.codec = VideoCodec::Hevc;
+        cfg.encoder_preference = EncoderPreference::HardwareOnly;
+        cfg.video_bitrate_mbps = 30;
+        cfg.keyframe_interval_sec = 1;
+        cfg.replay_duration_sec = 5;
+        cfg.capture_system_audio = true;
+        cfg.capture_mic_audio = false;
+        cfg.audio_track_mode = AudioTrackMode::MixedSingleTrack;
+        cfg.filename_prefix = "ChapterClip".to_string();
+
+        let eng = ReplayEngine::start(cfg, None).expect("start ReplayEngine");
+        thread::sleep(Duration::from_millis(1200));
+        sound::play_save_chime(1.0);
+        eng.add_bookmark("Intro Highlight".to_string())
+            .expect("add_bookmark 1");
+        thread::sleep(Duration::from_millis(1500));
+        sound::play_save_chime(1.0);
+        eng.add_bookmark("Final Clutch 勝利".to_string())
+            .expect("add_bookmark 2");
+        thread::sleep(Duration::from_millis(1400));
+
+        let (src_path, dur) = eng.save_replay().expect("save_replay with chapters");
+        eng.stop();
+        assert!(dur >= 3.0, "Expected >=3s clip, got {:.2}s", dur);
+        verify_mp4_with_ffmpeg(&src_path);
+
+        // Verify ffmpeg actually parses the embedded QuickTime/MP4 chapters!
+        let ffmpeg = std::path::Path::new(r"C:\Program Files\LosslessCut\resources\ffmpeg.exe");
+        if ffmpeg.exists() {
+            let probe = std::process::Command::new(ffmpeg)
+                .args(["-i"])
+                .arg(&src_path)
+                .output()
+                .expect("run ffmpeg -i");
+            let info = String::from_utf8_lossy(&probe.stderr);
+            assert!(
+                info.contains("Chapter #") && info.contains("Intro Highlight") && info.contains("Final Clutch 勝利"),
+                "Expected ffmpeg to parse embedded MP4 chapters, got:\n{}",
+                info
+            );
+            println!("ffmpeg parsed MP4 chapters OK!");
+        }
+
+        // Now run 1-click Discord 10 MiB auto-compression on this real 1440p60 HEVC clip!
+        let dst_path = discord_compress::make_discord_output_path(&src_path, 10);
+        let t0 = Instant::now();
+        let rep = discord_compress::compress_mp4_for_discord(
+            &src_path,
+            &dst_path,
+            10,
+            None,
+            |_| {},
+        )
+        .expect("compress_mp4_for_discord(10 MiB)");
+        let elapsed_ms = t0.elapsed().as_millis();
+        println!(
+            "Discord 10 MiB compression OK: {:.2} MiB ({}x{} @ {}fps, retried={}) in {} ms",
+            rep.output_bytes as f64 / (1024.0 * 1024.0),
+            rep.out_width,
+            rep.out_height,
+            rep.out_fps,
+            rep.retried_for_size,
+            elapsed_ms
+        );
+        assert!(
+            rep.output_bytes > 50_000 && rep.output_bytes <= 10 * 1024 * 1024,
+            "Compressed clip must be >50KB and <=10 MiB, got {} bytes",
+            rep.output_bytes
+        );
+        assert!(muxer::verify_mp4_is_faststart(&dst_path).unwrap());
+        verify_mp4_with_ffmpeg(&dst_path);
 
         let _ = fs::remove_dir_all(&out_dir);
     }

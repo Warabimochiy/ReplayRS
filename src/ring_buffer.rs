@@ -3,10 +3,17 @@ pub use replayrs_core::{PacketBytes, SlabPool, SlabStats, DEFAULT_SLAB_BYTES};
 use std::collections::VecDeque;
 use std::sync::mpsc::SyncSender;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookmarkEvent {
+    pub pts_100ns: i64,
+    pub label: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum LivePacket {
     Video(EncodedVideoPacket),
     Audio { track: usize, pkt: EncodedAudioPacket },
+    Bookmark(BookmarkEvent),
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +50,7 @@ pub struct ReplaySnapshot {
     pub video: Vec<EncodedVideoPacket>,
     pub audio_track1: Vec<EncodedAudioPacket>,
     pub audio_track2: Vec<EncodedAudioPacket>,
+    pub bookmarks: Vec<BookmarkEvent>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -64,6 +72,7 @@ pub struct ReplayRingBuffer {
     keyframe_pts: VecDeque<i64>,
     audio1: VecDeque<EncodedAudioPacket>,
     audio2: VecDeque<EncodedAudioPacket>,
+    bookmarks: VecDeque<BookmarkEvent>,
     slab_pool: SlabPool,
     ram_bytes: usize,
     live_tap: Option<SyncSender<LivePacket>>,
@@ -102,6 +111,7 @@ impl ReplayRingBuffer {
             keyframe_pts: VecDeque::with_capacity(kf_cap),
             audio1: VecDeque::with_capacity(a1_cap),
             audio2: VecDeque::with_capacity(a2_cap),
+            bookmarks: VecDeque::new(),
             slab_pool: SlabPool::new(slab_chunk_bytes),
             ram_bytes: 0,
             live_tap: None,
@@ -136,8 +146,36 @@ impl ReplayRingBuffer {
         self.keyframe_pts.clear();
         self.audio1.clear();
         self.audio2.clear();
+        self.bookmarks.clear();
         self.slab_pool.clear();
         self.ram_bytes = 0;
+    }
+
+    /// Record a timeline bookmark marker at the latest buffered video PTS (or `fallback_pts_100ns`).
+    /// Forwarded immediately to any active live Hybrid MP4 recording as well.
+    pub fn push_bookmark(&mut self, label: String, fallback_pts_100ns: i64) -> BookmarkEvent {
+        let pts = self
+            .video
+            .back()
+            .map(|v| v.pts_100ns)
+            .unwrap_or(fallback_pts_100ns.max(0));
+        let clean_label = if label.trim().is_empty() {
+            format!("Bookmark {}", self.bookmarks.len() + 1)
+        } else {
+            label.trim().chars().take(64).collect()
+        };
+        let ev = BookmarkEvent {
+            pts_100ns: pts,
+            label: clean_label,
+        };
+        if let Some(ref tap) = self.live_tap {
+            let _ = tap.try_send(LivePacket::Bookmark(ev.clone()));
+        }
+        while self.bookmarks.len() >= 512 {
+            self.bookmarks.pop_front();
+        }
+        self.bookmarks.push_back(ev.clone());
+        ev
     }
 
     /// Zero-per-packet-malloc hot path: copies encoded video bytes directly into the fixed-size
@@ -316,6 +354,13 @@ impl ReplayRingBuffer {
                 break;
             }
         }
+        while let Some(front) = self.bookmarks.front() {
+            if front.pts_100ns < audio_cutoff {
+                self.bookmarks.pop_front();
+            } else {
+                break;
+            }
+        }
     }
 
     /// O(log N) search + zero-copy `PacketBytes` (`Arc<SlabChunk>`) refcount snapshot (fast even for 600s / 36,000-frame buffers).
@@ -374,11 +419,22 @@ impl ReplayRingBuffer {
             })
             .collect();
 
+        let bookmarks_out: Vec<BookmarkEvent> = self
+            .bookmarks
+            .iter()
+            .filter(|b| b.pts_100ns >= base_pts && b.pts_100ns <= end_audio_pts)
+            .map(|b| BookmarkEvent {
+                pts_100ns: (b.pts_100ns - base_pts).max(0),
+                label: b.label.clone(),
+            })
+            .collect();
+
         Some(ReplaySnapshot {
             meta: self.meta.clone(),
             video: video_out,
             audio_track1: audio1_out,
             audio_track2: audio2_out,
+            bookmarks: bookmarks_out,
         })
     }
 
@@ -494,5 +550,29 @@ mod tests {
             let first = pkt.data[0];
             assert!(pkt.data.iter().all(|&b| b == first));
         }
+    }
+
+    #[test]
+    fn bookmark_rebasing_and_pruning_in_ring_buffer() {
+        let mut rb = ReplayRingBuffer::new(test_meta(), 5, 1);
+        for f in 0..900i64 {
+            let pts = f * 166_667;
+            rb.push_video_slice(&[0x33u8; 64], pts, 166_667, f % 60 == 0);
+            if f == 30 {
+                // Early bookmark (~0.5s) -> must be pruned when ring wraps past 15s
+                rb.push_bookmark("Old Early".to_string(), pts);
+            } else if f == 720 {
+                // Recent bookmark (12.0s) -> must survive in 5s snapshot (~10s..15s)
+                rb.push_bookmark("Clutch".to_string(), pts);
+            }
+        }
+        let snap = rb.snapshot(5).expect("snapshot");
+        assert_eq!(snap.bookmarks.len(), 1, "Only in-window bookmark must remain");
+        assert_eq!(snap.bookmarks[0].label, "Clutch");
+        assert!(
+            snap.bookmarks[0].pts_100ns >= 29_000_000 && snap.bookmarks[0].pts_100ns <= 31_000_000,
+            "Rebased bookmark PTS (12.0s relative to 9.0s keyframe) should be ~3.0s, got {}",
+            snap.bookmarks[0].pts_100ns
+        );
     }
 }

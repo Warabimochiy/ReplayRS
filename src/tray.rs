@@ -50,7 +50,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
-    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowTextW, IsIconic, IsWindow, KillTimer,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowTextW, IsIconic,
+    IsWindow, KillTimer,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
     SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, HICON,
     HWND_MESSAGE, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
@@ -79,10 +80,12 @@ const WM_ENGINE_READY: u32 = WM_APP + 17;
 pub const WM_REDETECT_DEVICES_IPC: u32 = WM_APP + 18;
 pub const WM_TOGGLE_PAUSE_IPC: u32 = WM_APP + 19;
 pub const WM_REFRESH_TELEMETRY: u32 = WM_APP + 20;
+pub const WM_ADD_BOOKMARK_IPC: u32 = WM_APP + 21;
 
 const HOTKEY_ID_SAVE: i32 = 1;
 const HOTKEY_ID_RECORD: i32 = 2;
 const HOTKEY_ID_QUICK_SAVE: i32 = 3;
+const HOTKEY_ID_BOOKMARK: i32 = 4;
 const TIMER_ID_STATUS: usize = 100;
 const TIMER_ID_TRAY_RETRY: usize = 101;
 
@@ -93,6 +96,7 @@ const CMD_OPEN_LAST_SAVED: u32 = 1004;
 const CMD_OPEN_FOLDER: u32 = 1005;
 const CMD_OPEN_SETTINGS: u32 = 1006;
 const CMD_EXIT: u32 = 1007;
+const CMD_ADD_BOOKMARK: u32 = 1008;
 const CMD_TARGET_SELECT_REGION: u32 = 1020;
 const CMD_TARGET_MON_BASE: u32 = 2000;
 const CMD_TARGET_WIN_BASE: u32 = 3000;
@@ -142,6 +146,8 @@ struct HotkeyConfigBundle {
     quick_save_hk: HotkeyConfig,
     enable_rec: bool,
     rec_hk: HotkeyConfig,
+    enable_bookmark: bool,
+    bookmark_hk: HotkeyConfig,
 }
 
 struct HotkeyShared {
@@ -149,6 +155,7 @@ struct HotkeyShared {
     save_hotkey_ok: AtomicBool,
     quick_save_hotkey_ok: AtomicBool,
     record_hotkey_ok: AtomicBool,
+    bookmark_hotkey_ok: AtomicBool,
     is_saving: Arc<AtomicBool>,
     is_reloading: Arc<AtomicBool>,
     hotkey_cfg: Mutex<HotkeyConfigBundle>,
@@ -218,6 +225,7 @@ impl HotkeyThread {
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_QUICK_SAVE);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RECORD);
+                let _ = UnregisterHotKey(hwnd, HOTKEY_ID_BOOKMARK);
                 if IsWindow(hwnd).as_bool() {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -285,6 +293,7 @@ unsafe fn apply_hotkeys_on_listener(hwnd: HWND, shared: &HotkeyShared) {
     let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
     let _ = UnregisterHotKey(hwnd, HOTKEY_ID_QUICK_SAVE);
     let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RECORD);
+    let _ = UnregisterHotKey(hwnd, HOTKEY_ID_BOOKMARK);
     let cfg_opt = shared.hotkey_cfg.lock().ok().map(|g| g.clone());
     let Some(bundle) = cfg_opt else {
         return;
@@ -351,6 +360,28 @@ unsafe fn apply_hotkeys_on_listener(hwnd: HWND, shared: &HotkeyShared) {
     } else {
         shared.record_hotkey_ok.store(true, Ordering::Release);
     }
+
+    if bundle.enable_bookmark {
+        let bm_ok = RegisterHotKey(
+            hwnd,
+            HOTKEY_ID_BOOKMARK,
+            HOT_KEY_MODIFIERS(bundle.bookmark_hk.modifiers_win32()),
+            bundle.bookmark_hk.vk_code,
+        )
+        .is_ok();
+        shared.bookmark_hotkey_ok.store(bm_ok, Ordering::Release);
+        if !bm_ok {
+            diag::log_warn(
+                "hotkey",
+                &format!(
+                    "Bookmark hotkey conflict: {} could not be registered",
+                    bundle.bookmark_hk.display_string()
+                ),
+            );
+        }
+    } else {
+        shared.bookmark_hotkey_ok.store(true, Ordering::Release);
+    }
 }
 
 unsafe extern "system" fn hotkey_wnd_proc(
@@ -365,6 +396,7 @@ unsafe extern "system" fn hotkey_wnd_proc(
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_QUICK_SAVE);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RECORD);
+                let _ = UnregisterHotKey(hwnd, HOTKEY_ID_BOOKMARK);
             } else {
                 HK_SHARED.with(|cell| {
                     if let Ok(g) = cell.try_borrow() {
@@ -380,6 +412,7 @@ unsafe extern "system" fn hotkey_wnd_proc(
             let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SAVE);
             let _ = UnregisterHotKey(hwnd, HOTKEY_ID_QUICK_SAVE);
             let _ = UnregisterHotKey(hwnd, HOTKEY_ID_RECORD);
+            let _ = UnregisterHotKey(hwnd, HOTKEY_ID_BOOKMARK);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -404,6 +437,13 @@ unsafe extern "system" fn hotkey_wnd_proc(
                     let _ = PostMessageW(
                         HWND(shared.daemon_hwnd as *mut _),
                         WM_TOGGLE_RECORD_IPC,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                } else if id == HOTKEY_ID_BOOKMARK && shared.daemon_hwnd != 0 {
+                    let _ = PostMessageW(
+                        HWND(shared.daemon_hwnd as *mut _),
+                        WM_ADD_BOOKMARK_IPC,
                         WPARAM(0),
                         LPARAM(0),
                     );
@@ -628,9 +668,13 @@ struct DaemonState {
     auto_paused_for_lock: bool,
     auto_paused_for_suspend: bool,
     auto_paused_for_battery: bool,
+    auto_paused_for_privacy: bool,
+    privacy_manual_override_exe: Option<String>,
     save_hotkey_ok: bool,
     quick_save_hotkey_ok: bool,
     record_hotkey_ok: bool,
+    bookmark_hotkey_ok: bool,
+    bookmark_seq: u32,
     is_saving: Arc<AtomicBool>,
     is_reloading: Arc<AtomicBool>,
     pending_reload: bool,
@@ -788,6 +832,7 @@ pub fn run_daemon() {
             WM_REDETECT_DEVICES_IPC,
             WM_TOGGLE_PAUSE_IPC,
             WM_REFRESH_TELEMETRY,
+            WM_ADD_BOOKMARK_IPC,
         ] {
             if allowed_msg != 0 {
                 let _ = ChangeWindowMessageFilterEx(hwnd, allowed_msg, MSGFLT_ALLOW, None);
@@ -814,6 +859,7 @@ pub fn run_daemon() {
             save_hotkey_ok: AtomicBool::new(true),
             quick_save_hotkey_ok: AtomicBool::new(true),
             record_hotkey_ok: AtomicBool::new(true),
+            bookmark_hotkey_ok: AtomicBool::new(true),
             is_saving: is_saving.clone(),
             is_reloading: is_reloading.clone(),
             hotkey_cfg: Mutex::new(HotkeyConfigBundle {
@@ -822,6 +868,8 @@ pub fn run_daemon() {
                 quick_save_hk: cfg.quick_save_hotkey.clone(),
                 enable_rec: cfg.enable_record_hotkey,
                 rec_hk: cfg.record_hotkey.clone(),
+                enable_bookmark: cfg.enable_bookmark_hotkey,
+                bookmark_hk: cfg.bookmark_hotkey.clone(),
             }),
             save_target: Mutex::new(None),
             save_mailbox: save_mailbox.clone(),
@@ -844,9 +892,13 @@ pub fn run_daemon() {
             auto_paused_for_lock: false,
             auto_paused_for_suspend: false,
             auto_paused_for_battery: false,
+            auto_paused_for_privacy: false,
+            privacy_manual_override_exe: None,
             save_hotkey_ok: true,
             quick_save_hotkey_ok: true,
             record_hotkey_ok: true,
+            bookmark_hotkey_ok: true,
+            bookmark_seq: 0,
             is_saving,
             is_reloading,
             pending_reload: false,
@@ -923,6 +975,7 @@ unsafe fn shutdown_daemon_state() {
                 let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_SAVE);
                 let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_QUICK_SAVE);
                 let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_RECORD);
+                let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_BOOKMARK);
                 remove_tray_icon(st.hwnd);
 
                 if let Some(pill) = st.rec_pill.take() {
@@ -1015,7 +1068,10 @@ fn is_on_battery_power() -> bool {
 }
 
 fn any_system_auto_pause(st: &DaemonState) -> bool {
-    st.auto_paused_for_lock || st.auto_paused_for_suspend || st.auto_paused_for_battery
+    st.auto_paused_for_lock
+        || st.auto_paused_for_suspend
+        || st.auto_paused_for_battery
+        || st.auto_paused_for_privacy
 }
 
 /// Pure state-machine transition for `WTS_SESSION_LOCK`:
@@ -1185,7 +1241,7 @@ unsafe fn wnd_proc_inner(
                                     st.live_rec.is_some(),
                                     &mut st.auto_paused_for_lock,
                                     st.auto_paused_for_suspend,
-                                    st.auto_paused_for_battery,
+                                    st.auto_paused_for_battery || st.auto_paused_for_privacy,
                                 );
                                 if should_pause {
                                     eng.set_paused(true);
@@ -1292,7 +1348,7 @@ unsafe fn wnd_proc_inner(
                                 }
                                 st.last_status_msg =
                                     i18n::strings(st.cfg.resolved_lang()).status_paused.to_string();
-                            } else if should_resume {
+                            } else if should_resume && !st.auto_paused_for_privacy {
                                 if let Some(ref eng) = st.engine {
                                     eng.set_paused(false);
                                     st.last_status_msg = format_running_status_msg(st, eng);
@@ -1377,6 +1433,8 @@ unsafe fn wnd_proc_inner(
                 }
             } else if id == HOTKEY_ID_RECORD {
                 toggle_live_recording();
+            } else if id == HOTKEY_ID_BOOKMARK {
+                handle_add_bookmark();
             }
             LRESULT(0)
         }
@@ -1411,6 +1469,10 @@ unsafe fn wnd_proc_inner(
         }
         WM_TOGGLE_RECORD_IPC => {
             toggle_live_recording();
+            LRESULT(0)
+        }
+        WM_ADD_BOOKMARK_IPC => {
+            handle_add_bookmark();
             LRESULT(0)
         }
         WM_TEST_OVERLAY_IPC => {
@@ -1471,6 +1533,7 @@ unsafe fn wnd_proc_inner(
                     if let Ok(mut guard) = s.try_borrow_mut() {
                         if let Some(st) = guard.as_mut() {
                             st.timer_ticks = st.timer_ticks.wrapping_add(1);
+                            evaluate_privacy_auto_pause(st);
                             if is_settings_window_open() {
                                 publish_telemetry(st);
                             }
@@ -1670,6 +1733,27 @@ unsafe fn show_context_menu_sync(
         PCWSTR(to_wide(tr.tray_pause_buffer).as_ptr()),
     );
 
+    let bm_flags = if paused || busy {
+        MF_STRING | MF_GRAYED
+    } else {
+        MF_STRING
+    };
+    let bm_lbl = if cfg.enable_bookmark_hotkey {
+        format!(
+            "{} ({})",
+            tr.tray_add_bookmark,
+            cfg.bookmark_hotkey.display_string()
+        )
+    } else {
+        tr.tray_add_bookmark.to_string()
+    };
+    let _ = AppendMenuW(
+        menu,
+        bm_flags,
+        CMD_ADD_BOOKMARK as usize,
+        PCWSTR(to_wide(&bm_lbl).as_ptr()),
+    );
+
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
     if let Ok(target_sub) = CreatePopupMenu() {
@@ -1837,6 +1921,7 @@ unsafe fn dispatch_menu_command(cmd: u32, monitors: &[MonitorInfo], windows: &[W
         CMD_SAVE_REPLAY => begin_async_save_replay(),
         CMD_TOGGLE_RECORD => toggle_live_recording(),
         CMD_TOGGLE_PAUSE => toggle_pause_state(),
+        CMD_ADD_BOOKMARK => handle_add_bookmark(),
         CMD_OPEN_LAST_SAVED => {
             let path = STATE.with(|s| {
                 s.try_borrow()
@@ -1882,6 +1967,13 @@ unsafe fn toggle_pause_state() {
                         st.auto_paused_for_lock = false;
                         st.auto_paused_for_suspend = false;
                         st.auto_paused_for_battery = false;
+                        st.auto_paused_for_privacy = false;
+                        if st.cfg.privacy_auto_pause {
+                            let fg = app_detect::query_hwnd_exe_stem(GetForegroundWindow());
+                            if config::matches_privacy_app(&fg, &st.cfg.privacy_auto_pause_apps) {
+                                st.privacy_manual_override_exe = Some(fg);
+                            }
+                        }
                     }
                     st.last_status_msg = if new_pause {
                         tr.status_paused.to_string()
@@ -1927,13 +2019,17 @@ unsafe fn handle_reload_config_ipc() {
             || st.cfg.enable_quick_save_hotkey != new_cfg.enable_quick_save_hotkey
             || st.cfg.quick_save_hotkey != new_cfg.quick_save_hotkey
             || st.cfg.enable_record_hotkey != new_cfg.enable_record_hotkey
-            || st.cfg.record_hotkey != new_cfg.record_hotkey;
+            || st.cfg.record_hotkey != new_cfg.record_hotkey
+            || st.cfg.enable_bookmark_hotkey != new_cfg.enable_bookmark_hotkey
+            || st.cfg.bookmark_hotkey != new_cfg.bookmark_hotkey;
         let prio_changed = st.cfg.process_priority != new_cfg.process_priority;
         let pill_changed = st.cfg.show_live_rec_pill != new_cfg.show_live_rec_pill
             || st.cfg.overlay_corner != new_cfg.overlay_corner
             || st.cfg.exclude_from_capture != new_cfg.exclude_from_capture
             || st.cfg.monitor_index != new_cfg.monitor_index;
         let battery_opt_changed = st.cfg.auto_pause_on_battery != new_cfg.auto_pause_on_battery;
+        let privacy_opt_changed = st.cfg.privacy_auto_pause != new_cfg.privacy_auto_pause
+            || st.cfg.privacy_auto_pause_apps != new_cfg.privacy_auto_pause_apps;
         st.cfg = new_cfg.clone();
         sync_hotkey_save_target(st);
         if hotkeys_changed {
@@ -1941,6 +2037,17 @@ unsafe fn handle_reload_config_ipc() {
         }
         if prio_changed {
             apply_process_priority(st.cfg.process_priority);
+        }
+        if privacy_opt_changed {
+            st.privacy_manual_override_exe = None;
+            if !st.cfg.privacy_auto_pause && st.auto_paused_for_privacy {
+                st.auto_paused_for_privacy = false;
+                if !any_system_auto_pause(st) {
+                    if let Some(ref eng) = st.engine {
+                        eng.set_paused(false);
+                    }
+                }
+            }
         }
         if battery_opt_changed {
             if st.cfg.auto_pause_on_battery {
@@ -2028,6 +2135,7 @@ unsafe fn begin_async_reload(explicit_cfg: Option<AppConfig>, notify_toast: Opti
             let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_SAVE);
             let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_QUICK_SAVE);
             let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_RECORD);
+            let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_BOOKMARK);
         }
 
         st.cfg = explicit_cfg.unwrap_or_else(config::load_config);
@@ -2151,6 +2259,9 @@ unsafe fn handle_engine_ready() {
                 st.auto_paused_for_lock = false;
                 st.auto_paused_for_suspend = false;
                 st.auto_paused_for_battery = false;
+                st.auto_paused_for_privacy = false;
+                st.privacy_manual_override_exe = None;
+                st.bookmark_seq = 0;
                 if st.cfg.auto_pause_on_battery && is_on_battery_power() && !eng.is_paused() {
                     eng.set_paused(true);
                     st.auto_paused_for_battery = true;
@@ -2756,12 +2867,15 @@ fn register_hotkeys(st: &mut DaemonState) {
                 quick_save_hk: st.cfg.quick_save_hotkey.clone(),
                 enable_rec: st.cfg.enable_record_hotkey,
                 rec_hk: st.cfg.record_hotkey.clone(),
+                enable_bookmark: st.cfg.enable_bookmark_hotkey,
+                bookmark_hk: st.cfg.bookmark_hotkey.clone(),
             };
         }
         ht.reconfigure();
         st.save_hotkey_ok = st.hotkey_shared.save_hotkey_ok.load(Ordering::Acquire);
         st.quick_save_hotkey_ok = st.hotkey_shared.quick_save_hotkey_ok.load(Ordering::Acquire);
         st.record_hotkey_ok = st.hotkey_shared.record_hotkey_ok.load(Ordering::Acquire);
+        st.bookmark_hotkey_ok = st.hotkey_shared.bookmark_hotkey_ok.load(Ordering::Acquire);
         return;
     }
 
@@ -2769,6 +2883,7 @@ fn register_hotkeys(st: &mut DaemonState) {
         let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_SAVE);
         let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_QUICK_SAVE);
         let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_RECORD);
+        let _ = UnregisterHotKey(st.hwnd, HOTKEY_ID_BOOKMARK);
 
         let save_mods = HOT_KEY_MODIFIERS(st.cfg.save_hotkey.modifiers_win32());
         st.save_hotkey_ok =
@@ -2816,6 +2931,128 @@ fn register_hotkeys(st: &mut DaemonState) {
             }
         } else {
             st.record_hotkey_ok = true;
+        }
+
+        if st.cfg.enable_bookmark_hotkey {
+            let bm_mods = HOT_KEY_MODIFIERS(st.cfg.bookmark_hotkey.modifiers_win32());
+            st.bookmark_hotkey_ok = RegisterHotKey(
+                st.hwnd,
+                HOTKEY_ID_BOOKMARK,
+                bm_mods,
+                st.cfg.bookmark_hotkey.vk_code,
+            )
+            .is_ok();
+        } else {
+            st.bookmark_hotkey_ok = true;
+        }
+    }
+}
+
+/// 1 Hz handle-less foreground check for Safe Privacy Auto-Pause (password managers / sensitive apps).
+unsafe fn evaluate_privacy_auto_pause(st: &mut DaemonState) {
+    if !st.cfg.privacy_auto_pause
+        || st.live_rec.is_some()
+        || st.is_reloading.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let fg_exe = app_detect::query_hwnd_exe_stem(GetForegroundWindow());
+    let is_private = config::matches_privacy_app(&fg_exe, &st.cfg.privacy_auto_pause_apps);
+
+    if !is_private {
+        st.privacy_manual_override_exe = None;
+        if st.auto_paused_for_privacy {
+            st.auto_paused_for_privacy = false;
+            if !any_system_auto_pause(st) {
+                if let Some(ref eng) = st.engine {
+                    eng.set_paused(false);
+                    st.last_status_msg = format_running_status_msg(st, eng);
+                }
+                diag::log_info("privacy", "Foreground left sensitive app; auto-resumed buffer");
+                publish_telemetry(st);
+                sync_tray_icon(st);
+            }
+        }
+        return;
+    }
+
+    if st
+        .privacy_manual_override_exe
+        .as_deref()
+        .map(|o| o.eq_ignore_ascii_case(&fg_exe))
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    if let Some(ref eng) = st.engine {
+        if !eng.is_paused() {
+            eng.set_paused(true);
+            st.auto_paused_for_privacy = true;
+            st.last_status_msg = i18n::strings(st.cfg.resolved_lang())
+                .status_paused
+                .to_string();
+            diag::log_info(
+                "privacy",
+                &format!("Sensitive app '{}' focused; auto-paused buffer", fg_exe),
+            );
+            publish_telemetry(st);
+            sync_tray_icon(st);
+        } else if any_system_auto_pause(st) {
+            st.auto_paused_for_privacy = true;
+        }
+    }
+}
+
+/// Record a timeline chapter bookmark in both the RAM replay buffer and any active live Hybrid MP4.
+unsafe fn handle_add_bookmark() {
+    let toast_info = STATE.with(|s| {
+        let Ok(mut guard) = s.try_borrow_mut() else {
+            return None;
+        };
+        let st = guard.as_mut()?;
+        let eng = st.engine.as_ref()?;
+        if eng.is_paused() || st.is_reloading.load(Ordering::Acquire) {
+            return None;
+        }
+        st.bookmark_seq = st.bookmark_seq.wrapping_add(1).max(1);
+        let label = format!("Bookmark {}", st.bookmark_seq);
+        let ev = eng.add_bookmark(label)?;
+        let elapsed_s = if let Some(ref rec) = st.live_rec {
+            rec.started_at.elapsed().as_secs()
+        } else {
+            eng.stats().buffered_seconds.round() as u64
+        };
+        let sub = format!("{}  •  {:02}:{:02}", ev.label, elapsed_s / 60, elapsed_s % 60);
+        diag::log_info("bookmark", &format!("Added timeline chapter marker: {}", sub));
+        Some((
+            st.cfg.monitor_index,
+            st.cfg.overlay_corner,
+            st.cfg.overlay_duration_ms.min(2200),
+            st.cfg.exclude_from_capture,
+            st.cfg.show_save_overlay,
+            st.cfg.play_save_sound,
+            st.cfg.save_sound_volume,
+            st.cfg.resolved_lang(),
+            sub,
+        ))
+    });
+
+    if let Some((mon, corner, dur_ms, exclude, show_ov, play_sound, vol, lang, sub)) = toast_info {
+        if play_sound {
+            sound::play_save_chime((vol * 0.7).clamp(0.0, 2.0));
+        }
+        if show_ov {
+            overlay::show_overlay_notification(
+                mon,
+                corner,
+                dur_ms,
+                exclude,
+                lang,
+                OverlayTone::Info,
+                i18n::strings(lang).ov_title_bookmark.to_string(),
+                sub,
+            );
         }
     }
 }
@@ -3134,6 +3371,7 @@ fn publish_telemetry(st: &DaemonState) {
         save_hotkey_ok: st.save_hotkey_ok,
         quick_save_hotkey_ok: st.quick_save_hotkey_ok,
         record_hotkey_ok: st.record_hotkey_ok,
+        bookmark_hotkey_ok: st.bookmark_hotkey_ok,
         target: target_short_summary(&st.cfg, lang),
         message: st.last_status_msg.clone(),
         last_saved: st.last_saved.clone(),
@@ -3302,6 +3540,7 @@ mod tests {
             save_hotkey_ok: AtomicBool::new(true),
             quick_save_hotkey_ok: AtomicBool::new(true),
             record_hotkey_ok: AtomicBool::new(true),
+            bookmark_hotkey_ok: AtomicBool::new(true),
             save_mailbox: Arc::new(Mutex::new(None)),
             save_worker: Mutex::new(None),
             hotkey_cfg: Mutex::new(HotkeyConfigBundle {
@@ -3309,7 +3548,9 @@ mod tests {
                 enable_quick_save: false,
                 quick_save_hk: hk.clone(),
                 enable_rec: false,
-                rec_hk: hk,
+                rec_hk: hk.clone(),
+                enable_bookmark: false,
+                bookmark_hk: hk,
             }),
             save_target: Mutex::new(None),
         })

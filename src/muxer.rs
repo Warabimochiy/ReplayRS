@@ -571,6 +571,10 @@ pub fn run_live_mp4_recording(
                             let _ = hybrid.push_audio(1, &a, rel);
                         }
                     }
+                    LivePacket::Bookmark(b) => {
+                        let rel = (b.pts_100ns - base_pts).max(0);
+                        hybrid.push_bookmark(rel, b.label);
+                    }
                     _ => {}
                 }
             }

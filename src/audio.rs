@@ -2,7 +2,7 @@ use crate::config::{AppConfig, AudioTrackMode};
 use crate::diag;
 use crate::ring_buffer::ReplayRingBuffer;
 use crate::telemetry::SharedTelemetry;
-use replayrs_core::SpscAudioRing;
+use replayrs_core::{MicDspChain, MicDspConfig, SpscAudioRing};
 #[cfg(test)]
 use replayrs_core::SPSC_CAP;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -362,6 +362,8 @@ impl AudioPipeline {
         let cap_mic = cfg.capture_mic_audio;
         let sys_vol = cfg.system_audio_volume;
         let mic_vol = cfg.mic_audio_volume;
+        let mic_dsp_enabled = cfg.mic_dsp_enabled;
+        let mic_gate_threshold_db = cfg.mic_gate_threshold_db;
         let track_mode = cfg.audio_track_mode;
         let bitrate_bps = cfg.audio_bitrate_kbps * 1000;
 
@@ -379,6 +381,8 @@ impl AudioPipeline {
                         cap_mic,
                         sys_vol,
                         mic_vol,
+                        mic_dsp_enabled,
+                        mic_gate_threshold_db,
                         track_mode,
                         bitrate_bps,
                         sys_buf,
@@ -1292,6 +1296,8 @@ fn run_audio_clock_and_encode(
     cap_mic: bool,
     sys_vol: f32,
     mic_vol: f32,
+    mic_dsp_enabled: bool,
+    mic_gate_threshold_db: f32,
     track_mode: AudioTrackMode,
     bitrate_bps: u32,
     sys_buf: Arc<SpscAudioRing>,
@@ -1356,10 +1362,20 @@ fn run_audio_clock_and_encode(
         )
         .ok();
 
+        let mut mic_dsp = if cap_mic && mic_dsp_enabled {
+            Some(MicDspChain::new(MicDspConfig {
+                sample_rate: AUDIO_SAMPLE_RATE as f32,
+                gate_threshold_db: mic_gate_threshold_db,
+                ..MicDspConfig::default()
+            }))
+        } else {
+            None
+        };
+
         let sys_unity = (sys_vol - 1.0).abs() < 1e-4;
-        let mic_unity = (mic_vol - 1.0).abs() < 1e-4;
+        let mic_direct_ok = (mic_vol - 1.0).abs() < 1e-4 && mic_dsp.is_none();
         let need_f32_sys = cap_sys && (!sys_unity || (cap_mic && !separate));
-        let need_f32_mic = cap_mic && (!mic_unity || (cap_sys && !separate));
+        let need_f32_mic = cap_mic && (!mic_direct_ok || (cap_sys && !separate));
 
         let mut sys_f32 = if need_f32_sys {
             vec![0.0f32; CHUNK_SAMPLES]
@@ -1399,6 +1415,9 @@ fn run_audio_clock_and_encode(
                     was_paused = true;
                     sys_state.reset();
                     mic_state.reset();
+                    if let Some(ref mut d) = mic_dsp {
+                        d.reset();
+                    }
                     sys_buf.clear_consumer();
                     mic_buf.clear_consumer();
                     if let Some(ref shm) = telemetry {
@@ -1413,6 +1432,9 @@ fn run_audio_clock_and_encode(
                 was_paused = false;
                 sys_state.reset();
                 mic_state.reset();
+                if let Some(ref mut d) = mic_dsp {
+                    d.reset();
+                }
                 seen_resume_gen = cur_resume_gen;
                 sys_buf.clear_consumer();
                 mic_buf.clear_consumer();
@@ -1437,6 +1459,9 @@ fn run_audio_clock_and_encode(
                 // re-anchor `clock_base_ns` to `active_now_ns` so post-jump tick 0 primes with 0ms offset.
                 sys_state.reset();
                 mic_state.reset();
+                if let Some(ref mut d) = mic_dsp {
+                    d.reset();
+                }
                 sys_buf.clear_consumer();
                 mic_buf.clear_consumer();
                 enc1.flush();
@@ -1510,7 +1535,7 @@ fn run_audio_clock_and_encode(
                     f32_to_i16_single_clip(&sys_f32, &mut pcm_out1);
                     pk
                 };
-                let ml_mr = if mic_unity {
+                let ml_mr = if mic_direct_ok {
                     pop_chunk_i16_direct(
                         &mic_buf,
                         &mut pcm_out2,
@@ -1519,15 +1544,21 @@ fn run_audio_clock_and_encode(
                         &mut mic_state,
                     )
                 } else {
-                    let pk = pop_chunk_f32(
+                    let mut pk = pop_chunk_f32(
                         &mic_buf,
                         &mut mic_f32,
                         &mut tmp_f32_i16,
                         &mut scratch_i16,
                         mic_vol,
-                        meter_on,
+                        meter_on && mic_dsp.is_none(),
                         &mut mic_state,
                     );
+                    if let Some(ref mut dsp) = mic_dsp {
+                        dsp.process_stereo_interleaved(&mut mic_f32);
+                        if meter_on {
+                            pk = peak_stereo_f32(&mic_f32);
+                        }
+                    }
                     f32_to_i16_single_clip(&mic_f32, &mut pcm_out2);
                     pk
                 };
@@ -1585,7 +1616,7 @@ fn run_audio_clock_and_encode(
                         mic_r = 0.0;
                     }
                     (false, true) => {
-                        let pk = if mic_unity {
+                        let pk = if mic_direct_ok {
                             pop_chunk_i16_direct(
                                 &mic_buf,
                                 &mut pcm_out1,
@@ -1594,15 +1625,21 @@ fn run_audio_clock_and_encode(
                                 &mut mic_state,
                             )
                         } else {
-                            let p = pop_chunk_f32(
+                            let mut p = pop_chunk_f32(
                                 &mic_buf,
                                 &mut mic_f32,
                                 &mut tmp_f32_i16,
                                 &mut scratch_i16,
                                 mic_vol,
-                                meter_on,
+                                meter_on && mic_dsp.is_none(),
                                 &mut mic_state,
                             );
+                            if let Some(ref mut dsp) = mic_dsp {
+                                dsp.process_stereo_interleaved(&mut mic_f32);
+                                if meter_on {
+                                    p = peak_stereo_f32(&mic_f32);
+                                }
+                            }
                             f32_to_i16_single_clip(&mic_f32, &mut pcm_out1);
                             p
                         };
@@ -1621,15 +1658,21 @@ fn run_audio_clock_and_encode(
                             meter_on,
                             &mut sys_state,
                         );
-                        let ml_mr = pop_chunk_f32(
+                        let mut ml_mr = pop_chunk_f32(
                             &mic_buf,
                             &mut mic_f32,
                             &mut tmp_f32_i16,
                             &mut scratch_i16,
                             mic_vol,
-                            meter_on,
+                            meter_on && mic_dsp.is_none(),
                             &mut mic_state,
                         );
+                        if let Some(ref mut dsp) = mic_dsp {
+                            dsp.process_stereo_interleaved(&mut mic_f32);
+                            if meter_on {
+                                ml_mr = peak_stereo_f32(&mic_f32);
+                            }
+                        }
                         sys_l = sl_sr.0;
                         sys_r = sl_sr.1;
                         mic_l = ml_mr.0;
@@ -2024,9 +2067,14 @@ fn pop_chunk_f32(
         return (0.0, 0.0);
     }
 
+    peak_stereo_f32(out)
+}
+
+#[inline]
+fn peak_stereo_f32(samples: &[f32]) -> (f32, f32) {
     let mut peak_l = 0.0f32;
     let mut peak_r = 0.0f32;
-    for pair in out.chunks_exact(2) {
+    for pair in samples.chunks_exact(2) {
         let al = pair[0].abs();
         let ar = pair[1].abs();
         if al > peak_l {

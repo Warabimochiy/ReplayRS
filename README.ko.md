@@ -29,40 +29,40 @@
 캡처부터 NV12 변환, 하드웨어 인코딩까지 GPU 메모리(VRAM) 내부에서 제로카피로 완결하며, 인코딩된 비트스트림만 청크 슬랩(`Arc<SlabChunk>`) RAM 링 버퍼에 보관합니다. 설정 UI는 별도의 자식 프로세스로 완전히 분리되어 있어, UI를 닫았을 때 상주 데몬의 전체 CPU 사용률은 **0.214%**(동일 PC의 AMD Adrenalin `AMDRSServ` 대비 **약 16배 경량**)에 불과합니다.
 
 <div align="center">
-  <img src="assets/benchmark_ko.svg" alt="ReplayRS v2.3.0 vs AMDRSServ 성능 벤치마크 비교 차트" width="100%" />
+  <img src="assets/benchmark_ko.svg" alt="ReplayRS v2.4.0 vs AMDRSServ 성능 벤치마크 비교 차트" width="100%" />
 </div>
 
 > **측정 환경 (동일 PC)**: Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / 듀얼 DisplayPort (`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` 세로)  
 > **동일 녹화 프로필**: `2560×1440@60fps` · HEVC `30 Mbps` · `360초` RAM 버퍼 · 오디오 `192 kbps` (AMD `HKCU:\Software\AMD\DVR`: `2026-12-27` 31.40초 실측, ReplayRS: 10초 샘플링 + 실제 클립 분석)
 
-| 측정 항목 | 기존 방식 (`AMDRSServ` / Adrenalin) | `ReplayRS v2.3.0` (UI 닫힘) | `ReplayRS v2.3.0` (UI 표시 · 무음) |
+| 측정 항목 | 기존 방식 (`AMDRSServ` / Adrenalin) | `ReplayRS v2.4.0` (UI 닫힘) | `ReplayRS v2.4.0` (UI 표시 · 무음) |
 | --- | :---: | :---: | :---: |
 | **상주 데몬 CPU (1코어 환산)** | `37.76–55.6%` (`AMDRSSrcExt` 포함 `38.71%`) | **`3.42%`** (약 11~16배 경량) | `5.43%` |
 | **상주 데몬 CPU (전체 16스레드)** | `2.36–3.5%` | **`0.214%`** | `0.339%` |
 | **상주 전용 VRAM (1440p60 HEVC)** | `1,855.09 MB` (전체 **`2,365.32 MB`**) | **`93.89 MB`** (**약 20~25분의 1**) | 소프트웨어 D2D HUD 누수 **`0.00 MB`** |
 | **GPU `Video Codec Engine` (1440p60 HEVC)** | `68.26%` (최대 `69.56%`) | **`13.03%`** (활성) / **`0.72–1.34%`** (5초 정지 참고치) | AMD 대비 **약 5~95배 절감** |
 | **GPU `3D` / `Compute` 엔진 사용률** | `Compute`: `1.90%` (`3D`: `0.00%`) | `3D`: **`0.52%`** (데스크톱 갱신 샘플) | `v2.1.1` 완전 정지 측정 시 `0.01%` |
-| **360초 / 1.35 GiB FastStart 저장 시간** | 비 FastStart (후미 `moov` · 미측정) | **`408.7 ms` (`3,375.3 MiB/s`)** | `v2.1.1` (`4.2–4.7 s`) 대비 **약 10배 고속** (단일 패스 MP4) |
+| **360초 / 1.35 GiB FastStart 저장 시간** | 비 FastStart (후미 `moov` · 미측정) | **`402.3 ms` (`3,429.3 MiB/s`)** | `v2.1.1` (`4.2–4.7 s`) 대비 **약 10배 고속** (단일 패스 MP4) |
 | **MP4 구조 / `stts` / AAC 드리프트** | 후미 `moov` · `colr`/`pasp` 없음 · `stts=45` (`16.602–16.667 ms`, `>17.5 ms = 0`)\* | **`moov@32` · `stts=1` (`10,814f`) · `0.000 ms/hr`**\*\* | `pasp` · `colr` · `hvcC` · `esds` 검증 |
 | **6분 1440p60 HEVC 피크 IDR (1초 GOP)** | `2,174.5 KB` (평균 `957.3 KB` · 데스크톱 `10.4 Mbps`)\* | **`1,355 KB` (평균 `623 KB` · 게임 `30 Mbps`)** | **피크 `-37.7%`** (1.0초 VBV 스무딩) |
 | **Win11 EcoQoS / 외부 런타임 의존** | `Ctrl=0x0` (기본) · `VCRUNTIME140` + Qt6 80개 + WebEngine | **`StateMask=0x0` (해제) / `VCRUNTIME140` 의존 0** | `+crt-static` 단독 실행 |
 | **유휴 시 SSD 쓰기** | `0 ops / 0 B` (RAM 버퍼 모드) | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
 | **설정 UI CPU / 메모리** | `0.000%` / `502.86 MB` WS (`992.78 MB` Priv + `404.76 MB` VRAM 상주) | **`0.000%` / `0 MB`** (미실행) | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
 | **상주 Private RAM / 핸들 / 스레드** | `854.4 MB` / `2,147` / `112` (전체 `2.10 GB` / `8,428` / `297`) | `~82–87 MB` WS / **`1,333` 핸들** | — |
-| **설치 / 바이너리 크기** | `559.6 MB` (`CNext` · UI 258 DLL 로드) | **`~5.7 MB`** 단일 `.exe` (설치 파일 `5.74 MiB`) | **약 98배 소형** |
+| **설치 / 바이너리 크기** | `559.6 MB` (`CNext` · UI 258 DLL 로드) | **`~5.6 MB`** 단일 `.exe` (설치 파일 `5.74 MiB`) | **약 99배 소형** |
 
 <sub>\* AMD 샘플: `unknown_replay_2026.12.27-21.45.mp4` (`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB, `>17.5 ms = 0`, 361 IDR). \*\* ReplayRS 실녹화: `VALORANT_2026-12-26_22-28-14.mp4` (1440p60 HEVC / 180.23 s, `>17.5 ms = 0`). 4개 프로세스 상세 내역은 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) 참고.</sub>
 
 <details>
-<summary><strong>버전별 최적화 추이 보기 (프로토타입 → v1.0 → v2.0.0 → v2.3.0)</strong></summary>
+<summary><strong>버전별 최적화 추이 보기 (프로토타입 → v1.0 → v2.0.0 → v2.4.0)</strong></summary>
 
-| 항목 | 기존 / 구버전 | `ReplayRS v2.3.0` | 개선 폭 |
+| 항목 | 기존 / 구버전 | `ReplayRS v2.4.0` | 개선 폭 |
 | --- | :---: | :---: | :---: |
-| 캡처 상주 CPU (스핀 루프 → `v1.0` → `v2.3.0`) | `~20%` (1C) → `7.20%` (`0.45%` 전체) | **`3.42%`** (`0.214%` 전체) | **`v1.0` 대비 `-52.4%`** |
-| 유휴 시 디스크 쓰기 (`v1.0` 초기 → `v2.3.0`) | `5 ops / 5 s` (상태 파일 쓰기) | **`0 ops / 0 B`** | **유휴 쓰기 완전 제거** |
-| 상주 전용 VRAM (`v2.2.0` → `v2.3.0`) | `127.88 MB` (NV12 12–16 / WGC 3) | **`93.89 MB`** (NV12 6–8 / WGC 2) | **`-33.99 MB` (`-26.6%`)** |
-| 1440p60 HEVC 활성 / 정지 VCN | `38.0–38.9%` (상시) | **활성 `13.03%` / 완전 정지 `0.72–1.34%`** | **`-66%` ~ `-97%`** |
-| 360초 / 1.35 GiB FastStart 저장 | `4.2–4.7 s` (`IMFSinkWriter` + 2패스 재작성) | **`408.7 ms` (`3,375.3 MiB/s`)** (단일 패스 `mp4_fast`) | **약 10배 고속 (저장 지연 해소)** |
+| 캡처 상주 CPU (스핀 루프 → `v1.0` → `v2.4.0`) | `~20%` (1C) → `7.20%` (`0.45%` 전체) | **`3.42%`** (`0.214%` 전체) | **`v1.0` 대비 `-52.4%`** |
+| 유휴 시 디스크 쓰기 (`v1.0` 초기 → `v2.4.0`) | `5 ops / 5 s` (상태 파일 쓰기) | **`0 ops / 0 B`** | **유휴 쓰기 완전 제거** |
+| 상주 전용 VRAM (`v2.2.0` → `v2.4.0`) | `127.88 MB` (NV12 12–16 / WGC 3) | **`93.89 MB`** (NV12 6–8 / WGC 2) | **`-33.99 MB` (`-26.6%`)** |
+| 1440p60 HEVC 활성 / 정지 VCN | `38.0–38.9%` (상시) | **활성 `13.03%` / 완전 정지 `0.00–1.34%`** | **`-66%` ~ `-100%`** |
+| 360초 / 1.35 GiB FastStart 저장 | `4.2–4.7 s` (`IMFSinkWriter` + 2패스 재작성) | **`402.3 ms` (`3,429.3 MiB/s`)** (단일 패스 `mp4_fast`) | **약 10배 고속 (저장 지연 해소)** |
 | MP4 `stts` 엔트리 / AAC PTS 드리프트 | `20,951`개 / `5.625 ms/hr` | **`1`개 (`16.667 ms`) / `0.000 ms/hr`** | **유리수 그리드 PTS + SPSC 오디오** |
 | 설정 UI 유휴 CPU / Working Set | `~9.3%` (1C) / JA `144.3 MB` · ZH `212.7 MB` | **`0.000%`** / **JA `88.7–98.0 MB`** · **ZH `91.1 MB`** | **유휴 재그리기 0 / `-32% ~ -57%`** |
 | 오디오 드리프트 & Win11 스케줄링 | Mutex 큐 / 기본 EcoQoS | **락프리 SPSC + 최소 깊이 PLL / `StateMask=0`** | **끊김 방지 · E코어 제한 해제** |
@@ -97,8 +97,8 @@
 | --- | --- |
 | **캡처** | 전체 모니터 (`DXGI` 커서 즉시 재시도 + 하이브리드 GPU 시 `WGC` 자동 폴백) · 특정 창 (**PUBG 등 독점 전체 화면 최소화 `[Min]` 및 가상 데스크톱 감지** / WGC 지연 연결 및 복원 자동 재연결) · 멀티 모니터 혼합 DPI 드래그 영역 지정 (`Region`) · 하드웨어 HDR→SDR 톤 매핑 · `15–120 fps` |
 | **인코딩 & 버퍼** | **AV1 / HEVC / H.264** · 멀티 벤더 HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · **EcoQoS 해제 (`StateMask=0`) + MMCSS + 선택적 `+1` GPU 우선순위** · 최적화 NV12 풀 (`6–8`, 큐 `3–5`) & WGC `2` 버퍼 (`93.89 MB` VRAM) · `ICodecAPI::IsModifiable` 준수 / `Speed`·`Balanced` / 선택 `DPB=1` · **정지 화면 스마트 VFR (`Trim()` 병행)** · 유리수 그리드 `60.000 fps` · `5–600초` RAM 버퍼 |
-| **오디오** | 이벤트 기반 **WASAPI** (시스템 오디오 + 마이크 동시 녹음) · **락프리 SPSC 링 (`32,768` 샘플) + 22 ms 오프셋 보정 최소 큐 깊이 EMA 드리프트 PLL + 유리수 AAC PTS (`0.000 ms/hr` 드리프트)** · `DATA_DISCONTINUITY` 모니터링 · 기본 장치 자동 추적 · 블루투스 HFP / 5.1·7.1 리샘플러 · ISO 표준 1/2트랙 AAC-LC (`System Audio` / `Microphone`) |
-| **저장 & 수동 녹화** | **순수 Rust 단일 패스 FastStart MP4** (1.35 GiB **`408.7 ms`**) · **크래시 내성 순수 Rust Hybrid MP4 수동 녹화** (1초 GOP 순차 플러시 · 정지 시 ms급 제로카피 Soft-Remux · 미완료 MP4 복구 UI) · **청크 슬랩 링 버퍼 (`Arc<SlabChunk>`, 힙 할당 >99% 절감)** · **보조 빠른 저장 단축키 (최근 30초 · 추가 RAM 0)** · **무손실 1초 GOP 트리밍 & `CF_HDROP` 클립보드 복사 (Discord `Ctrl+V` 즉시 전송)** · 절전/잠금/배터리 자동 일시정지 & 5초 MFT 멈춤 감시 |
+| **오디오** | 이벤트 기반 **WASAPI** (시스템 오디오 + 마이크 동시 녹음) · **락프리 SPSC 링 (`32,768` 샘플) + 22 ms 오프셋 보정 최소 큐 깊이 EMA 드리프트 PLL + 유리수 AAC PTS (`0.000 ms/hr` 드리프트)** · **순수 Rust 마이크 DSP (80Hz HPF + 150ms 홀드 노이즈 게이트 + 컴프레서/리미터)** · `DATA_DISCONTINUITY` 모니터링 · 기본 장치 자동 추적 · 블루투스 HFP / 5.1·7.1 리샘플러 · ISO 표준 1/2트랙 AAC-LC (`System Audio` / `Microphone`) |
+| **저장 & 수동 녹화** | **순수 Rust 단일 패스 FastStart MP4** (1.35 GiB **`402.3 ms`**) · **크래시 내성 순수 Rust Hybrid MP4 수동 녹화** (1초 GOP 순차 플러시 · 정지 시 ms급 제로카피 Soft-Remux · 미완료 MP4 복구 UI) · **청크 슬랩 링 버퍼 (`Arc<SlabChunk>`, 힙 할당 >99% 절감)** · **보조 빠른 저장 단축키 (최근 30초 · 추가 RAM 0) & 타임라인 북마크 (QuickTime MP4 챕터 마커)** · **무손실 1초 GOP 트리밍 · 원클릭 Discord 10/20 MiB 자동 압축 & `CF_HDROP` 클립보드 복사 (Discord `Ctrl+V` 즉시 전송)** · 절전/잠금/배터리/프라이버시 자동 일시정지 & 5초 MFT 멈춤 감시 |
 | **UI · HUD · 트레이 · 업데이트** | Apple HIG × Fluent 2 × Linear 7페이지 다크 설정 UI (`Ctrl+K` 다국어 검색 · 실시간 반영) · **앱 내 버전 표시 및 WinHTTP + SHA-256 자동 업데이트** · **소프트웨어 Direct2D** 아크릴 알림 HUD 및 `● REC` 배지 (VRAM 누수 `0.00 MB` · 녹화 제외 기본 ON) · 자가 복구 3상태 트레이 · 합성 효과음 "Velvet Double Tap" |
 | **다국어 & 마이그레이션** | **4개 언어 런타임 즉시 전환** (`Auto` / `JA` / `EN` / `ZH-CN` / `KO`) · 포터블 모드 · 기존 `AmdReplayRS` 설정 및 자동 실행 자동 마이그레이션 |
 
@@ -137,7 +137,7 @@ flowchart TB
     ENC["Async HW MFT Encoder · EcoQoS 해제 + MMCSS<br/>(AMD / NVIDIA / Intel / DX12 · SW 폴백)"]
     AUDIO["WASAPI Loopback & Mic · 락프리 SPSC<br/>(2048프레임 AAC-LC · 최소 깊이 PLL · 유리수 PTS)"]
     RING["Chunked Slab RAM Ring (Arc&lt;SlabChunk&gt;)<br/>0 ops / 0 B 유휴 SSD 쓰기"]
-    MUX["단일 패스 FastStart MP4 &amp; 크래시 내성 Hybrid MP4<br/>(408.7 ms / 1.35 GiB · 제로카피 Soft-Remux)"]
+    MUX["단일 패스 FastStart MP4 &amp; 크래시 내성 Hybrid MP4<br/>(402.3 ms / 1.35 GiB · 챕터 · Soft-Remux)"]
     CAP -->|"VRAM 제로카피"| VP -->|"SlotLease / IMFTrackedSample"| ENC
     ENC --> RING
     AUDIO --> RING
@@ -159,7 +159,7 @@ flowchart TB
 | <img src="assets/app_preview_256.png" alt="Active Icon" width="68" /> | <img src="assets/icon_rec_preview_128.png" alt="Live Recording Icon" width="68" /> | <img src="assets/icon_pause_preview_128.png" alt="Paused Icon" width="68" /> |
 | 옵시디언 + 루비 코어 | 발광 루비 림 + 강조 코어 | 차분한 그래파이트 + 일시 정지 바 |
 
-전체 컬러 토큰과 `crates/replayrs-core` + 26개 모듈의 상세 설계는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)(영문)를 참고하세요.
+전체 컬러 토큰과 `crates/replayrs-core` + 27개 모듈의 상세 설계는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)(영문)를 참고하세요.
 
 ---
 
@@ -174,7 +174,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ 실기 검증됨 | Windows 11 Pro 26H2 (Build 26300)에서 전체 기능 및 프로파일링 확인 |
 | **OS** | Windows 10 (1809–22H2) | 🧪 구현됨 · 실기 미검증 | Build 판별 및 API 폴백 구현됨. 물리 Win10 PC 종합 검증 미실시 |
-| **아키텍처** | x64 (`x86_64`) & x86 (`i686`) | ✅ 실기 검증됨 | 양 타깃 CI (`VCRUNTIME140` 제로 검증 + Linux Miri 코어 검증) 및 69/69 워크스페이스 유닛 테스트 (루트 65 + `replayrs-core` 4), x64 실기 HW + `ffmpeg` E2E 검증 완료 |
+| **아키텍처** | x64 (`x86_64`) & x86 (`i686`) | ✅ 실기 검증됨 | 양 타깃 CI (`VCRUNTIME140` 제로 검증 + Linux Miri 코어 검증) 및 78/78 워크스페이스 유닛 테스트 (루트 71 + `replayrs-core` 7), x64 실기 HW + `ffmpeg` 12/12 E2E 검증 완료 (Hybrid 복구·무손실 트림·Discord 10MB 압축·MP4 챕터 포함) |
 | **아키텍처** | ARM64 (`aarch64`) | ⚠️ 미검증 | Win11 ARM64에서 x64 에뮬레이션으로 설치 가능. 네이티브 빌드 미검증 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 실기 검증됨 | Radeon RX 9070 XT에서 H.264 / HEVC / AV1 HW 녹화 및 리플레이 확인 (VRAM `93.89 MB`) |
 | **GPU** | NVIDIA (NVENC) | ✅ 테스터 검증됨 | NVIDIA GeForce RTX 5070 Ti 환경에서 테스터 동작 검증 완료 |
@@ -200,7 +200,7 @@ flowchart TB
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# 하드웨어 독립 워크스페이스 유닛 테스트 69건 (루트 65 + replayrs-core 4) / 실기 E2E 테스트 11건 (HW 10 + WinHTTP 1)
+# 하드웨어 독립 워크스페이스 유닛 테스트 78건 (루트 71 + replayrs-core 7) / 실기 E2E 테스트 12건 (HW 11 + WinHTTP 1)
 cargo test --workspace
 cargo test -- --ignored --test-threads=1
 

@@ -231,6 +231,8 @@ pub struct AppConfig {
     pub mp4_faststart: bool,
     pub idle_vfr_power_save: bool,
     pub auto_pause_on_battery: bool,
+    pub privacy_auto_pause: bool,
+    pub privacy_auto_pause_apps: String,
     pub play_save_sound: bool,
     pub save_sound_volume: f32, // 0.0..2.0
     pub show_save_overlay: bool,
@@ -244,6 +246,8 @@ pub struct AppConfig {
     pub quick_save_hotkey: HotkeyConfig,
     pub enable_record_hotkey: bool,
     pub record_hotkey: HotkeyConfig,
+    pub enable_bookmark_hotkey: bool,
+    pub bookmark_hotkey: HotkeyConfig,
 
     // Video & Capture Target
     pub capture_target: CaptureTargetMode,
@@ -281,8 +285,32 @@ pub struct AppConfig {
     pub capture_mic_audio: bool,
     pub mic_audio_device_id: String, // empty = Windows Default
     pub mic_audio_volume: f32,       // 0.0..2.0
+    pub mic_dsp_enabled: bool,
+    pub mic_gate_threshold_db: f32, // -80.0..-6.0 dBFS
     pub audio_track_mode: AudioTrackMode,
     pub audio_bitrate_kbps: u32, // 96 / 128 / 160 / 192
+}
+
+pub const DEFAULT_PRIVACY_PAUSE_APPS: &str =
+    "1password, bitwarden, keepass, keepassxc, lastpass, enpass, dashlane, nordpass, protonpass";
+
+/// Check whether a foreground executable stem matches any entry in the user's comma/semicolon-
+/// separated privacy auto-pause list (case-insensitive, tolerates optional `.exe` suffix).
+pub fn matches_privacy_app(exe_stem: &str, csv_list: &str) -> bool {
+    let clean_stem = exe_stem
+        .trim()
+        .trim_end_matches(".exe")
+        .trim_end_matches(".EXE");
+    if clean_stem.is_empty() {
+        return false;
+    }
+    csv_list.split([',', ';', '\n']).any(|entry| {
+        let e = entry
+            .trim()
+            .trim_end_matches(".exe")
+            .trim_end_matches(".EXE");
+        !e.is_empty() && clean_stem.eq_ignore_ascii_case(e)
+    })
 }
 
 impl Default for AppConfig {
@@ -300,6 +328,8 @@ impl Default for AppConfig {
             mp4_faststart: true,
             idle_vfr_power_save: true,
             auto_pause_on_battery: false,
+            privacy_auto_pause: false,
+            privacy_auto_pause_apps: DEFAULT_PRIVACY_PAUSE_APPS.to_string(),
             play_save_sound: true,
             save_sound_volume: 1.0,
             show_save_overlay: true,
@@ -322,6 +352,13 @@ impl Default for AppConfig {
                 alt: true,
                 shift: false,
                 vk_code: 0x78, // VK_F9
+            },
+            enable_bookmark_hotkey: false,
+            bookmark_hotkey: HotkeyConfig {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                vk_code: 0x42, // 'B'
             },
 
             capture_target: CaptureTargetMode::Monitor,
@@ -358,6 +395,8 @@ impl Default for AppConfig {
             capture_mic_audio: true,
             mic_audio_device_id: String::new(),
             mic_audio_volume: 1.0,
+            mic_dsp_enabled: false,
+            mic_gate_threshold_db: -42.0,
             audio_track_mode: AudioTrackMode::MixedSingleTrack,
             audio_bitrate_kbps: 192,
         }
@@ -407,6 +446,9 @@ impl AppConfig {
             || self.capture_mic_audio != other.capture_mic_audio
             || self.mic_audio_device_id != other.mic_audio_device_id
             || (self.mic_audio_volume - other.mic_audio_volume).abs() > 0.001
+            || self.mic_dsp_enabled != other.mic_dsp_enabled
+            || (self.mic_dsp_enabled
+                && (self.mic_gate_threshold_db - other.mic_gate_threshold_db).abs() > 0.1)
             || self.audio_track_mode != other.audio_track_mode
             || self.audio_bitrate_kbps != other.audio_bitrate_kbps
     }
@@ -449,6 +491,8 @@ impl AppConfig {
         def.quick_save_duration_sec = self.quick_save_duration_sec;
         def.record_hotkey = self.record_hotkey.clone();
         def.enable_record_hotkey = self.enable_record_hotkey;
+        def.bookmark_hotkey = self.bookmark_hotkey.clone();
+        def.enable_bookmark_hotkey = self.enable_bookmark_hotkey;
         def.auto_start_windows = self.auto_start_windows;
         def.sanitize();
         def
@@ -475,6 +519,11 @@ impl AppConfig {
             self.mic_audio_volume.clamp(0.0, 2.0)
         } else {
             1.0
+        };
+        self.mic_gate_threshold_db = if self.mic_gate_threshold_db.is_finite() {
+            self.mic_gate_threshold_db.clamp(-80.0, -6.0)
+        } else {
+            -42.0
         };
         self.save_sound_volume = if self.save_sound_volume.is_finite() {
             self.save_sound_volume.clamp(0.0, 2.0)
@@ -971,5 +1020,23 @@ video_bitrate_mbps = 25
         changed = cfg.clone();
         changed.gpu_priority_boost = true;
         assert!(cfg.requires_engine_restart(&changed));
+    }
+
+    #[test]
+    fn privacy_app_matcher_and_new_v240_fields() {
+        assert!(matches_privacy_app("1Password", DEFAULT_PRIVACY_PAUSE_APPS));
+        assert!(matches_privacy_app("KeePassXC.exe", DEFAULT_PRIVACY_PAUSE_APPS));
+        assert!(matches_privacy_app("bitwarden", "obs64.exe; Bitwarden , keepass"));
+        assert!(!matches_privacy_app("TslGame", DEFAULT_PRIVACY_PAUSE_APPS));
+        assert!(!matches_privacy_app("", DEFAULT_PRIVACY_PAUSE_APPS));
+
+        let a = AppConfig::default();
+        let mut b = a.clone();
+        b.privacy_auto_pause = true;
+        b.enable_bookmark_hotkey = true;
+        assert!(!a.requires_engine_restart(&b));
+
+        b.mic_dsp_enabled = true;
+        assert!(a.requires_engine_restart(&b));
     }
 }

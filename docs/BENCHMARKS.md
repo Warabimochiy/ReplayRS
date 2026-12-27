@@ -1,6 +1,6 @@
 # ReplayRS Benchmarks & Optimization Log
 
-This document records all live hardware measurements collected during the development of **ReplayRS v2.0.0 – v2.3.0**, including direct head-to-head comparisons against conventional instant replay (`AMDRSServ`) and the version-by-version CPU, GPU/VCN, VRAM, frame-pacing, audio-continuity, and save-latency optimization progression.
+This document records all live hardware measurements collected during the development of **ReplayRS v2.0.0 – v2.4.0**, including direct head-to-head comparisons against conventional instant replay (`AMDRSServ`) and the version-by-version CPU, GPU/VCN, VRAM, frame-pacing, audio-continuity, and save-latency optimization progression.
 
 ---
 
@@ -38,13 +38,13 @@ All measurements below were captured on the **same physical Windows PC**:
 
 Measured with AMD Adrenalin Instant Replay re-enabled under the **exact same capture profile** (`HKCU:\Software\AMD\DVR`: `FileEncoderType = HEVC`, `FileCustomResolution = InGame` [`2560×1440`], `FileCustomFrameRate = 60`, `FileCustomBitrate = 30000` kbps, `InstantReplayDuration = 360` s, `InstantReplayBufferLocation = 1` [RAM], `FileAudioBitRate = 192` kbps, `DesktopRecordingEnabled = 1`):
 
-| Measurement | AMD Adrenalin (`AMDRSServ` / Full Suite) | `ReplayRS v2.3.0` (UI Closed) | Delta / Notes |
+| Measurement | AMD Adrenalin (`AMDRSServ` / Full Suite) | `ReplayRS v2.4.0` (UI Closed) | Delta / Notes |
 | --- | :---: | :---: | --- |
 | **Daemon CPU (1-Core / 16T)** | `37.76%` / `2.360%` (`38.71%` / `2.419%` w/ `AMDRSSrcExt`; `~55.6%` in earlier 10 s sample) | **`3.42%`** / **`0.214%`** | **~11×–16× lighter** |
 | **Dedicated VRAM (1440p60 HEVC)** | `1,855.09 MB` (`AMDRSServ`; `2,365.32 MB` full suite, + `130.22 MB` shared) | **`93.89 MB`** | **~20×–25× less VRAM** (`-1,761 MB` to `-2,271 MB`) |
 | **GPU `Video Codec Engine` (1440p60 HEVC)** | `68.26%` avg (max `69.56%`) | **`13.03%`** active / **`0.72–1.34%`** 5 s static ref. | **~5.2× lower active / ~51–95× lower static** |
 | **GPU `3D` / `Compute` Engine** | `Compute 0`: `1.90%` avg (max `1.91%`), `3D`: `0.00%` | `3D`: **`0.52%`** (active desktop) / **`0.01%`** (static ref.) | No compute shader overhead in ReplayRS |
-| **360 s / 1.35 GiB FastStart Save Time** | `—` (unmeasured; Non-FastStart `moov` at EOF) | **`408.7 ms` (`3,375.3 MiB/s`)** | Pure-Rust 1-pass `mp4_fast` |
+| **360 s / 1.35 GiB FastStart Save Time** | `—` (unmeasured; Non-FastStart `moov` at EOF) | **`402.3 ms` (`3,429.3 MiB/s`)** | Pure-Rust 1-pass `mp4_fast` |
 | **MP4 Container / `stts` / AAC Drift** | Non-FastStart (`ftyp→free→mdat→moov@EOF`), no `colr`/`pasp`, `stts=45` (`16.602–16.667 ms`, `>17.5 ms = 0`), video `360.015 s` / audio `359.936 s`\* | **FastStart (`moov@32`)**, `hvcC`+`esds`+`colr`+`pasp`, **`stts=1` (`10,814 × 16.667 ms`)**, **`0.000 ms/hr`** AAC drift\*\* | Read-only inspection of saved clips |
 | **6-Min 1440p60 HEVC Peak IDR Keyframe (1 s GOP)** | `2,174.5 KB` peak (`avg 957.3 KB`, `10.4 Mbps` desktop)\* | **`1,355 KB` peak (`avg 623 KB`, `30 Mbps` gameplay)** | **`-37.7%` smaller peak IDR spike** (1.0 s VBV buffer smoothing) |
 | **Win11 EcoQoS (`ProcessPowerThrottling`)** | `ControlMask=0x0 StateMask=0x0` (default OS policy) | **`ControlMask=0x5 StateMask=0x0`** (explicit opt-out) | Prevents E-core / timer throttling on hybrid CPUs |
@@ -52,7 +52,7 @@ Measured with AMD Adrenalin Instant Replay re-enabled under the **exact same cap
 | **Idle SSD Writes** | `0 ops / 0 B` (RAM buffer mode) | **`0 ops / 0 B`** | Both keep ring buffer in RAM |
 | **Settings UI CPU / Resident Memory** | `RadeonSoftware`: `0.000%` / `502.86 MB` WS (`992.78 MB` Priv + `404.76 MB` VRAM, stays resident when closed) | **`0.000%` / `0 MB`** (closed) · `88.7–98.0 MB` WS (open) | Fully isolated child process |
 | **Private RAM / Handles / Threads** | `AMDRSServ`: `854.36 MB` Priv / `2,147` handles / `112` threads (suite: **`2,102.40 MB` Priv / `8,428` handles / `297` threads**) | Daemon `~82–87 MB` WS / **`1,333` handles** | Orders of magnitude fewer OS resources |
-| **Install / Binary Footprint** | `559.6 MB` (`CNext` dir; `RadeonSoftware.exe` `27.96 MB`, `AMDRSServ.exe` `2.55 MB`) | **`~5.7 MB`** single `.exe` (`5.74 MiB` installer) | **~98× smaller** footprint |
+| **Install / Binary Footprint** | `559.6 MB` (`CNext` dir; `RadeonSoftware.exe` `27.96 MB`, `AMDRSServ.exe` `2.55 MB`) | **`~5.6 MB`** single `.exe` (`5.74 MiB` installer) | **~99× smaller** footprint |
 
 \* *AMD clip sample*: `unknown_replay_2026.12.27-21.45.mp4` (`2560×1440@60fps` HEVC Main, `360.015 s`, `447.37 MB`, `21,601` frames, `361` keyframes / `1.00 s` GOP, `>17.5 ms = 0`, saved directly by AMD ReLive).  
 \*\* *ReplayRS clip sample*: `VALORANT_2026-12-26_22-28-14.mp4` (`2560×1440@60fps` HEVC Main, `180.23 s`, `749.79 MB`, real-world gameplay; `>17.5 ms = 0`, AAC `stts=1` `8,443 × 21.333 ms`).
@@ -143,6 +143,21 @@ Measured on the same `2560×1440 @ 60 fps` HEVC `30 Mbps` / RX 9070 XT testbed (
 | **Test Suite** | `40` unit / `9` HW E2E | **`49` unit (x64 & x86) / `10/10` E2E (`40.80s`)** | `0` warnings; `0` drops; `max_gap=16.7 ms`; `gaps>25 ms=0`; ISO `0:a:0` (`default=1`) verified |
 
 > **Honest measurement note**: During the `v2.3.0` 3 s desktop sampling window, the display was receiving live updates, so `eng_0_engtype_3d` measured `0.515–0.518%` and post-7 s `Video Codec Engine` measured `13.193%` (compared with the `v2.1.1` completely untouched static screen test of `0.72–1.34%` VCN and `0.01%` 3D). `WASAPI DATA_DISCONTINUITY observed (count=1)` appeared once immediately upon stream open and did not increment during continuous capture.
+
+### F. `v2.3.0` → `v2.4.0` Crash-Resilience, Slab Pool, Discord Auto-Compression & Verification Summary
+
+Measured on the same `2560×1440 @ 60 fps` HEVC `30 Mbps` / RX 9070 XT testbed (`12/12` release E2E tests, live `v2.4.0` daemon verification, and PE import audit on both x64 and x86):
+
+| Metric | `v2.3.0` | `v2.4.0` | Notes |
+| --- | :---: | :---: | --- |
+| **Dedicated VRAM (Live Daemon, 1440p60 HEVC)** | `93.89 MB` | **`93.89 MB`** | Zero VRAM regression; `VCN = 0.00%` static idle |
+| **360 s / 1.35 GiB FastStart Save Time** | `408.7 ms` (`3,375.3 MiB/s`) | **`402.3 ms` (`3,429.3 MiB/s`)** | `21.1 ms` index · `0.8 ms` `moov` · `0.1 ms` `set_len` · `379.9 ms` write+flush |
+| **Ring Buffer Heap Allocations (Multi-Hour)** | Per-packet `Arc<[u8]>` | **Chunked `SlabPool` (`Arc<SlabChunk>`)** | **>99% fewer heap allocations** (`2 MiB` x64 / `1 MiB` x86 slabs), Miri-verified |
+| **Live Recording Crash Resilience** | Progressive `IMFSinkWriter` | **Pure-Rust Hybrid MP4 + Repair UI** | 1 s GOP `moof+mdat` flush + ms-level zero-copy Soft-Remux; verified w/ HW crash truncation + `ffmpeg -v error` |
+| **1-Click Discord 10 MiB Compression (1440p60 → 1080p60)** | — | **`3.12 s` (`1.46 MiB`, FastStart)** | Isolated `--settings` UI (`0%` daemon impact, zero FFmpeg, `ffmpeg -v error` 0 errors) |
+| **MP4 Chapter Markers (`tref/chap` + `text`)** | — | **Verified via `ffmpeg -i`** | Zero overhead when unused; UTF-8 titles parsed cleanly by `ffmpeg` / VLC / Resolve |
+| **Release Binary Size (`llvm-mingw`, zero CRT DLL)** | x64 `5.67 MB` | **x64 `5.64 MB` (`5,911,552 B`) · x86 `5.56 MB` (`5,828,608 B`)** | Zero `VCRUNTIME140.dll` / `MSVCP140.dll` across both architectures |
+| **Test Suite & Static Analysis** | `49` unit / `10/10` E2E | **`78/78` unit (x64 & x86) · `12/12` E2E (`59.90 s`) · Linux Miri + Clippy** | `71` root + `7` `replayrs-core` (incl. `MicDspChain`), `0` warnings, `0` drops |
 
 ---
 

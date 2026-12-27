@@ -38,7 +38,7 @@ struct SharedTelemetryLayout {
     save_hotkey_ok: AtomicU32,
     quick_save_hotkey_ok: AtomicU32,
     record_hotkey_ok: AtomicU32,
-    _reserved_pad: AtomicU32,
+    bookmark_hotkey_ok: AtomicU32,
     sys_peak_l_bits: AtomicU32,
     sys_peak_r_bits: AtomicU32,
     mic_peak_l_bits: AtomicU32,
@@ -76,6 +76,7 @@ pub struct TelemetrySnapshot {
     pub save_hotkey_ok: bool,
     pub quick_save_hotkey_ok: bool,
     pub record_hotkey_ok: bool,
+    pub bookmark_hotkey_ok: bool,
     pub target: String,
     pub message: String,
     pub last_saved: String,
@@ -104,6 +105,7 @@ impl Default for TelemetrySnapshot {
             save_hotkey_ok: true,
             quick_save_hotkey_ok: true,
             record_hotkey_ok: true,
+            bookmark_hotkey_ok: true,
             target: String::new(),
             message: String::new(),
             last_saved: String::new(),
@@ -265,6 +267,7 @@ impl SharedTelemetry {
                 layout.save_hotkey_ok.store(1, Ordering::Relaxed);
                 layout.quick_save_hotkey_ok.store(1, Ordering::Relaxed);
                 layout.record_hotkey_ok.store(1, Ordering::Relaxed);
+                layout.bookmark_hotkey_ok.store(1, Ordering::Relaxed);
                 layout.version.store(SHM_VERSION, Ordering::Relaxed);
                 layout.magic.store(SHM_MAGIC, Ordering::Release);
             }
@@ -377,6 +380,8 @@ impl SharedTelemetry {
                 .store(snap.quick_save_hotkey_ok as u32, Ordering::Relaxed);
             (*p).record_hotkey_ok
                 .store(snap.record_hotkey_ok as u32, Ordering::Relaxed);
+            (*p).bookmark_hotkey_ok
+                .store(snap.bookmark_hotkey_ok as u32, Ordering::Relaxed);
 
             // Seqlock write for string fields (odd = writing, even = stable) with proper memory fences
             let s = (*p).seq.load(Ordering::Relaxed);
@@ -430,6 +435,7 @@ impl SharedTelemetry {
                 save_hotkey_ok: (*p).save_hotkey_ok.load(Ordering::Relaxed) != 0,
                 quick_save_hotkey_ok: (*p).quick_save_hotkey_ok.load(Ordering::Relaxed) != 0,
                 record_hotkey_ok: (*p).record_hotkey_ok.load(Ordering::Relaxed) != 0,
+                bookmark_hotkey_ok: (*p).bookmark_hotkey_ok.load(Ordering::Relaxed) != 0,
                 ..Default::default()
             };
 

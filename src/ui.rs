@@ -10,6 +10,7 @@ use crate::devices::{
     matches_target_window, AudioDeviceInfo, MonitorInfo, WindowInfo,
 };
 use crate::diag;
+use crate::discord_compress::{self, DiscordCompressReport};
 use crate::hybrid_mp4;
 use crate::i18n::{self, Language, ResolvedLang};
 use crate::mp4_trim;
@@ -26,8 +27,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -137,6 +139,20 @@ enum HotkeyCaptureTarget {
     SaveReplay,
     QuickSave,
     RecordToggle,
+    Bookmark,
+}
+
+enum DiscordCompressEvent {
+    Progress(f32),
+    Finished(Result<DiscordCompressReport, String>),
+}
+
+struct ActiveDiscordJob {
+    file_name: String,
+    target_mib: u32,
+    progress: f32,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<DiscordCompressEvent>,
 }
 
 #[derive(Clone)]
@@ -366,18 +382,24 @@ struct HotkeyConflictCache {
     quick_save_enabled: bool,
     rec_hk: HotkeyConfig,
     rec_enabled: bool,
+    bookmark_hk: HotkeyConfig,
+    bookmark_enabled: bool,
     saved_save_hk: HotkeyConfig,
     saved_quick_save_hk: HotkeyConfig,
     saved_quick_save_enabled: bool,
     saved_rec_hk: HotkeyConfig,
     saved_rec_enabled: bool,
+    saved_bookmark_hk: HotkeyConfig,
+    saved_bookmark_enabled: bool,
     live_save_ok: bool,
     live_quick_save_ok: bool,
     live_rec_ok: bool,
+    live_bookmark_ok: bool,
     daemon_running: bool,
     save_warning: Option<String>,
     quick_save_warning: Option<String>,
     rec_warning: Option<String>,
+    bookmark_warning: Option<String>,
 }
 
 struct SettingsApp {
@@ -425,6 +447,7 @@ struct SettingsApp {
     capture_latches_flushed: bool,
     hk_conflict: HotkeyConflictCache,
     region_rx: Option<Receiver<Option<SelectedRegion>>>,
+    discord_job: Option<ActiveDiscordJob>,
 
     // In-app version & auto-updater state
     update_check_rx: Option<Receiver<UpdateCheckOutcome>>,
@@ -530,6 +553,7 @@ impl SettingsApp {
             capture_latches_flushed: false,
             hk_conflict,
             region_rx: None,
+            discord_job: None,
             update_check_rx: None,
             update_dl_rx: None,
             update_checking: false,
@@ -853,6 +877,7 @@ impl SettingsApp {
                         HotkeyCaptureTarget::SaveReplay => &mut self.cfg.save_hotkey,
                         HotkeyCaptureTarget::QuickSave => &mut self.cfg.quick_save_hotkey,
                         HotkeyCaptureTarget::RecordToggle => &mut self.cfg.record_hotkey,
+                        HotkeyCaptureTarget::Bookmark => &mut self.cfg.bookmark_hotkey,
                         HotkeyCaptureTarget::None => unreachable!(),
                     };
                     target_hk.ctrl = ctrl;
@@ -1105,6 +1130,46 @@ impl eframe::App for SettingsApp {
             self.last_log_refresh = Instant::now();
         }
 
+        // Poll active background Discord compression task (if any)
+        let mut finished_discord: Option<Result<DiscordCompressReport, String>> = None;
+        if let Some(ref mut job) = self.discord_job {
+            while let Ok(ev) = job.rx.try_recv() {
+                match ev {
+                    DiscordCompressEvent::Progress(p) => {
+                        job.progress = p.clamp(0.0, 1.0);
+                    }
+                    DiscordCompressEvent::Finished(res) => {
+                        finished_discord = Some(res);
+                    }
+                }
+            }
+        }
+        if let Some(res) = finished_discord {
+            self.discord_job = None;
+            let tr = i18n::strings(self.lang());
+            match res {
+                Ok(rep) => {
+                    let _ = mp4_trim::copy_file_to_clipboard(&rep.output_path);
+                    self.set_toast(
+                        format!(
+                            "{} ({:.2} MB, {}x{} @ {}fps)",
+                            tr.toast_discord_done,
+                            rep.output_bytes as f64 / (1024.0 * 1024.0),
+                            rep.out_width,
+                            rep.out_height,
+                            rep.out_fps
+                        ),
+                        false,
+                    );
+                    self.trigger_recent_clips_scan();
+                }
+                Err(e) if e == "Cancelled" => {}
+                Err(e) => {
+                    self.set_toast(format!("{}: {}", tr.toast_discord_failed, e), true);
+                }
+            }
+        }
+
         let cur_lang = self.lang();
         if self.hk_conflict.lang != cur_lang
             || self.hk_conflict.save_hk != self.cfg.save_hotkey
@@ -1112,14 +1177,19 @@ impl eframe::App for SettingsApp {
             || self.hk_conflict.quick_save_enabled != self.cfg.enable_quick_save_hotkey
             || self.hk_conflict.rec_hk != self.cfg.record_hotkey
             || self.hk_conflict.rec_enabled != self.cfg.enable_record_hotkey
+            || self.hk_conflict.bookmark_hk != self.cfg.bookmark_hotkey
+            || self.hk_conflict.bookmark_enabled != self.cfg.enable_bookmark_hotkey
             || self.hk_conflict.saved_save_hk != self.saved_cfg.save_hotkey
             || self.hk_conflict.saved_quick_save_hk != self.saved_cfg.quick_save_hotkey
             || self.hk_conflict.saved_quick_save_enabled != self.saved_cfg.enable_quick_save_hotkey
             || self.hk_conflict.saved_rec_hk != self.saved_cfg.record_hotkey
             || self.hk_conflict.saved_rec_enabled != self.saved_cfg.enable_record_hotkey
+            || self.hk_conflict.saved_bookmark_hk != self.saved_cfg.bookmark_hotkey
+            || self.hk_conflict.saved_bookmark_enabled != self.saved_cfg.enable_bookmark_hotkey
             || self.hk_conflict.live_save_ok != self.live.save_hotkey_ok
             || self.hk_conflict.live_quick_save_ok != self.live.quick_save_hotkey_ok
             || self.hk_conflict.live_rec_ok != self.live.record_hotkey_ok
+            || self.hk_conflict.live_bookmark_ok != self.live.bookmark_hotkey_ok
             || self.hk_conflict.daemon_running != self.daemon_running
         {
             self.hk_conflict = compute_hotkey_conflicts(
@@ -1140,7 +1210,7 @@ impl eframe::App for SettingsApp {
         } else if is_minimized {
             // Do not schedule periodic repaints while minimized; Windows WM_SIZE/WM_ACTIVATE
             // wakes winit immediately on restore, achieving literal 0.000% minimized CPU.
-        } else if self.update_checking || self.update_dl_rx.is_some() {
+        } else if self.update_checking || self.update_dl_rx.is_some() || self.discord_job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(60));
         } else if wants_live_meter && self.live.running && !self.live.paused {
             if meter_animating {
@@ -2081,7 +2151,10 @@ impl SettingsApp {
         let mut clip_to_delete: Option<PathBuf> = None;
         let mut clip_to_copy: Option<PathBuf> = None;
         let mut clip_to_trim: Option<PathBuf> = None;
+        let mut clip_to_discord: Option<(PathBuf, String, u32)> = None;
+        let mut cancel_discord = false;
         let mut next_pending_delete: Option<Option<PathBuf>> = None;
+        let discord_busy = self.discord_job.is_some();
         let hl_clips = self.card_highlight("overview_clips");
         bento_card(ui, None, hl_clips, |ui| {
             ui.horizontal(|ui| {
@@ -2108,6 +2181,37 @@ impl SettingsApp {
                     }
                 });
             });
+
+            if let Some(ref job) = self.discord_job {
+                ui.add_space(6.0);
+                egui::Frame::none()
+                    .fill(ACCENT_BLUE_SOFT)
+                    .stroke(Stroke::new(1.0_f32, ACCENT_BLUE_STROKE))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::symmetric(10.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(semibold_text(
+                                &format!(
+                                    "{} ({} MB) — {} ({:.0}%)",
+                                    tr.ov_discord_compressing,
+                                    job.target_mib,
+                                    truncate_chars(&job.file_name, 26),
+                                    job.progress * 100.0
+                                ),
+                                11.5,
+                                ACCENT_BLUE,
+                            ));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if subtle_chip_button(ui, tr.btn_cancel).clicked() {
+                                    cancel_discord = true;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        draw_slim_progress_bar(ui, job.progress, ACCENT_BLUE);
+                    });
+            }
 
             ui.add_space(8.0);
 
@@ -2172,6 +2276,18 @@ impl SettingsApp {
                                     clip_to_copy = Some(clip.path.clone());
                                 }
                                 ui.add_space(4.0);
+                                if !discord_busy {
+                                    if subtle_chip_button(ui, tr.ov_btn_discord_20mb).clicked() {
+                                        clip_to_discord =
+                                            Some((clip.path.clone(), clip.file_name.clone(), 20));
+                                    }
+                                    ui.add_space(4.0);
+                                    if subtle_chip_button(ui, tr.ov_btn_discord_10mb).clicked() {
+                                        clip_to_discord =
+                                            Some((clip.path.clone(), clip.file_name.clone(), 10));
+                                    }
+                                    ui.add_space(4.0);
+                                }
                                 if subtle_chip_button(ui, tr.ov_btn_trim_30s).clicked() {
                                     clip_to_trim = Some(clip.path.clone());
                                 }
@@ -2207,6 +2323,41 @@ impl SettingsApp {
             }
         });
 
+        if cancel_discord {
+            if let Some(ref job) = self.discord_job {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Some((src_path, file_name, target_mib)) = clip_to_discord {
+            if self.discord_job.is_none() {
+                let dst_path = discord_compress::make_discord_output_path(&src_path, target_mib);
+                let cancel = Arc::new(AtomicBool::new(false));
+                let cancel_bg = cancel.clone();
+                let (tx, rx) = std::sync::mpsc::channel::<DiscordCompressEvent>();
+                std::thread::Builder::new()
+                    .name("discord_compress".to_string())
+                    .spawn(move || {
+                        let res = discord_compress::compress_mp4_for_discord(
+                            &src_path,
+                            &dst_path,
+                            target_mib,
+                            Some(cancel_bg),
+                            |p| {
+                                let _ = tx.send(DiscordCompressEvent::Progress(p));
+                            },
+                        );
+                        let _ = tx.send(DiscordCompressEvent::Finished(res));
+                    })
+                    .ok();
+                self.discord_job = Some(ActiveDiscordJob {
+                    file_name,
+                    target_mib,
+                    progress: 0.0,
+                    cancel,
+                    rx,
+                });
+            }
+        }
         if let Some(copy_path) = clip_to_copy {
             match mp4_trim::copy_file_to_clipboard(&copy_path) {
                 Ok(()) => self.set_toast(tr.toast_clip_copied, false),
@@ -2871,6 +3022,26 @@ impl SettingsApp {
                 });
 
                 hairline_divider(ui, 6.0);
+                toggle_setting_row(
+                    ui,
+                    tr.aud_mic_dsp_toggle,
+                    tr.aud_mic_dsp_hint,
+                    &mut self.cfg.mic_dsp_enabled,
+                );
+                if self.cfg.mic_dsp_enabled {
+                    ui.add_space(4.0);
+                    setting_row(ui, tr.aud_mic_gate_label, "-60 .. -18 dBFS", |ui| {
+                        let mut db = self.cfg.mic_gate_threshold_db.round() as i32;
+                        if ui
+                            .add(egui::Slider::new(&mut db, -60..=-18).suffix(" dB"))
+                            .changed()
+                        {
+                            self.cfg.mic_gate_threshold_db = db as f32;
+                        }
+                    });
+                }
+
+                hairline_divider(ui, 6.0);
                 let active_lbl = if !self.live.mic_audio_dev.is_empty() {
                     truncate_chars(&self.live.mic_audio_dev, 36)
                 } else {
@@ -3176,6 +3347,49 @@ impl SettingsApp {
                             );
                         }
                         if let Some(ref warn) = self.hk_conflict.rec_warning {
+                            ui.add_space(5.0);
+                            warning_banner(ui, warn);
+                        }
+                    });
+                });
+            }
+
+            hairline_divider(ui, 8.0);
+
+            let bm_hint = if self.cfg.enable_bookmark_hotkey {
+                self.cfg.bookmark_hotkey.display_string()
+            } else {
+                tr.ovs_bookmark_off_hint.to_string()
+            };
+            toggle_setting_row(
+                ui,
+                tr.ovs_bookmark_toggle,
+                &bm_hint,
+                &mut self.cfg.enable_bookmark_hotkey,
+            );
+            if self.cfg.enable_bookmark_hotkey {
+                ui.add_space(8.0);
+                setting_row(ui, tr.ovs_rec_key_assign, tr.ovs_rec_key_assign_hint, |ui| {
+                    ui.vertical(|ui| {
+                        draw_hotkey_editor(ui, "bookmark_vk_v1", &mut self.cfg.bookmark_hotkey);
+                        ui.add_space(6.0);
+                        let capturing = self.capture_target == HotkeyCaptureTarget::Bookmark;
+                        if hotkey_capture_button(ui, capturing, tr).clicked() {
+                            if capturing {
+                                self.capture_target = HotkeyCaptureTarget::None;
+                            } else {
+                                self.arm_hotkey_capture(HotkeyCaptureTarget::Bookmark);
+                            }
+                        }
+                        if capturing {
+                            ui.add_space(3.0);
+                            ui.label(
+                                egui::RichText::new(tr.ovs_hk_supported_hint)
+                                    .size(10.5)
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                        if let Some(ref warn) = self.hk_conflict.bookmark_warning {
                             ui.add_space(5.0);
                             warning_banner(ui, warn);
                         }
@@ -3500,7 +3714,7 @@ impl SettingsApp {
 
         ui.add_space(12.0);
 
-        // Card 2: Capture Privacy Shield
+        // Card 2: Capture Privacy Shield + Safe Privacy Auto-Pause
         let hl_wda = self.card_highlight("adv_wda");
         bento_card(ui, Some(tr.prv_card_wda), hl_wda, |ui| {
             toggle_setting_row(
@@ -3509,6 +3723,25 @@ impl SettingsApp {
                 tr.prv_toggle_wda_hint,
                 &mut self.cfg.exclude_from_capture,
             );
+
+            hairline_divider(ui, 8.0);
+
+            toggle_setting_row(
+                ui,
+                tr.prv_toggle_privacy_pause,
+                tr.prv_toggle_privacy_pause_hint,
+                &mut self.cfg.privacy_auto_pause,
+            );
+
+            if self.cfg.privacy_auto_pause {
+                ui.add_space(6.0);
+                setting_row(ui, tr.prv_privacy_apps_label, "", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.cfg.privacy_auto_pause_apps)
+                            .desired_width(320.0),
+                    );
+                });
+            }
         });
 
         ui.add_space(12.0);
@@ -4732,6 +4965,7 @@ fn compute_hotkey_conflicts_with_probe(
     let mut save_warn = None;
     let mut qs_warn = None;
     let mut rec_warn = None;
+    let mut bm_warn = None;
 
     if !cfg.save_hotkey.ctrl && !cfg.save_hotkey.alt && !cfg.save_hotkey.shift {
         save_warn = Some(tr.hk_warn_no_mod_save.to_string());
@@ -4749,6 +4983,13 @@ fn compute_hotkey_conflicts_with_probe(
         && !cfg.record_hotkey.shift
     {
         rec_warn = Some(tr.hk_warn_no_mod_rec.to_string());
+    }
+    if cfg.enable_bookmark_hotkey
+        && !cfg.bookmark_hotkey.ctrl
+        && !cfg.bookmark_hotkey.alt
+        && !cfg.bookmark_hotkey.shift
+    {
+        bm_warn = Some(tr.hk_warn_no_mod_rec.to_string());
     }
 
     if cfg.enable_record_hotkey && cfg.save_hotkey == cfg.record_hotkey {
@@ -4768,6 +5009,27 @@ fn compute_hotkey_conflicts_with_probe(
         let msg = tr.hk_warn_duplicate.to_string();
         qs_warn = Some(msg.clone());
         rec_warn = Some(msg);
+    }
+    if cfg.enable_bookmark_hotkey && cfg.save_hotkey == cfg.bookmark_hotkey {
+        let msg = tr.hk_warn_duplicate.to_string();
+        save_warn = Some(msg.clone());
+        bm_warn = Some(msg);
+    }
+    if cfg.enable_bookmark_hotkey
+        && cfg.enable_quick_save_hotkey
+        && cfg.quick_save_hotkey == cfg.bookmark_hotkey
+    {
+        let msg = tr.hk_warn_duplicate.to_string();
+        qs_warn = Some(msg.clone());
+        bm_warn = Some(msg);
+    }
+    if cfg.enable_bookmark_hotkey
+        && cfg.enable_record_hotkey
+        && cfg.record_hotkey == cfg.bookmark_hotkey
+    {
+        let msg = tr.hk_warn_duplicate.to_string();
+        rec_warn = Some(msg.clone());
+        bm_warn = Some(msg);
     }
 
     // Check whether a candidate hotkey matches one already registered by our own running daemon
@@ -4790,6 +5052,12 @@ fn compute_hotkey_conflicts_with_probe(
             }
             return None;
         }
+        if daemon_running && saved.enable_bookmark_hotkey && *hk == saved.bookmark_hotkey {
+            if !live.bookmark_hotkey_ok {
+                return Some(tr.hk_warn_reg_failed.to_string());
+            }
+            return None;
+        }
         if probe_occupied(hk) {
             return Some(tr.hk_warn_in_use.to_string());
         }
@@ -4805,6 +5073,9 @@ fn compute_hotkey_conflicts_with_probe(
     if cfg.enable_record_hotkey && rec_warn.is_none() {
         rec_warn = check_live_or_probe(&cfg.record_hotkey);
     }
+    if cfg.enable_bookmark_hotkey && bm_warn.is_none() {
+        bm_warn = check_live_or_probe(&cfg.bookmark_hotkey);
+    }
 
     HotkeyConflictCache {
         lang,
@@ -4813,18 +5084,24 @@ fn compute_hotkey_conflicts_with_probe(
         quick_save_enabled: cfg.enable_quick_save_hotkey,
         rec_hk: cfg.record_hotkey.clone(),
         rec_enabled: cfg.enable_record_hotkey,
+        bookmark_hk: cfg.bookmark_hotkey.clone(),
+        bookmark_enabled: cfg.enable_bookmark_hotkey,
         saved_save_hk: saved.save_hotkey.clone(),
         saved_quick_save_hk: saved.quick_save_hotkey.clone(),
         saved_quick_save_enabled: saved.enable_quick_save_hotkey,
         saved_rec_hk: saved.record_hotkey.clone(),
         saved_rec_enabled: saved.enable_record_hotkey,
+        saved_bookmark_hk: saved.bookmark_hotkey.clone(),
+        saved_bookmark_enabled: saved.enable_bookmark_hotkey,
         live_save_ok: live.save_hotkey_ok,
         live_quick_save_ok: live.quick_save_hotkey_ok,
         live_rec_ok: live.record_hotkey_ok,
+        live_bookmark_ok: live.bookmark_hotkey_ok,
         daemon_running,
         save_warning: save_warn,
         quick_save_warning: qs_warn,
         rec_warning: rec_warn,
+        bookmark_warning: bm_warn,
     }
 }
 
@@ -5540,5 +5817,20 @@ mod tests {
         assert!(res_dup.quick_save_warning.is_some());
         assert!(res_dup.rec_warning.is_some());
         assert!(res_dup.save_warning.is_none());
+
+        // Duplicate Bookmark == Save must warn on both
+        let mut bm_dup = saved.clone();
+        bm_dup.enable_bookmark_hotkey = true;
+        bm_dup.bookmark_hotkey = bm_dup.save_hotkey.clone();
+        let res_bm = compute_hotkey_conflicts_with_probe(
+            &bm_dup,
+            &saved,
+            &live,
+            true,
+            ResolvedLang::En,
+            |_| false,
+        );
+        assert!(res_bm.bookmark_warning.is_some());
+        assert!(res_bm.save_warning.is_some());
     }
 }

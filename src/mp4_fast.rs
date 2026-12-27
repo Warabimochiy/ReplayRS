@@ -12,7 +12,7 @@
 
 use crate::audio::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use crate::config::VideoCodec;
-use crate::ring_buffer::{EncodedAudioPacket, EncodedVideoPacket, ReplaySnapshot};
+use crate::ring_buffer::{BookmarkEvent, EncodedAudioPacket, EncodedVideoPacket, ReplaySnapshot};
 use crate::video_enc::{
     for_each_annex_b_nalu_range, iter_annex_b_nalus, trim_param_set_trailing_zeros,
 };
@@ -119,8 +119,15 @@ fn write_snapshot_mp4_inner(
         &snapshot.audio_track2,
     );
 
+    let chapters = prepare_chapters(&snapshot.bookmarks, movie_dur_90k);
+    let chapter_rel_offset = plan.total_mdat_bytes;
+    let chapter_bytes_len = chapters
+        .as_ref()
+        .map(|c| c.mdat_bytes.len() as u64)
+        .unwrap_or(0);
+
     let ftyp = build_ftyp(codec);
-    let mdat_payload_len = plan.total_mdat_bytes;
+    let mdat_payload_len = plan.total_mdat_bytes.saturating_add(chapter_bytes_len);
     let mdat_hdr_len: u64 = if mdat_payload_len.saturating_add(8) > u32::MAX as u64 {
         16
     } else {
@@ -150,6 +157,8 @@ fn write_snapshot_mp4_inner(
         &plan.a2_chunks,
         &asc,
         snapshot.meta.audio_bitrate_bps,
+        chapters.as_ref(),
+        chapter_rel_offset,
         0,
         use_co64,
     );
@@ -178,6 +187,8 @@ fn write_snapshot_mp4_inner(
             &plan.a2_chunks,
             &asc,
             snapshot.meta.audio_bitrate_bps,
+            chapters.as_ref(),
+            chapter_rel_offset,
             0,
             true,
         );
@@ -205,6 +216,8 @@ fn write_snapshot_mp4_inner(
         &plan.a2_chunks,
         &asc,
         snapshot.meta.audio_bitrate_bps,
+        chapters.as_ref(),
+        chapter_rel_offset,
         base_mdat_data_offset,
         use_co64,
     );
@@ -282,6 +295,11 @@ fn write_snapshot_mp4_inner(
                 }
             }
         }
+    }
+
+    if let Some(ref ch) = chapters {
+        w.write_all(&ch.mdat_bytes)
+            .map_err(|e| format!("write chapters mdat: {}", e))?;
     }
 
     w.flush().map_err(|e| format!("flush mp4: {}", e))?;
@@ -1300,6 +1318,8 @@ fn build_moov(
     a2_chunks: &[TrackChunk],
     asc: &[u8],
     audio_bitrate_bps: u32,
+    chapters: Option<&PreparedChapters>,
+    chapter_rel_offset: u64,
     base_mdat_offset: u64,
     use_co64: bool,
 ) -> Vec<u8> {
@@ -1327,6 +1347,13 @@ fn build_moov(
     } else {
         None
     };
+    let chap_tid = if chapters.is_some() {
+        let id = next_track_id;
+        next_track_id += 1;
+        Some(id)
+    } else {
+        None
+    };
 
     let mut body = Vec::new();
     body.extend_from_slice(&build_mvhd(movie_dur_90k, next_track_id));
@@ -1341,6 +1368,7 @@ fn build_moov(
         video_keyframes,
         video_sizes,
         v_chunks,
+        chap_tid,
         base_mdat_offset,
         use_co64,
     ));
@@ -1372,6 +1400,14 @@ fn build_moov(
             asc,
             audio_bitrate_bps,
             base_mdat_offset,
+            use_co64,
+        ));
+    }
+    if let (Some(tid), Some(ch)) = (chap_tid, chapters) {
+        body.extend_from_slice(&build_chapter_trak(
+            tid,
+            ch,
+            base_mdat_offset + chapter_rel_offset,
             use_co64,
         ));
     }
@@ -1592,6 +1628,7 @@ fn build_video_trak(
     video_keyframes: &[u32],
     video_sizes: &[u32],
     v_chunks: &[TrackChunk],
+    chapter_track_id: Option<u32>,
     base_mdat_offset: u64,
     use_co64: bool,
 ) -> Vec<u8> {
@@ -1650,6 +1687,218 @@ fn build_video_trak(
 
     let mut trak_body = Vec::new();
     trak_body.extend_from_slice(&build_tkhd(track_id, video_dur_90k, false, width, height, 0x03, 0));
+    if let Some(chap_tid) = chapter_track_id {
+        trak_body.extend_from_slice(&build_tref_chap(chap_tid));
+    }
+    trak_body.extend_from_slice(&mdia);
+    make_box(b"trak", &trak_body)
+}
+
+// =========================================================================
+// QuickTime / ISO BMFF `text` Chapter Track (`tref/chap`) Support
+// =========================================================================
+
+pub(crate) struct PreparedChapters {
+    pub mdat_bytes: Vec<u8>,
+    pub sample_sizes: Vec<u32>,
+    pub stts: Vec<(u32, u32)>,
+    pub total_dur_90k: u64,
+}
+
+pub(crate) fn prepare_chapters(
+    bookmarks: &[BookmarkEvent],
+    movie_dur_90k: u64,
+) -> Option<PreparedChapters> {
+    if bookmarks.is_empty() || movie_dur_90k == 0 {
+        return None;
+    }
+    let max_start = movie_dur_90k.saturating_sub(1);
+    let mut entries: Vec<(u64, String)> = bookmarks
+        .iter()
+        .map(|b| {
+            let t = pts_100ns_to_90k(b.pts_100ns).min(max_start);
+            let lbl = if b.label.trim().is_empty() {
+                "Bookmark".to_string()
+            } else {
+                b.label.trim().to_string()
+            };
+            (t, lbl)
+        })
+        .collect();
+    entries.sort_by_key(|(t, _)| *t);
+
+    // Deduplicate markers closer than 50ms (4500 ticks @ 90kHz)
+    let mut dedup: Vec<(u64, String)> = Vec::with_capacity(entries.len() + 1);
+    for (t, lbl) in entries {
+        if let Some((prev_t, _)) = dedup.last() {
+            if t.saturating_sub(*prev_t) < 4_500 {
+                continue;
+            }
+        }
+        dedup.push((t, lbl));
+    }
+    if dedup.is_empty() {
+        return None;
+    }
+    if dedup[0].0 > 0 {
+        dedup.insert(0, (0, "Start".to_string()));
+    }
+
+    let mut mdat_bytes = Vec::new();
+    let mut sample_sizes = Vec::with_capacity(dedup.len());
+    let mut stts = Vec::with_capacity(dedup.len());
+    let mut total_dur_90k = 0u64;
+
+    for i in 0..dedup.len() {
+        let start = dedup[i].0;
+        let end = if i + 1 < dedup.len() {
+            dedup[i + 1].0
+        } else {
+            movie_dur_90k
+        };
+        let dur = end.saturating_sub(start).clamp(1, u32::MAX as u64) as u32;
+        total_dur_90k = total_dur_90k.saturating_add(dur as u64);
+        stts.push((1, dur));
+
+        // Truncate safely on UTF-8 char boundary to <= 255 bytes
+        let mut text_bytes = dedup[i].1.as_bytes();
+        if text_bytes.len() > 255 {
+            let mut end_idx = 255;
+            while end_idx > 0 && !dedup[i].1.is_char_boundary(end_idx) {
+                end_idx -= 1;
+            }
+            text_bytes = &dedup[i].1.as_bytes()[..end_idx];
+        }
+        let sample_start = mdat_bytes.len();
+        mdat_bytes.extend_from_slice(&(text_bytes.len() as u16).to_be_bytes());
+        mdat_bytes.extend_from_slice(text_bytes);
+        // QuickTime UTF-8 text encoding modifier box (`encd` = 0x00000100)
+        mdat_bytes.extend_from_slice(&[0, 0, 0, 12, b'e', b'n', b'c', b'd', 0, 0, 1, 0]);
+        sample_sizes.push((mdat_bytes.len() - sample_start) as u32);
+    }
+
+    Some(PreparedChapters {
+        mdat_bytes,
+        sample_sizes,
+        stts,
+        total_dur_90k,
+    })
+}
+
+pub(crate) fn build_tref_chap(chapter_track_id: u32) -> Vec<u8> {
+    let chap = make_box(b"chap", &chapter_track_id.to_be_bytes());
+    make_box(b"tref", &chap)
+}
+
+pub(crate) fn build_chapter_trak(
+    track_id: u32,
+    chapters: &PreparedChapters,
+    chunk_abs_offset: u64,
+    use_co64: bool,
+) -> Vec<u8> {
+    // QuickTime `text` sample entry (51-byte payload inside `text` box)
+    let mut text_entry = Vec::with_capacity(51);
+    text_entry.extend_from_slice(&[0u8; 6]); // reserved
+    text_entry.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    text_entry.extend_from_slice(&0u32.to_be_bytes()); // displayFlags
+    text_entry.extend_from_slice(&1i32.to_be_bytes()); // textJustification (center)
+    text_entry.extend_from_slice(&[0u8; 6]); // bgColor (RGB16)
+    text_entry.extend_from_slice(&[0u8; 8]); // defaultTextBox
+    text_entry.extend_from_slice(&[0u8; 8]); // reserved
+    text_entry.extend_from_slice(&0u16.to_be_bytes()); // fontNumber
+    text_entry.extend_from_slice(&0u16.to_be_bytes()); // fontFace
+    text_entry.push(0); // reserved
+    text_entry.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    text_entry.extend_from_slice(&[0u8; 6]); // fgColor (RGB16)
+    text_entry.push(0); // fontName (empty Pascal string)
+    let sample_entry = make_box(b"text", &text_entry);
+
+    let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
+    stsd_body.extend_from_slice(&1u32.to_be_bytes());
+    stsd_body.extend_from_slice(&sample_entry);
+    let stsd = make_full_box(b"stsd", 0, 0, &stsd_body);
+
+    let mut stsc_b = Vec::with_capacity(16);
+    stsc_b.extend_from_slice(&1u32.to_be_bytes());
+    stsc_b.extend_from_slice(&1u32.to_be_bytes());
+    stsc_b.extend_from_slice(&(chapters.sample_sizes.len() as u32).to_be_bytes());
+    stsc_b.extend_from_slice(&1u32.to_be_bytes());
+    let stsc = make_full_box(b"stsc", 0, 0, &stsc_b);
+
+    let chunk_off_box = if use_co64 {
+        let mut b = Vec::with_capacity(12);
+        b.extend_from_slice(&1u32.to_be_bytes());
+        b.extend_from_slice(&chunk_abs_offset.to_be_bytes());
+        make_full_box(b"co64", 0, 0, &b)
+    } else {
+        let mut b = Vec::with_capacity(8);
+        b.extend_from_slice(&1u32.to_be_bytes());
+        b.extend_from_slice(&(chunk_abs_offset as u32).to_be_bytes());
+        make_full_box(b"stco", 0, 0, &b)
+    };
+
+    let mut stbl_body = Vec::new();
+    stbl_body.extend_from_slice(&stsd);
+    stbl_body.extend_from_slice(&build_stts(&chapters.stts));
+    stbl_body.extend_from_slice(&stsc);
+    stbl_body.extend_from_slice(&build_stsz(&chapters.sample_sizes));
+    stbl_body.extend_from_slice(&chunk_off_box);
+    let stbl = make_box(b"stbl", &stbl_body);
+
+    // QuickTime Base Media Information Header (`gmhd` -> `gmin` + `text`)
+    let gmin = make_full_box(
+        b"gmin",
+        0,
+        0,
+        &[
+            0x00, 0x40, // graphicsMode = ditherCopy
+            0x80, 0x00, 0x80, 0x00, 0x80, 0x00, // opColor
+            0x00, 0x00, // balance
+            0x00, 0x00, // reserved
+        ],
+    );
+    let mut gmhd_text = Vec::with_capacity(36);
+    for v in [
+        0x0001_0000u32,
+        0,
+        0,
+        0,
+        0x0001_0000,
+        0,
+        0,
+        0,
+        0x4000_0000,
+    ] {
+        gmhd_text.extend_from_slice(&v.to_be_bytes());
+    }
+    let mut gmhd_body = Vec::with_capacity(gmin.len() + 8 + gmhd_text.len());
+    gmhd_body.extend_from_slice(&gmin);
+    gmhd_body.extend_from_slice(&make_box(b"text", &gmhd_text));
+    let gmhd = make_box(b"gmhd", &gmhd_body);
+
+    let mut minf_body = Vec::new();
+    minf_body.extend_from_slice(&gmhd);
+    minf_body.extend_from_slice(&build_dinf());
+    minf_body.extend_from_slice(&stbl);
+    let minf = make_box(b"minf", &minf_body);
+
+    let mut mdia_body = Vec::new();
+    mdia_body.extend_from_slice(&build_mdhd(MOVIE_TIMESCALE, chapters.total_dur_90k));
+    mdia_body.extend_from_slice(&build_hdlr(b"text", b"Chapters\0"));
+    mdia_body.extend_from_slice(&minf);
+    let mdia = make_box(b"mdia", &mdia_body);
+
+    let mut trak_body = Vec::new();
+    // flags = 0x00 (disabled for visual display so players don't open a separate text window)
+    trak_body.extend_from_slice(&build_tkhd(
+        track_id,
+        chapters.total_dur_90k,
+        false,
+        0,
+        0,
+        0x00,
+        0,
+    ));
     trak_body.extend_from_slice(&mdia);
     make_box(b"trak", &trak_body)
 }
@@ -1916,6 +2165,7 @@ mod tests {
             video,
             audio_track1: a1,
             audio_track2: a2,
+            bookmarks: Vec::new(),
         };
 
         write_snapshot_mp4_single_pass(&snap, &out).expect("single-pass write should succeed");
@@ -1950,6 +2200,7 @@ mod tests {
             video: Vec::new(),
             audio_track1: Vec::new(),
             audio_track2: Vec::new(),
+            bookmarks: Vec::new(),
         };
         assert!(write_snapshot_mp4_single_pass(&empty, &out).is_err());
 
@@ -1979,6 +2230,7 @@ mod tests {
             }],
             audio_track1: Vec::new(),
             audio_track2: Vec::new(),
+            bookmarks: Vec::new(),
         };
         write_snapshot_mp4_single_pass(&snap, &out)
             .expect("wraparound bare IDR + cached seq_hdr must succeed");
@@ -2081,6 +2333,7 @@ mod tests {
             video: v_vfr,
             audio_track1: a_off,
             audio_track2: Vec::new(),
+            bookmarks: Vec::new(),
         };
         write_snapshot_mp4_single_pass(&snap, &out).expect("write with elst + High avcC");
         let bytes = std::fs::read(&out).unwrap();
@@ -2217,6 +2470,7 @@ mod tests {
             video: v_nonzero.clone(),
             audio_track1: a_aligned,
             audio_track2: Vec::new(),
+            bookmarks: Vec::new(),
         };
         write_snapshot_mp4_single_pass(&snap_aligned, &out_aligned).unwrap();
         let bytes_aligned = std::fs::read(&out_aligned).unwrap();
@@ -2231,6 +2485,7 @@ mod tests {
             video: v_nonzero,
             audio_track1: a_late,
             audio_track2: Vec::new(),
+            bookmarks: Vec::new(),
         };
         write_snapshot_mp4_single_pass(&snap_late, &out_late).unwrap();
         let bytes_late = std::fs::read(&out_late).unwrap();
@@ -2367,6 +2622,7 @@ mod tests {
             video,
             audio_track1: a1,
             audio_track2: a2,
+            bookmarks: Vec::new(),
         };
         write_snapshot_mp4_single_pass(&snap, &out).unwrap();
         let bytes = std::fs::read(&out).unwrap();
@@ -2466,6 +2722,7 @@ mod tests {
             video,
             audio_track1: audio,
             audio_track2: Vec::new(),
+            bookmarks: Vec::new(),
         };
         write_snapshot_mp4_single_pass(&snap, &out).expect("CFR pasp write should succeed");
         assert!(verify_mp4_is_faststart(&out).unwrap());
@@ -2474,6 +2731,87 @@ mod tests {
         assert!(bytes.windows(4).any(|w| w == b"colr"));
         assert!(bytes.windows(4).any(|w| w == b"pasp"));
         assert!(bytes.windows(4).any(|w| w == b"esds"));
+        assert!(!bytes.windows(4).any(|w| w == b"tref"), "No chapters => no tref box");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quicktime_chapter_markers_embed_tref_chap_and_text_track() {
+        let dir = std::env::temp_dir().join("replayrs_mp4_fast_chapters");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("chapters.mp4");
+
+        let sps_pps = vec![
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9, 0x40,
+            0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80,
+        ];
+        // 3.0s @ 60fps
+        let video: Vec<EncodedVideoPacket> = (0..180i64)
+            .map(|i| EncodedVideoPacket {
+                data: PacketBytes::from(
+                    if i % 60 == 0 {
+                        [0, 0, 0, 1, 0x65, 0x88, 0x84].as_slice()
+                    } else {
+                        [0, 0, 0, 1, 0x41, 0x9A, 0x22].as_slice()
+                    },
+                ),
+                pts_100ns: ((i as u128 * 10_000_000) / 60) as i64,
+                duration_100ns: 166_667,
+                is_keyframe: i % 60 == 0,
+            })
+            .collect();
+
+        let snap = ReplaySnapshot {
+            meta: StreamMeta {
+                codec: VideoCodec::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                video_bitrate_bps: 20_000_000,
+                audio_bitrate_bps: 192_000,
+                audio_tracks: 0,
+                video_seq_header: sps_pps,
+                audio_user_data: Vec::new(),
+            },
+            video,
+            audio_track1: Vec::new(),
+            audio_track2: Vec::new(),
+            bookmarks: vec![
+                BookmarkEvent {
+                    pts_100ns: 10_000_000, // 1.0s
+                    label: "Clutch Kill".to_string(),
+                },
+                BookmarkEvent {
+                    pts_100ns: 22_000_000, // 2.2s
+                    label: "Victory! 勝利".to_string(),
+                },
+            ],
+        };
+
+        write_snapshot_mp4_single_pass(&snap, &out).expect("chaptered mp4 write");
+        assert!(verify_mp4_is_faststart(&out).unwrap());
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(bytes.windows(4).any(|w| w == b"tref"), "Must contain tref box");
+        assert!(bytes.windows(4).any(|w| w == b"chap"), "Must contain chap reference");
+        assert!(bytes.windows(4).any(|w| w == b"gmhd"), "Must contain QuickTime gmhd");
+        assert!(bytes.windows(4).any(|w| w == b"encd"), "Must contain UTF-8 encd marker");
+        assert!(
+            bytes.windows(b"Clutch Kill".len()).any(|w| w == b"Clutch Kill"),
+            "Chapter title must be embedded in mdat"
+        );
+        assert!(
+            bytes
+                .windows("Victory! 勝利".as_bytes().len())
+                .any(|w| w == "Victory! 勝利".as_bytes()),
+            "UTF-8 chapter title must be preserved"
+        );
+
+        // Verify mp4_trim can inspect a chaptered MP4 cleanly without tripping over text track
+        let summary = crate::mp4_trim::inspect_mp4_summary(&out).expect("inspect chaptered mp4");
+        assert_eq!(summary.video_frames, 180);
+        assert!((summary.duration_sec - 3.0).abs() < 0.05);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
