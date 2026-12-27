@@ -99,7 +99,7 @@
 | **编码与缓冲** | **AV1 / HEVC / H.264** · 多厂商硬件 MFT（`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`） · **禁用 EcoQoS（`StateMask=0`）+ MMCSS + 可选 `+1` GPU 优先级** · 精简 NV12 池（`6–8`, 队列 `3–5`）与 WGC `2` 缓冲（`93.89 MB` 显存） · `ICodecAPI::IsModifiable` 检查 / `Speed`·`Balanced` / 可选 `DPB=1` · **静态智能 VFR（含 `Trim()`）** · 有理数 `60.000 fps` · `5–600 秒` RAM 缓冲 |
 | **音频处理** | 事件驱动 **WASAPI** + **无句柄 Process Loopback（按应用音频隔离 / 排除 Discord·Spotify，Win11 24H2+ 官方支持）** · **无锁 SPSC 环形缓冲（`32,768` 采样）+ 22 ms 最小深度 EMA 漂移 PLL + 有理数 AAC PTS（`0.000 ms/hr`）** · **纯 Rust 麦克风 DSP（80Hz 高通 + 可选纯 Rust RNNoise AI 降噪 + 150ms 噪声门 + 压缩器/限幅器）** · **ISO 标准 1 / 2 / 3 音轨 AAC-LC（3 轨：轨道 1 混合 default=1 + 系统 + 麦克风）** · 默认设备热切换 · 蓝牙 HFP / 5.1·7.1 混缩 |
 | **保存与录制** | **纯 Rust 单遍 FastStart MP4**（1.35 GiB **`402–422 ms`**） · **抗崩溃纯 Rust Hybrid MP4 手动录制**（1 秒 GOP 落盘 · 停止毫秒级零拷贝 Soft-Remux · 修复工具） · **分块 Slab 环形缓冲（`Arc<SlabChunk>`，堆分配 >99% 减少）** · **第二快速保存、时间轴书签（MP4 章节 + YouTube 时间戳复制）、RawInput 手柄快捷键（零轮询）与按应用自动配置（3 秒防抖）** · **无损 1 秒 GOP 剪辑、GPU `VideoProcessor` 加速 Discord 10/20 MiB 自动压缩（`1.15–1.31 s`）与 `CF_HDROP` 剪贴板复制** · 休眠/锁屏/电池/隐私自动暂停与 5 秒 MFT 看门狗 |
-| **UI · 浮层 · 托盘 · 更新** | Apple HIG × Fluent 2 × Linear 7 页深色设置 UI（`Ctrl+K` 多语言搜索 · 实时生效） · **内置版本显示与 WinHTTP + SHA-256 自动更新** · **软件 Direct2D** 亚克力通知浮层与 `● REC` 指示条（显存泄漏 `0.00 MB` · 隐私防录默认开启） · 自愈 3 状态托盘 · 合成提示音「Velvet Double Tap」 |
+| **UI · 浮层 · 托盘 · 更新** | Apple HIG × Fluent 2 × Linear 7 页深色设置 UI（`Ctrl+K` 多语言搜索 · 实时生效） · **内置版本显示与 WinHTTP + SHA-256 自动更新** · **软件 Direct2D** 亚克力通知浮层与 `● REC` 指示条（显存泄漏 `0.00 MB` · 隐私防录默认开启） · 自愈 3 状态托盘 · **12 种内置提示音 + 无限自定义音效 (WAV/MP3/FLAC 等) + 9 种触发时机独立配置** |
 | **多语言与迁移** | **4 种语言运行时即时切换**（`Auto` / `JA` / `EN` / `ZH-CN` / `KO`） · 便携模式 · 自动无感迁移旧版 `AmdReplayRS` 配置与开机自启 |
 
 <details>

@@ -290,6 +290,195 @@ pub fn vk_to_name(vk: u32) -> String {
     }
 }
 
+/// User-registered custom notification sound file (unlimited entries allowed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CustomSoundEntry {
+    /// Unique stable ID, e.g. `"custom:1"`.
+    pub id: String,
+    /// User-editable display name.
+    pub name: String,
+    /// Full path to audio file (`.wav`, `.mp3`, `.m4a`, `.aac`, `.flac`, `.wma`, `.ogg`).
+    pub path: String,
+}
+
+/// All supported notification sound trigger timings across ReplayRS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SoundEvent {
+    ClipSaved,
+    RecStart,
+    RecStop,
+    Bookmark,
+    Pause,
+    Resume,
+    ExportDone,
+    ProfileSwitch,
+    Error,
+}
+
+impl SoundEvent {
+    pub const ALL: &'static [SoundEvent] = &[
+        SoundEvent::ClipSaved,
+        SoundEvent::RecStart,
+        SoundEvent::RecStop,
+        SoundEvent::Bookmark,
+        SoundEvent::Pause,
+        SoundEvent::Resume,
+        SoundEvent::ExportDone,
+        SoundEvent::ProfileSwitch,
+        SoundEvent::Error,
+    ];
+
+    pub fn default_sound_id(self) -> &'static str {
+        match self {
+            SoundEvent::ClipSaved => "builtin:velvet_double",
+            SoundEvent::RecStart => "builtin:velvet_single",
+            SoundEvent::RecStop => "builtin:velvet_double",
+            SoundEvent::Bookmark => "builtin:crisp_pop",
+            SoundEvent::Pause => "builtin:soft_descend",
+            SoundEvent::Resume => "builtin:glass_ping",
+            SoundEvent::ExportDone => "builtin:crystal_chime",
+            SoundEvent::ProfileSwitch => "builtin:cyber_pulse",
+            SoundEvent::Error => "builtin:error_tone",
+        }
+    }
+
+    pub fn default_enabled(self) -> bool {
+        match self {
+            SoundEvent::ClipSaved
+            | SoundEvent::RecStart
+            | SoundEvent::RecStop
+            | SoundEvent::Bookmark
+            | SoundEvent::ExportDone
+            | SoundEvent::Error => true,
+            SoundEvent::Pause | SoundEvent::Resume | SoundEvent::ProfileSwitch => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundTriggerConfig {
+    pub enabled: bool,
+    pub sound_id: String,
+}
+
+impl Default for SoundTriggerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sound_id: "builtin:velvet_double".to_string(),
+        }
+    }
+}
+
+impl SoundTriggerConfig {
+    pub fn for_event(ev: SoundEvent) -> Self {
+        Self {
+            enabled: ev.default_enabled(),
+            sound_id: ev.default_sound_id().to_string(),
+        }
+    }
+}
+
+fn def_snd_save() -> SoundTriggerConfig {
+    SoundTriggerConfig::for_event(SoundEvent::ClipSaved)
+}
+fn def_snd_rec_start() -> SoundTriggerConfig {
+    SoundTriggerConfig::for_event(SoundEvent::RecStart)
+}
+fn def_snd_rec_stop() -> SoundTriggerConfig {
+    SoundTriggerConfig::for_event(SoundEvent::RecStop)
+}
+fn def_snd_bookmark() -> SoundTriggerConfig {
+    SoundTriggerConfig::for_event(SoundEvent::Bookmark)
+}
+fn def_snd_pause() -> SoundTriggerConfig {
+    SoundTriggerConfig::for_event(SoundEvent::Pause)
+}
+fn def_snd_resume() -> SoundTriggerConfig {
+    SoundTriggerConfig::for_event(SoundEvent::Resume)
+}
+fn def_snd_export_done() -> SoundTriggerConfig {
+    SoundTriggerConfig::for_event(SoundEvent::ExportDone)
+}
+fn def_snd_profile_switch() -> SoundTriggerConfig {
+    SoundTriggerConfig::for_event(SoundEvent::ProfileSwitch)
+}
+fn def_snd_error() -> SoundTriggerConfig {
+    SoundTriggerConfig::for_event(SoundEvent::Error)
+}
+
+/// Per-event notification sound routing (each timing can be toggled and assigned any built-in or custom sound).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundEventsConfig {
+    #[serde(default = "def_snd_save")]
+    pub on_save: SoundTriggerConfig,
+    #[serde(default = "def_snd_rec_start")]
+    pub on_rec_start: SoundTriggerConfig,
+    #[serde(default = "def_snd_rec_stop")]
+    pub on_rec_stop: SoundTriggerConfig,
+    #[serde(default = "def_snd_bookmark")]
+    pub on_bookmark: SoundTriggerConfig,
+    #[serde(default = "def_snd_pause")]
+    pub on_pause: SoundTriggerConfig,
+    #[serde(default = "def_snd_resume")]
+    pub on_resume: SoundTriggerConfig,
+    #[serde(default = "def_snd_export_done")]
+    pub on_export_done: SoundTriggerConfig,
+    #[serde(default = "def_snd_profile_switch")]
+    pub on_profile_switch: SoundTriggerConfig,
+    #[serde(default = "def_snd_error")]
+    pub on_error: SoundTriggerConfig,
+}
+
+impl Default for SoundEventsConfig {
+    fn default() -> Self {
+        Self {
+            on_save: def_snd_save(),
+            on_rec_start: def_snd_rec_start(),
+            on_rec_stop: def_snd_rec_stop(),
+            on_bookmark: def_snd_bookmark(),
+            on_pause: def_snd_pause(),
+            on_resume: def_snd_resume(),
+            on_export_done: def_snd_export_done(),
+            on_profile_switch: def_snd_profile_switch(),
+            on_error: def_snd_error(),
+        }
+    }
+}
+
+impl SoundEventsConfig {
+    pub fn trigger(&self, ev: SoundEvent) -> &SoundTriggerConfig {
+        match ev {
+            SoundEvent::ClipSaved => &self.on_save,
+            SoundEvent::RecStart => &self.on_rec_start,
+            SoundEvent::RecStop => &self.on_rec_stop,
+            SoundEvent::Bookmark => &self.on_bookmark,
+            SoundEvent::Pause => &self.on_pause,
+            SoundEvent::Resume => &self.on_resume,
+            SoundEvent::ExportDone => &self.on_export_done,
+            SoundEvent::ProfileSwitch => &self.on_profile_switch,
+            SoundEvent::Error => &self.on_error,
+        }
+    }
+
+    pub fn trigger_mut(&mut self, ev: SoundEvent) -> &mut SoundTriggerConfig {
+        match ev {
+            SoundEvent::ClipSaved => &mut self.on_save,
+            SoundEvent::RecStart => &mut self.on_rec_start,
+            SoundEvent::RecStop => &mut self.on_rec_stop,
+            SoundEvent::Bookmark => &mut self.on_bookmark,
+            SoundEvent::Pause => &mut self.on_pause,
+            SoundEvent::Resume => &mut self.on_resume,
+            SoundEvent::ExportDone => &mut self.on_export_done,
+            SoundEvent::ProfileSwitch => &mut self.on_profile_switch,
+            SoundEvent::Error => &mut self.on_error,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OverlayCorner {
     TopRight,
@@ -317,6 +506,10 @@ pub struct AppConfig {
     pub privacy_auto_pause_apps: String,
     pub play_save_sound: bool,
     pub save_sound_volume: f32, // 0.0..2.0
+    /// Unlimited user-added custom notification sounds.
+    pub custom_sounds: Vec<CustomSoundEntry>,
+    /// Per-event notification sound triggers & assigned sound IDs.
+    pub sound_events: SoundEventsConfig,
     pub show_save_overlay: bool,
     pub show_live_rec_pill: bool,
     pub exclude_from_capture: bool,
@@ -425,6 +618,8 @@ impl Default for AppConfig {
             privacy_auto_pause_apps: DEFAULT_PRIVACY_PAUSE_APPS.to_string(),
             play_save_sound: true,
             save_sound_volume: 1.0,
+            custom_sounds: Vec::new(),
+            sound_events: SoundEventsConfig::default(),
             show_save_overlay: true,
             show_live_rec_pill: true,
             exclude_from_capture: true,
@@ -612,6 +807,7 @@ impl AppConfig {
         def.bookmark_hotkey = self.bookmark_hotkey.clone();
         def.enable_bookmark_hotkey = self.enable_bookmark_hotkey;
         def.auto_start_windows = self.auto_start_windows;
+        def.custom_sounds = self.custom_sounds.clone();
         def.sanitize();
         def
     }
@@ -669,6 +865,36 @@ impl AppConfig {
         } else {
             1.0
         };
+        // Sanitize custom sounds without imposing any artificial count limit
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut auto_seq: u64 = 1;
+        for entry in &mut self.custom_sounds {
+            entry.path = entry.path.trim().to_string();
+            entry.name = entry.name.trim().to_string();
+            if entry.name.is_empty() {
+                entry.name = Path::new(&entry.path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Custom Sound".to_string());
+            }
+            if entry.id.trim().is_empty() || !seen_ids.insert(entry.id.clone()) {
+                loop {
+                    let cand = format!("custom:{}", auto_seq);
+                    auto_seq += 1;
+                    if seen_ids.insert(cand.clone()) {
+                        entry.id = cand;
+                        break;
+                    }
+                }
+            }
+        }
+        for &ev in SoundEvent::ALL {
+            let trig = self.sound_events.trigger_mut(ev);
+            if trig.sound_id.trim().is_empty() {
+                trig.sound_id = ev.default_sound_id().to_string();
+            }
+        }
         self.overlay_duration_ms = self.overlay_duration_ms.clamp(1000, 6000);
         self.audio_bitrate_kbps = match self.audio_bitrate_kbps {
             0..=112 => 96,
@@ -1221,5 +1447,47 @@ video_bitrate_mbps = 25
         let mut rn2 = rn.clone();
         rn2.mic_rnnoise_enabled = true;
         assert!(rn.requires_engine_restart(&rn2));
+    }
+
+    #[test]
+    fn unlimited_custom_sounds_and_event_triggers_roundtrip_without_restart() {
+        let base = AppConfig::default();
+        let mut cfg = base.clone();
+        // Add 60 custom sounds to verify there is no artificial cap
+        for i in 0..60 {
+            cfg.custom_sounds.push(CustomSoundEntry {
+                id: format!("custom:user_{}", i),
+                name: format!("Sound {}", i),
+                path: format!("C:\\Sounds\\sfx_{}.wav", i),
+            });
+        }
+        cfg.sound_events.on_save.sound_id = "custom:user_59".to_string();
+        cfg.sound_events.on_pause.enabled = true;
+        cfg.sound_events.on_pause.sound_id = "builtin:soft_descend".to_string();
+        cfg.sound_events.on_profile_switch.enabled = true;
+        cfg.sound_events.on_profile_switch.sound_id = "builtin:cyber_pulse".to_string();
+
+        // Changing sounds & event triggers must never require an engine restart
+        assert!(!base.requires_engine_restart(&cfg));
+
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize custom sounds");
+        let mut parsed: AppConfig = toml::from_str(&serialized).expect("deserialize custom sounds");
+        parsed.sanitize();
+        assert_eq!(parsed.custom_sounds.len(), 60);
+        assert_eq!(parsed.sound_events.on_save.sound_id, "custom:user_59");
+        assert!(parsed.sound_events.on_pause.enabled);
+        assert!(parsed.sound_events.on_profile_switch.enabled);
+
+        // Legacy TOML without sound_events/custom_sounds populates clean defaults
+        let legacy: AppConfig = toml::from_str("play_save_sound = true\nsave_sound_volume = 0.75\n")
+            .expect("parse legacy");
+        assert!(legacy.custom_sounds.is_empty());
+        assert!(legacy.sound_events.on_save.enabled);
+        assert_eq!(
+            legacy.sound_events.on_save.sound_id,
+            SoundEvent::ClipSaved.default_sound_id()
+        );
+        assert!(!legacy.sound_events.on_pause.enabled);
+        assert!(legacy.sound_events.on_export_done.enabled);
     }
 }

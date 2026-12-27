@@ -1,6 +1,6 @@
 use crate::app_detect;
 use crate::brand_icon::{self, IconState};
-use crate::config::{self, AppConfig, CaptureTargetMode, HotkeyConfig, ProcessPriority};
+use crate::config::{self, AppConfig, CaptureTargetMode, HotkeyConfig, ProcessPriority, SoundEvent};
 use crate::devices::{
     enumerate_capturable_windows, enumerate_monitors, matches_target_window, MonitorInfo,
     WindowInfo,
@@ -14,7 +14,7 @@ use crate::muxer::save_snapshot_to_mp4;
 use crate::overlay::{self, LiveRecPillHandle, OverlayTone};
 use crate::region_select::{self, SelectedRegion};
 use crate::ring_buffer::ReplayRingBuffer;
-use crate::sound;
+use crate::sound::{self, SoundPlaybackSnapshot};
 use crate::telemetry::{SharedTelemetry, TelemetrySnapshot};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1824,7 +1824,7 @@ unsafe fn wnd_proc_inner(
                     }
                 });
             } else if wparam.0 == TIMER_ID_STATUS {
-                let pending_profile_reload = STATE.with(|s| {
+                let (privacy_sound, profile_sound, pending_profile_reload) = STATE.with(|s| {
                     if let Ok(mut guard) = s.try_borrow_mut() {
                         if let Some(st) = guard.as_mut() {
                             st.timer_ticks = st.timer_ticks.wrapping_add(1);
@@ -1835,8 +1835,19 @@ unsafe fn wnd_proc_inner(
                             } else {
                                 String::new()
                             };
-                            evaluate_privacy_auto_pause(st, &fg_exe);
-                            let profile_switch = evaluate_app_profiles(st, &fg_exe);
+                            let priv_ev = evaluate_privacy_auto_pause(st, &fg_exe);
+                            let priv_snd = priv_ev
+                                .map(|ev| SoundPlaybackSnapshot::from_config(&st.cfg, ev));
+                            let (profile_changed, profile_switch) =
+                                evaluate_app_profiles(st, &fg_exe);
+                            let prof_snd = if profile_changed {
+                                Some(SoundPlaybackSnapshot::from_config(
+                                    &st.cfg,
+                                    SoundEvent::ProfileSwitch,
+                                ))
+                            } else {
+                                None
+                            };
                             if is_settings_window_open() {
                                 publish_telemetry(st);
                             }
@@ -1845,11 +1856,16 @@ unsafe fn wnd_proc_inner(
                                 let verify_rect = st.timer_ticks % 30 == 0;
                                 sync_tray_icon_checked(st, verify_rect);
                             }
-                            return profile_switch;
+                            return (priv_snd, prof_snd, profile_switch);
                         }
                     }
-                    None
+                    (None, None, None)
                 });
+                if let Some(snd) = privacy_sound {
+                    sound::play_snapshot(snd);
+                } else if let Some(snd) = profile_sound {
+                    sound::play_snapshot(snd);
+                }
                 if let Some((eff_cfg, toast)) = pending_profile_reload {
                     begin_async_reload_inner(Some(eff_cfg), toast, true);
                 }
@@ -2259,17 +2275,23 @@ unsafe fn dispatch_menu_command(cmd: u32, monitors: &[MonitorInfo], windows: &[W
 }
 
 unsafe fn toggle_pause_state() {
-    STATE.with(|s| {
+    let snd_snap = STATE.with(|s| {
         if let Ok(mut guard) = s.try_borrow_mut() {
             if let Some(st) = guard.as_mut() {
                 if st.live_rec.is_some() || st.is_reloading.load(Ordering::Acquire) {
-                    return;
+                    return None;
                 }
+                let mut ev_opt = None;
                 if let Some(ref eng) = st.engine {
                     let lang = st.cfg.resolved_lang();
                     let tr = i18n::strings(lang);
                     let new_pause = !eng.is_paused();
                     eng.set_paused(new_pause);
+                    ev_opt = Some(if new_pause {
+                        SoundEvent::Pause
+                    } else {
+                        SoundEvent::Resume
+                    });
                     if !new_pause {
                         // Explicit user resume clears any prior system auto-pause latches
                         st.auto_paused_for_lock = false;
@@ -2291,9 +2313,14 @@ unsafe fn toggle_pause_state() {
                 }
                 publish_telemetry(st);
                 sync_tray_icon(st);
+                return ev_opt.map(|ev| SoundPlaybackSnapshot::from_config(&st.cfg, ev));
             }
         }
+        None
     });
+    if let Some(snap) = snd_snap {
+        sound::play_snapshot(snap);
+    }
 }
 
 fn apply_process_priority(prio: ProcessPriority) {
@@ -2677,8 +2704,7 @@ fn toggle_live_recording() {
             dur_ms: u32,
             exclude: bool,
             show_ov: bool,
-            play_sound: bool,
-            sound_vol: f32,
+            snd: SoundPlaybackSnapshot,
             lang: ResolvedLang,
         },
         Stopping {
@@ -2694,8 +2720,7 @@ fn toggle_live_recording() {
             dur_ms: u32,
             exclude: bool,
             show_ov: bool,
-            play_sound: bool,
-            sound_vol: f32,
+            snd: SoundPlaybackSnapshot,
             lang: ResolvedLang,
         },
         None,
@@ -2762,8 +2787,7 @@ fn toggle_live_recording() {
                 dur_ms: st.cfg.overlay_duration_ms,
                 exclude: st.cfg.exclude_from_capture,
                 show_ov: st.cfg.show_save_overlay,
-                play_sound: st.cfg.play_save_sound,
-                sound_vol: st.cfg.save_sound_volume,
+                snd: SoundPlaybackSnapshot::from_config(&st.cfg, SoundEvent::Error),
                 lang,
             };
         };
@@ -2808,8 +2832,7 @@ fn toggle_live_recording() {
                     dur_ms: st.cfg.overlay_duration_ms.min(2000),
                     exclude: st.cfg.exclude_from_capture,
                     show_ov: st.cfg.show_save_overlay,
-                    play_sound: st.cfg.play_save_sound,
-                    sound_vol: st.cfg.save_sound_volume,
+                    snd: SoundPlaybackSnapshot::from_config(&st.cfg, SoundEvent::RecStart),
                     lang,
                 }
             }
@@ -2820,8 +2843,7 @@ fn toggle_live_recording() {
                 dur_ms: st.cfg.overlay_duration_ms,
                 exclude: st.cfg.exclude_from_capture,
                 show_ov: st.cfg.show_save_overlay,
-                play_sound: st.cfg.play_save_sound,
-                sound_vol: st.cfg.save_sound_volume,
+                snd: SoundPlaybackSnapshot::from_config(&st.cfg, SoundEvent::Error),
                 lang,
             },
         }
@@ -2836,13 +2858,10 @@ fn toggle_live_recording() {
             dur_ms,
             exclude,
             show_ov,
-            play_sound,
-            sound_vol,
+            snd,
             lang,
         } => {
-            if play_sound {
-                sound::play_rec_start_chime(sound_vol);
-            }
+            sound::play_snapshot(snd);
             if show_ov {
                 overlay::show_overlay_notification(
                     mon,
@@ -2931,13 +2950,10 @@ fn toggle_live_recording() {
             dur_ms,
             exclude,
             show_ov,
-            play_sound,
-            sound_vol,
+            snd,
             lang,
         } => {
-            if play_sound {
-                sound::play_error_chime(sound_vol);
-            }
+            sound::play_snapshot(snd);
             if show_ov {
                 overlay::show_overlay_notification(
                     mon,
@@ -2967,23 +2983,20 @@ fn begin_async_save_replay() {
                     st.cfg.overlay_duration_ms,
                     st.cfg.exclude_from_capture,
                     st.cfg.show_save_overlay,
-                    st.cfg.play_save_sound,
-                    st.cfg.save_sound_volume,
+                    SoundPlaybackSnapshot::from_config(&st.cfg, SoundEvent::Error),
                     st.cfg.resolved_lang(),
                 )
             })
         })
     });
-    let Some((shared, has_engine, mon, corner, dur_ms, exclude, show_ov, play_sound, sound_vol, lang)) =
+    let Some((shared, has_engine, mon, corner, dur_ms, exclude, show_ov, err_snd, lang)) =
         shared_opt
     else {
         return;
     };
     if !has_engine {
         let err_msg = i18n::strings(lang).err_engine_not_running.to_string();
-        if play_sound {
-            sound::play_error_chime(sound_vol);
-        }
+        sound::play_snapshot(err_snd);
         if show_ov {
             overlay::show_overlay_notification(
                 mon,
@@ -3064,13 +3077,17 @@ unsafe fn handle_save_finished() {
                 publish_telemetry(st);
                 sync_tray_icon(st);
 
+                let ev = if is_manual {
+                    SoundEvent::RecStop
+                } else {
+                    SoundEvent::ClipSaved
+                };
                 Some((
                     OverlayTone::Success,
                     title,
                     subtitle,
                     st.cfg.show_save_overlay,
-                    st.cfg.play_save_sound,
-                    st.cfg.save_sound_volume,
+                    SoundPlaybackSnapshot::from_config(&st.cfg, ev),
                     st.cfg.monitor_index,
                     st.cfg.overlay_corner,
                     st.cfg.overlay_duration_ms,
@@ -3093,8 +3110,7 @@ unsafe fn handle_save_finished() {
                     title,
                     msg,
                     st.cfg.show_save_overlay,
-                    st.cfg.play_save_sound,
-                    st.cfg.save_sound_volume,
+                    SoundPlaybackSnapshot::from_config(&st.cfg, SoundEvent::Error),
                     st.cfg.monitor_index,
                     st.cfg.overlay_corner,
                     st.cfg.overlay_duration_ms,
@@ -3105,16 +3121,10 @@ unsafe fn handle_save_finished() {
         }
     });
 
-    if let Some((tone, title, subtitle, show_ov, play_sound, sound_vol, mon, corner, dur_ms, exclude, lang)) =
+    if let Some((tone, title, subtitle, show_ov, snd, mon, corner, dur_ms, exclude, lang)) =
         ui_action
     {
-        if play_sound {
-            if tone == OverlayTone::Error {
-                sound::play_error_chime(sound_vol);
-            } else {
-                sound::play_save_chime(sound_vol);
-            }
-        }
+        sound::play_snapshot(snd);
         if show_ov {
             overlay::show_overlay_notification(
                 mon,
@@ -3160,6 +3170,7 @@ fn start_engine_sync(st: &mut DaemonState) {
         }
         Err(e) => {
             st.last_status_msg = format!("Init error: {}", e);
+            sound::play_event(&st.cfg, SoundEvent::Error);
             if st.cfg.show_save_overlay {
                 overlay::show_overlay_notification(
                     st.cfg.monitor_index,
@@ -3290,12 +3301,13 @@ fn register_hotkeys(st: &mut DaemonState) {
 }
 
 /// 1 Hz handle-less foreground check for Safe Privacy Auto-Pause (password managers / sensitive apps).
-unsafe fn evaluate_privacy_auto_pause(st: &mut DaemonState, fg_exe: &str) {
+/// Returns `Some(SoundEvent::Pause | SoundEvent::Resume)` when privacy auto-pause transitions.
+unsafe fn evaluate_privacy_auto_pause(st: &mut DaemonState, fg_exe: &str) -> Option<SoundEvent> {
     if !st.cfg.privacy_auto_pause
         || st.live_rec.is_some()
         || st.is_reloading.load(Ordering::Acquire)
     {
-        return;
+        return None;
     }
     let is_private = config::matches_privacy_app(fg_exe, &st.cfg.privacy_auto_pause_apps);
 
@@ -3311,9 +3323,10 @@ unsafe fn evaluate_privacy_auto_pause(st: &mut DaemonState, fg_exe: &str) {
                 diag::log_info("privacy", "Foreground left sensitive app; auto-resumed buffer");
                 publish_telemetry(st);
                 sync_tray_icon(st);
+                return Some(SoundEvent::Resume);
             }
         }
-        return;
+        return None;
     }
 
     if st
@@ -3322,7 +3335,7 @@ unsafe fn evaluate_privacy_auto_pause(st: &mut DaemonState, fg_exe: &str) {
         .map(|o| o.eq_ignore_ascii_case(fg_exe))
         .unwrap_or(false)
     {
-        return;
+        return None;
     }
 
     if let Some(ref eng) = st.engine {
@@ -3338,18 +3351,21 @@ unsafe fn evaluate_privacy_auto_pause(st: &mut DaemonState, fg_exe: &str) {
             );
             publish_telemetry(st);
             sync_tray_icon(st);
+            return Some(SoundEvent::Pause);
         } else if any_system_auto_pause(st) {
             st.auto_paused_for_privacy = true;
         }
     }
+    None
 }
 
 /// 1 Hz foreground Per-App Auto Profile evaluator with 3-second steady debounce (prevents Alt-Tab
 /// thrashing) and strict protection against interrupting active live recording or clip saves.
+/// Returns `(profile_switched, optional_engine_reload)`.
 fn evaluate_app_profiles(
     st: &mut DaemonState,
     fg_exe: &str,
-) -> Option<(AppConfig, Option<String>)> {
+) -> (bool, Option<(AppConfig, Option<String>)>) {
     const PROFILE_DEBOUNCE_SECS: u8 = 3;
     if st.base_cfg.app_profiles.is_empty()
         || !st.base_cfg.app_profiles.iter().any(|p| p.enabled)
@@ -3360,7 +3376,7 @@ fn evaluate_app_profiles(
     {
         st.pending_profile_idx = None;
         st.pending_profile_ticks = 0;
-        return None;
+        return (false, None);
     }
 
     let matched = st.base_cfg.match_app_profile(fg_exe);
@@ -3369,7 +3385,7 @@ fn evaluate_app_profiles(
     if desired_idx == st.active_profile_idx {
         st.pending_profile_idx = None;
         st.pending_profile_ticks = 0;
-        return None;
+        return (false, None);
     }
 
     if st.pending_profile_idx == desired_idx {
@@ -3380,7 +3396,7 @@ fn evaluate_app_profiles(
     }
 
     if st.pending_profile_ticks < PROFILE_DEBOUNCE_SECS {
-        return None;
+        return (false, None);
     }
 
     st.active_profile_idx = desired_idx;
@@ -3417,11 +3433,11 @@ fn evaluate_app_profiles(
     };
 
     if st.cfg.requires_engine_restart(&eff_cfg) {
-        Some((eff_cfg, toast_label))
+        (true, Some((eff_cfg, toast_label)))
     } else {
         st.cfg = eff_cfg;
         sync_hotkey_save_target(st);
-        None
+        (true, None)
     }
 }
 
@@ -3452,17 +3468,14 @@ unsafe fn handle_add_bookmark() {
             st.cfg.overlay_duration_ms.min(2200),
             st.cfg.exclude_from_capture,
             st.cfg.show_save_overlay,
-            st.cfg.play_save_sound,
-            st.cfg.save_sound_volume,
+            SoundPlaybackSnapshot::from_config(&st.cfg, SoundEvent::Bookmark),
             st.cfg.resolved_lang(),
             sub,
         ))
     });
 
-    if let Some((mon, corner, dur_ms, exclude, show_ov, play_sound, vol, lang, sub)) = toast_info {
-        if play_sound {
-            sound::play_save_chime((vol * 0.7).clamp(0.0, 2.0));
-        }
+    if let Some((mon, corner, dur_ms, exclude, show_ov, snd, lang, sub)) = toast_info {
+        sound::play_snapshot(snd);
         if show_ov {
             overlay::show_overlay_notification(
                 mon,
