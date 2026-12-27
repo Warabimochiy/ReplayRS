@@ -1861,9 +1861,9 @@ unsafe fn wnd_proc_inner(
                     }
                     (None, None, None)
                 });
-                if let Some(snd) = privacy_sound {
+                if let Some(snd) = privacy_sound.filter(|s| s.will_play()) {
                     sound::play_snapshot(snd);
-                } else if let Some(snd) = profile_sound {
+                } else if let Some(snd) = profile_sound.filter(|s| s.will_play()) {
                     sound::play_snapshot(snd);
                 }
                 if let Some((eff_cfg, toast)) = pending_profile_reload {
@@ -2649,6 +2649,7 @@ unsafe fn handle_engine_ready() {
                         OverlayTone::Info,
                         title.to_string(),
                         sub,
+                        None::<SoundPlaybackSnapshot>,
                         st.cfg.show_save_overlay,
                         st.cfg.monitor_index,
                         st.cfg.overlay_corner,
@@ -2664,6 +2665,7 @@ unsafe fn handle_engine_ready() {
                     OverlayTone::Error,
                     tr.ov_title_engine_failed.to_string(),
                     e,
+                    Some(SoundPlaybackSnapshot::from_config(&st.cfg, SoundEvent::Error)),
                     st.cfg.show_save_overlay,
                     st.cfg.monitor_index,
                     st.cfg.overlay_corner,
@@ -2683,7 +2685,12 @@ unsafe fn handle_engine_ready() {
         res_toast
     });
 
-    if let Some((tone, title, sub, show_ov, mon, corner, dur_ms, exclude, lang)) = toast_info {
+    if let Some((tone, title, sub, snd_opt, show_ov, mon, corner, dur_ms, exclude, lang)) =
+        toast_info
+    {
+        if let Some(snd) = snd_opt {
+            sound::play_snapshot(snd);
+        }
         if show_ov {
             overlay::show_overlay_notification(mon, corner, dur_ms, exclude, lang, tone, title, sub);
         }

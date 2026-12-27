@@ -71,7 +71,15 @@ pub fn resolve_sound_display_name(
         return name.to_string();
     }
     if let Some(entry) = custom_sounds.iter().find(|c| c.id == sound_id) {
-        return entry.name.clone();
+        let trimmed = entry.name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        return Path::new(&entry.path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Custom Sound".to_string());
     }
     i18n::strings(lang).snd_preset_velvet_double.to_string()
 }
@@ -98,6 +106,39 @@ pub fn resolve_custom_sound_path(raw: &str) -> PathBuf {
     } else {
         crate::config::config_dir().join(p)
     }
+}
+
+/// Normalize a user-picked custom sound path for config storage.
+/// In Portable Mode, files inside `base_dir` are stored as relative paths using Windows
+/// case-insensitive prefix matching (handling mixed drive casing, `/` vs `\`, and `\\?\`).
+pub fn format_custom_sound_path_for_config(
+    path: &Path,
+    base_dir: &Path,
+    is_portable: bool,
+) -> String {
+    let strip_verbatim = |s: &str| -> String {
+        let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+        s.replace('/', r"\")
+    };
+    if is_portable {
+        let raw_p = strip_verbatim(&path.to_string_lossy());
+        let raw_b = strip_verbatim(&base_dir.to_string_lossy())
+            .trim_end_matches('\\')
+            .to_string();
+        if !raw_b.is_empty() {
+            let p_low = raw_p.to_ascii_lowercase();
+            let b_low = raw_b.to_ascii_lowercase();
+            if let Some(rest) = p_low.strip_prefix(&b_low) {
+                if rest.starts_with('\\') {
+                    let rel = &raw_p[raw_b.len() + 1..];
+                    if !rel.is_empty() {
+                        return rel.to_string();
+                    }
+                }
+            }
+        }
+    }
+    path.to_string_lossy().to_string()
 }
 
 /// Self-contained snapshot of everything needed to fire a notification sound outside any lock/RefCell.
@@ -127,6 +168,10 @@ impl SoundPlaybackSnapshot {
             fallback_builtin_id: event.default_sound_id(),
             custom_path,
         }
+    }
+
+    pub fn will_play(&self) -> bool {
+        self.master_enabled && self.event_enabled && self.volume.clamp(0.0, 2.0) > 0.001
     }
 }
 
@@ -381,15 +426,21 @@ fn load_or_decode_custom_pcm(path: &Path) -> Result<Arc<Vec<f32>>, String> {
 /// Decode a custom audio file (`.wav`, `.mp3`, `.m4a`, `.aac`, `.flac`, `.wma`, `.ogg`)
 /// into 48 kHz interleaved stereo `f32` PCM (capped at 12 seconds).
 pub fn decode_audio_file_to_stereo_48k(path: &Path) -> Result<Vec<f32>, String> {
+    const MAX_PURE_RUST_WAV_BYTES: u64 = 32 * 1024 * 1024;
     let is_wav = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("wav"))
         .unwrap_or(false);
     if is_wav {
-        if let Ok(bytes) = fs::read(path) {
-            if let Ok(pcm) = decode_wav_bytes_to_stereo_48k(&bytes) {
-                return Ok(pcm);
+        let within_cap = fs::metadata(path)
+            .map(|m| m.len() <= MAX_PURE_RUST_WAV_BYTES)
+            .unwrap_or(false);
+        if within_cap {
+            if let Ok(bytes) = fs::read(path) {
+                if let Ok(pcm) = decode_wav_bytes_to_stereo_48k(&bytes) {
+                    return Ok(pcm);
+                }
             }
         }
     }
@@ -411,7 +462,7 @@ pub fn decode_wav_bytes_to_stereo_48k(bytes: &[u8]) -> Result<Vec<f32>, String> 
     let mut bits_per_sample: u16 = 0;
     let mut data_slice: Option<&[u8]> = None;
 
-    while pos + 8 <= bytes.len() {
+    while bytes.len().saturating_sub(pos) >= 8 {
         let chunk_id = &bytes[pos..pos + 4];
         let chunk_size = u32::from_le_bytes(
             bytes[pos + 4..pos + 8]
@@ -443,8 +494,8 @@ pub fn decode_wav_bytes_to_stereo_48k(bytes: &[u8]) -> Result<Vec<f32>, String> 
             }
         }
 
-        // RIFF chunks are word-aligned (padded to even size)
-        let advance = chunk_size + (chunk_size & 1);
+        // RIFF chunks are word-aligned (padded to even size); saturating_add prevents 32-bit overflow
+        let advance = chunk_size.saturating_add(chunk_size & 1);
         pos = pos.saturating_add(advance);
     }
 
@@ -1265,5 +1316,76 @@ mod tests {
         assert_eq!(mf_pcm.len() % 2, 0);
         assert!(mf_pcm.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
         assert!(mf_pcm.iter().any(|&s| s.abs() > 0.05));
+    }
+
+    #[test]
+    fn custom_sound_x86_overflow_guard_unicode_mf_portable_paths_and_fallback_name() {
+        // 1) Corrupt WAV with chunk_size = u32::MAX must return Err cleanly (never overflow on x86)
+        let mut corrupt_max = Vec::new();
+        corrupt_max.extend_from_slice(b"RIFF");
+        corrupt_max.extend_from_slice(&36u32.to_le_bytes());
+        corrupt_max.extend_from_slice(b"WAVE");
+        corrupt_max.extend_from_slice(b"JUNK");
+        corrupt_max.extend_from_slice(&u32::MAX.to_le_bytes());
+        corrupt_max.resize(64, 0);
+        assert!(decode_wav_bytes_to_stereo_48k(&corrupt_max).is_err());
+
+        // 2) Unicode + `#` + `%20` filename through Windows Media Foundation
+        let mut p16 = Vec::new();
+        for i in 0..480 {
+            let v = ((i as f32 * 0.1).sin() * 16000.0) as i16;
+            p16.extend_from_slice(&v.to_le_bytes());
+        }
+        let wav_ok = make_test_wav(1, 1, 24_000, 16, &p16, false);
+        let unicode_path = std::env::temp_dir().join(format!(
+            "replayrs_通知音_알림_提示音 #1%20_{}.wav",
+            std::process::id()
+        ));
+        fs::write(&unicode_path, &wav_ok).expect("write unicode wav");
+        let mf_res = decode_via_media_foundation_to_stereo_48k(&unicode_path);
+        let _ = fs::remove_file(&unicode_path);
+        let mf_pcm = mf_res.expect("MF must decode Unicode/#/%%20 path");
+        assert!(mf_pcm.len() >= 960 && mf_pcm.iter().any(|&s| s.abs() > 0.05));
+
+        // 3) Empty/whitespace custom sound name mid-edit falls back to filename stem
+        let entries = vec![CustomSoundEntry {
+            id: "custom:blank".to_string(),
+            name: "   ".to_string(),
+            path: "C:\\Sounds\\my_chime.mp3".to_string(),
+        }];
+        assert_eq!(
+            resolve_sound_display_name("custom:blank", &entries, ResolvedLang::En),
+            "my_chime"
+        );
+
+        // 4) Case-insensitive & verbatim-prefix Windows Portable Mode relative path normalization
+        let rel = format_custom_sound_path_for_config(
+            Path::new(r"\\?\c:\Portable\ReplayRS\sounds\alert.mp3"),
+            Path::new(r"C:\portable\replayrs\"),
+            true,
+        );
+        assert_eq!(rel, r"sounds\alert.mp3");
+        let outside = format_custom_sound_path_for_config(
+            Path::new(r"D:\Music\bell.flac"),
+            Path::new(r"C:\Portable\ReplayRS"),
+            true,
+        );
+        assert_eq!(outside, r"D:\Music\bell.flac");
+        let std_mode = format_custom_sound_path_for_config(
+            Path::new(r"C:\Portable\ReplayRS\sounds\alert.mp3"),
+            Path::new(r"C:\Portable\ReplayRS"),
+            false,
+        );
+        assert_eq!(std_mode, r"C:\Portable\ReplayRS\sounds\alert.mp3");
+
+        // 5) SoundPlaybackSnapshot::will_play respects master_enabled, event_enabled, and volume
+        let mut cfg = AppConfig::default();
+        assert!(SoundPlaybackSnapshot::from_config(&cfg, SoundEvent::ClipSaved).will_play());
+        assert!(!SoundPlaybackSnapshot::from_config(&cfg, SoundEvent::Pause).will_play());
+        cfg.play_save_sound = false;
+        assert!(!SoundPlaybackSnapshot::from_config(&cfg, SoundEvent::ClipSaved).will_play());
+        cfg.play_save_sound = true;
+        cfg.save_sound_volume = 0.0;
+        assert!(!SoundPlaybackSnapshot::from_config(&cfg, SoundEvent::ClipSaved).will_play());
     }
 }

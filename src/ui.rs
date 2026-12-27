@@ -1738,28 +1738,40 @@ impl SettingsApp {
         for entry in matches {
             let mut jump = false;
             bento_card(ui, None, (false, false), |ui| {
+                let row_w = ui.available_width();
+                let left_w = (row_w - 96.0).max(160.0);
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        let is_adv = matches!(
-                            entry.page,
-                            NavPage::AdvEncode
-                                | NavPage::AdvPrivacyBehavior
-                                | NavPage::AdvDiagnostics
-                        );
-                        let (pill_bg, pill_fg) = if is_adv {
-                            (BG_CONTROL, TEXT_SECONDARY)
-                        } else {
-                            (ACCENT_BLUE_SOFT, ACCENT_BLUE)
-                        };
-                        status_pill(ui, entry.page.breadcrumb(lang), pill_bg, pill_fg, None);
-                        ui.add_space(5.0);
-                        ui.label(semibold_text(entry.title, 13.5, TEXT_PRIMARY));
-                        ui.label(
-                            egui::RichText::new(entry.desc)
-                                .size(11.5)
-                                .color(TEXT_SECONDARY),
-                        );
-                    });
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 0.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            let is_adv = matches!(
+                                entry.page,
+                                NavPage::AdvEncode
+                                    | NavPage::AdvPrivacyBehavior
+                                    | NavPage::AdvDiagnostics
+                            );
+                            let (pill_bg, pill_fg) = if is_adv {
+                                (BG_CONTROL, TEXT_SECONDARY)
+                            } else {
+                                (ACCENT_BLUE_SOFT, ACCENT_BLUE)
+                            };
+                            status_pill(ui, entry.page.breadcrumb(lang), pill_bg, pill_fg, None);
+                            ui.add_space(5.0);
+                            ui.add(
+                                egui::Label::new(semibold_text(entry.title, 13.5, TEXT_PRIMARY))
+                                    .wrap(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(entry.desc)
+                                        .size(11.5)
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let btn = egui::Button::new(semibold_text(
                             tr.btn_open_arrow,
@@ -1806,8 +1818,9 @@ impl SettingsApp {
                     .rounding(Rounding::same(11.0))
                     .inner_margin(Margin::symmetric(14.0, 10.0))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(semibold_text(
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(semibold_text(
                                 &format!(
                                     "{}  (v{} → {})",
                                     tr.upd_banner_title,
@@ -1816,32 +1829,30 @@ impl SettingsApp {
                                 ),
                                 12.5,
                                 TEXT_PRIMARY,
-                            ));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if subtle_chip_button(ui, tr.upd_btn_releases).clicked() {
-                                        updater::open_url_in_browser(&info.html_url);
-                                    }
-                                    ui.add_space(4.0);
-                                    let busy = self.update_dl_rx.is_some();
-                                    let btn = egui::Button::new(semibold_text(
-                                        if busy {
-                                            tr.upd_status_downloading
-                                        } else {
-                                            tr.upd_btn_download
-                                        },
-                                        11.5,
-                                        Color32::WHITE,
-                                    ))
-                                    .fill(if busy { BG_CONTROL } else { ACCENT_BLUE })
-                                    .rounding(Rounding::same(7.0))
-                                    .min_size(Vec2::new(0.0, 26.0));
-                                    if ui.add_enabled(!busy, btn).clicked() {
-                                        self.trigger_update_download();
-                                    }
+                            ))
+                            .wrap(),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let busy = self.update_dl_rx.is_some();
+                            let btn = egui::Button::new(semibold_text(
+                                if busy {
+                                    tr.upd_status_downloading
+                                } else {
+                                    tr.upd_btn_download
                                 },
-                            );
+                                11.5,
+                                Color32::WHITE,
+                            ))
+                            .fill(if busy { BG_CONTROL } else { ACCENT_BLUE })
+                            .rounding(Rounding::same(7.0))
+                            .min_size(Vec2::new(0.0, 26.0));
+                            if ui.add_enabled(!busy, btn).clicked() {
+                                self.trigger_update_download();
+                            }
+                            if subtle_chip_button(ui, tr.upd_btn_releases).clicked() {
+                                updater::open_url_in_browser(&info.html_url);
+                            }
                         });
                         if let Some((dl, tot)) = self.update_dl_progress {
                             ui.add_space(6.0);
@@ -2034,11 +2045,23 @@ impl SettingsApp {
                             );
                         }
                         ui.add_space(3.0);
+                        let hk_row_w = ui.available_width();
+                        let hk_lbl_w = (hk_row_w * 0.34).clamp(48.0, 96.0);
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(tr.ov_kv_save_key)
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(hk_lbl_w, 20.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.shrink_clip_rect(ui.max_rect());
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(tr.ov_kv_save_key)
+                                                .size(11.5)
+                                                .color(TEXT_MUTED),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -2059,10 +2082,20 @@ impl SettingsApp {
                         if self.saved_cfg.enable_record_hotkey {
                             ui.add_space(2.0);
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(tr.ov_kv_rec_key)
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(hk_lbl_w, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.shrink_clip_rect(ui.max_rect());
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(tr.ov_kv_rec_key)
+                                                    .size(11.5)
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -2253,18 +2286,33 @@ impl SettingsApp {
                     .rounding(Rounding::same(8.0))
                     .inner_margin(Margin::symmetric(10.0, 6.0))
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let banner_w = ui.available_width();
+                        let status_txt = format!(
+                            "{} ({} MB) — {} ({:.0}%)",
+                            tr.ov_discord_compressing,
+                            job.target_mib,
+                            truncate_chars(&job.file_name, 26),
+                            job.progress * 100.0
+                        );
                         ui.horizontal(|ui| {
-                            ui.label(semibold_text(
-                                &format!(
-                                    "{} ({} MB) — {} ({:.0}%)",
-                                    tr.ov_discord_compressing,
-                                    job.target_mib,
-                                    truncate_chars(&job.file_name, 26),
-                                    job.progress * 100.0
-                                ),
-                                11.5,
-                                ACCENT_BLUE,
-                            ));
+                            let left_w = (banner_w - 86.0).max(140.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(left_w, 22.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.shrink_clip_rect(ui.max_rect());
+                                    ui.add(
+                                        egui::Label::new(semibold_text(
+                                            &status_txt,
+                                            11.5,
+                                            ACCENT_BLUE,
+                                        ))
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&status_txt);
+                                },
+                            );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if subtle_chip_button(ui, tr.btn_cancel).clicked() {
                                     cancel_discord = true;
@@ -3414,19 +3462,18 @@ impl SettingsApp {
             ui.add_space(10.0);
 
             setting_row(ui, tr.ovs_out_dir, tr.ovs_out_dir_hint, |ui| {
-                let row_w = ui.available_width();
-                ui.horizontal(|ui| {
-                    let te_w = (row_w - 86.0).clamp(130.0, 290.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.cfg.output_dir)
-                            .desired_width(te_w)
-                            .margin(Margin::symmetric(8.0, 5.0)),
-                    );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if subtle_chip_button(ui, tr.ovs_btn_browse).clicked() {
                         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                             self.cfg.output_dir = folder.to_string_lossy().to_string();
                         }
                     }
+                    let te_w = ui.available_width().clamp(110.0, 290.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.cfg.output_dir)
+                            .desired_width(te_w)
+                            .margin(Margin::symmetric(8.0, 5.0)),
+                    );
                 });
             });
 
@@ -3696,13 +3743,11 @@ impl SettingsApp {
                                 let mut added_count = 0usize;
                                 let cfg_dir = config::config_dir();
                                 for p in files {
-                                    let path_str = if self.is_portable {
-                                        p.strip_prefix(&cfg_dir)
-                                            .map(|rel| rel.to_string_lossy().to_string())
-                                            .unwrap_or_else(|_| p.to_string_lossy().to_string())
-                                    } else {
-                                        p.to_string_lossy().to_string()
-                                    };
+                                    let path_str = sound::format_custom_sound_path_for_config(
+                                        &p,
+                                        &cfg_dir,
+                                        self.is_portable,
+                                    );
                                     let stem = p
                                         .file_stem()
                                         .map(|s| s.to_string_lossy().to_string())
@@ -3784,12 +3829,13 @@ impl SettingsApp {
                                     let row_w = ui.available_width();
                                     ui.push_id(("custom_snd_row", &entry.id), |ui| {
                                         ui.horizontal(|ui| {
-                                            let name_w = (row_w * 0.34).clamp(110.0, 180.0);
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let name_w = (row_w * 0.34).clamp(108.0, 176.0);
                                             ui.add(
                                                 egui::TextEdit::singleline(&mut entry.name)
                                                     .desired_width(name_w),
                                             );
-                                            let mid_w = (row_w - name_w - 92.0).max(70.0);
+                                            let mid_w = (row_w - name_w - 92.0).max(56.0);
                                             ui.allocate_ui_with_layout(
                                                 Vec2::new(mid_w, 22.0),
                                                 egui::Layout::left_to_right(egui::Align::Center),
@@ -4308,7 +4354,7 @@ impl SettingsApp {
         let hl_br = self.card_highlight("adv_bitrate");
         bento_card(ui, Some(tr.enc_card_bitrate), hl_br, |ui| {
             setting_row(ui, tr.enc_quality_preset, tr.enc_quality_preset_hint, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (preset, lbl) in [
                         (EncoderQualityPreset::Speed, tr.enc_preset_speed),
                         (EncoderQualityPreset::Balanced, tr.enc_preset_balanced),
@@ -4337,7 +4383,7 @@ impl SettingsApp {
             hairline_divider(ui, 8.0);
 
             setting_row(ui, tr.enc_rate_ctrl, tr.enc_rate_ctrl_hint, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (rc, lbl) in [
                         (RateControlMode::Vbr, tr.enc_rc_vbr),
                         (RateControlMode::Cbr, tr.enc_rc_cbr),
@@ -4694,11 +4740,23 @@ impl SettingsApp {
             );
             summary_kv_row(ui, tr.upd_current_ver, &ver_detail);
 
+            let upd_row_w = ui.available_width();
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(tr.upd_status_label)
-                        .size(12.0)
-                        .color(TEXT_SECONDARY),
+                let lbl_w = (upd_row_w * 0.34).clamp(90.0, 160.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(lbl_w, 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.shrink_clip_rect(ui.max_rect());
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(tr.upd_status_label)
+                                    .size(12.0)
+                                    .color(TEXT_SECONDARY),
+                            )
+                            .truncate(),
+                        );
+                    },
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.update_dl_verifying {
@@ -4717,7 +4775,7 @@ impl SettingsApp {
                             tot.max(1) as f64 / (1024.0 * 1024.0)
                         );
                         status_pill(
-                            ui,
+                            &mut *ui,
                             &lbl,
                             ACCENT_BLUE_SOFT,
                             ACCENT_BLUE,
@@ -4726,7 +4784,7 @@ impl SettingsApp {
                     } else if let Some(ref done) = self.update_dl_done_msg {
                         status_pill(
                             ui,
-                            done,
+                            &truncate_chars(done, 34),
                             ACCENT_GREEN_SOFT,
                             ACCENT_GREEN,
                             Some(ACCENT_GREEN),
@@ -4742,7 +4800,7 @@ impl SettingsApp {
                     } else if let Some(ref err) = self.update_error {
                         status_pill(
                             ui,
-                            &truncate_chars(err, 48),
+                            &truncate_chars(err, 34),
                             ACCENT_RED_SOFT,
                             ACCENT_RED,
                             Some(ACCENT_RED),
@@ -5395,7 +5453,8 @@ fn selectable_tile_row(ui: &mut egui::Ui, items: &[(&str, &str, bool)]) -> Optio
     for &(title, desc, _) in items {
         let th = measure_wrapped_text_height(ui, title, title_font.clone(), (inner_w - 15.0).max(60.0));
         let dh = measure_wrapped_text_height(ui, desc, desc_font.clone(), inner_w);
-        max_h = max_h.max(22.0 + th + 5.0 + dh + 4.0);
+        // 20px vertical padding + max(th, 15px dot) + item_spacing.y(6) + add_space(4) + dh + 4px slack
+        max_h = max_h.max(34.0 + th.max(15.0) + dh);
     }
 
     let mut clicked_idx = None;
@@ -5485,7 +5544,8 @@ fn codec_tile_row(
     let mut max_h = 76.0f32;
     for &(_, desc, _, _, _) in items {
         let dh = measure_wrapped_text_height(ui, desc, desc_font.clone(), inner_w);
-        max_h = max_h.max(22.0 + 18.0 + 5.0 + dh + 4.0);
+        // 20px vertical padding + 18px header + item_spacing.y(6) + add_space(4) + dh + 4px slack
+        max_h = max_h.max(52.0 + dh);
     }
 
     let mut clicked_idx = None;
@@ -7258,6 +7318,208 @@ mod tests {
         assert!(
             failures.is_empty(),
             "860px layout overflows detected:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn banners_search_results_and_tile_vertical_bounds_fit_860px_across_all_locales() {
+        let ctx = egui::Context::default();
+        configure_apple_theme(&ctx);
+        let brand_img = egui::ColorImage::new([8, 8], Color32::WHITE);
+        let brand_icon = ctx.load_texture("test_brand2", brand_img, egui::TextureOptions::LINEAR);
+
+        let mut cfg = AppConfig::default();
+        cfg.capture_target = CaptureTargetMode::Window;
+        cfg.audio_track_mode = AudioTrackMode::MixedPlusSeparateThreeTracks;
+        cfg.play_save_sound = true;
+        cfg.enable_quick_save_hotkey = true;
+        cfg.enable_record_hotkey = true;
+        cfg.enable_bookmark_hotkey = true;
+        cfg.enable_gamepad_hotkey = true;
+        cfg.privacy_auto_pause = true;
+
+        let (tx, rx) = std::sync::mpsc::channel::<DiscordCompressEvent>();
+        let _ = tx;
+
+        let mut app = SettingsApp {
+            cfg: cfg.clone(),
+            saved_cfg: cfg.clone(),
+            loaded_font_lang: ResolvedLang::Ja,
+            config_mtime: None,
+            page: NavPage::Overview,
+            search_query: String::new(),
+            focus_search_next: false,
+            highlight_card: None,
+            scroll_to_highlight: false,
+            monitors: vec![],
+            windows: vec![],
+            render_devices: vec![],
+            capture_devices: vec![],
+            is_portable: false,
+            compat: Some(compat::probe_system_compat(&cfg.output_dir)),
+            brand_icon,
+            total_system_ram_mb: 32768.0,
+            telemetry: None,
+            live: TelemetrySnapshot {
+                running: true,
+                live_rec: true,
+                live_rec_sec: 125,
+                save_hotkey_ok: false,
+                record_hotkey_ok: false,
+                ..TelemetrySnapshot::default()
+            },
+            daemon_running: true,
+            last_poll: Instant::now(),
+            last_frame_time: Instant::now(),
+            meter_sys_l: MeterSmoothed::default(),
+            meter_sys_r: MeterSmoothed::default(),
+            meter_mic_l: MeterSmoothed::default(),
+            meter_mic_r: MeterSmoothed::default(),
+            recent_clips: vec![RecentClip {
+                path: PathBuf::from("F:\\Video\\Street Fighter 6\\StreetFighter6_2026-12-27_04-22-18_replay.mp4"),
+                app_name: "Street Fighter 6".to_string(),
+                file_name: "StreetFighter6_2026-12-27_04-22-18_replay.mp4".to_string(),
+                size_mb: 1245.3,
+                modified_label: "12/27 04:22".to_string(),
+                modified_time: SystemTime::now(),
+                has_chapters: true,
+            }],
+            clips_rx: None,
+            pending_delete_clip: None,
+            last_seen_saved: String::new(),
+            diag_logs: vec![],
+            last_log_refresh: Instant::now(),
+            toast_msg: None,
+            confirm_reset: false,
+            capture_target: HotkeyCaptureTarget::None,
+            capture_armed_at: Instant::now(),
+            capture_latches_flushed: false,
+            hk_conflict: {
+                let mut c = compute_hotkey_conflicts_with_probe(
+                    &cfg,
+                    &cfg,
+                    &TelemetrySnapshot::default(),
+                    true,
+                    ResolvedLang::Ja,
+                    |_| false,
+                );
+                c.save_warning = Some("Conflict!".to_string());
+                c.quick_save_warning = Some("Conflict!".to_string());
+                c.rec_warning = Some("Conflict!".to_string());
+                c.bookmark_warning = Some("Conflict!".to_string());
+                c
+            },
+            region_rx: None,
+            discord_job: Some(ActiveDiscordJob {
+                file_name: "StreetFighter6_2026-12-27_04-22-18_replay.mp4".to_string(),
+                target_mib: 10,
+                progress: 0.55,
+                cancel: Arc::new(AtomicBool::new(false)),
+                rx,
+            }),
+            update_check_rx: None,
+            update_dl_rx: None,
+            update_checking: false,
+            update_info: Some(updater::ReleaseInfo {
+                tag_name: "v2.5.0".to_string(),
+                version: "2.5.0".to_string(),
+                is_newer: true,
+                html_url: "https://example.com".to_string(),
+                notes_preview: "New release notes".to_string(),
+                installer_asset: None,
+                portable_asset: None,
+                sha256sums_url: None,
+            }),
+            update_error: None,
+            update_dl_progress: None,
+            update_dl_verifying: false,
+            update_dl_done_msg: None,
+            native_hwnd: None,
+            applied_exclude_affinity: None,
+            cli_allow_capture: true,
+            custom_sound_exists_cache: std::collections::HashMap::new(),
+        };
+
+        const WIN_W: f32 = 860.0;
+        const WIN_H: f32 = 580.0;
+        let mut failures: Vec<String> = Vec::new();
+
+        for (lang_enum, resolved) in [
+            (Language::Ja, ResolvedLang::Ja),
+            (Language::En, ResolvedLang::En),
+            (Language::ZhCn, ResolvedLang::ZhCn),
+            (Language::Ko, ResolvedLang::Ko),
+        ] {
+            app.cfg.language = lang_enum;
+            app.loaded_font_lang = resolved;
+            install_fonts_for_lang(&ctx, resolved);
+
+            // Check 1: Overview with Update Banner + Discord Compress Banner + Hotkey Conflict
+            // Check 2: Search results view
+            // Check 3: AdvEncode (RateControl & QualityPreset rows)
+            // Check 4: BasicOverlaySave (Browse button & Sound Events)
+            // Check 5: AdvDiagnostics (with update_info)
+            for mode in ["overview", "search", "encode", "overlay_save", "diagnostics"] {
+                let mut raw = egui::RawInput::default();
+                raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(WIN_W, WIN_H)));
+                let mut content_max_x = 0.0f32;
+                let mut scroll_inner_max_x = 0.0f32;
+                app.search_query = if mode == "search" {
+                    // Single space matches ALL search index entries across every locale
+                    " ".to_string()
+                } else {
+                    String::new()
+                };
+
+                let _ = ctx.run(raw, |ctx| {
+                    egui::SidePanel::left("test_sb2")
+                        .exact_width(240.0)
+                        .resizable(false)
+                        .frame(egui::Frame::none().inner_margin(Margin::symmetric(14.0, 14.0)))
+                        .show(ctx, |ui| app.draw_sidebar(ui));
+                    egui::TopBottomPanel::bottom("test_ft2")
+                        .exact_height(56.0)
+                        .frame(egui::Frame::none().inner_margin(Margin::symmetric(22.0, 10.0)))
+                        .show(ctx, |ui| app.draw_footer(ui));
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::none().inner_margin(Margin::symmetric(26.0, 20.0)))
+                        .show(ctx, |ui| {
+                            let out = egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let r = ui
+                                        .scope(|ui| match mode {
+                                            "overview" => app.draw_overview_bento(ui),
+                                            "search" => app.draw_search_results(ui),
+                                            "encode" => app.draw_adv_encode(ui),
+                                            "overlay_save" => app.draw_basic_overlay_save(ui),
+                                            _ => app.draw_adv_diagnostics(ui),
+                                        })
+                                        .response
+                                        .rect;
+                                    content_max_x = r.right();
+                                });
+                            scroll_inner_max_x = out.inner_rect.right();
+                        });
+                });
+
+                // Exact right edge of CentralPanel inner area is WIN_W - 26.0 = 834.0
+                if content_max_x > WIN_W - 25.0 {
+                    failures.push(format!(
+                        "{:?} / {}: content_max_x={:.1} > {:.1} (scroll_inner_right={:.1})",
+                        resolved,
+                        mode,
+                        content_max_x,
+                        WIN_W - 25.0,
+                        scroll_inner_max_x
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "Adversarial 860px overflows:\n{}",
             failures.join("\n")
         );
     }

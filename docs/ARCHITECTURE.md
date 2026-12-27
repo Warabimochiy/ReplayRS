@@ -153,5 +153,5 @@ All icons (`.ico`, titlebar, sidebar, and DPI-aware 3-state tray icons) are gene
 | `src/updater.rs` | Zero-dependency native Windows WinHTTP TLS 1.3 GitHub Releases updater with O(N) JSON parser (UTF-16 surrogates), path-traversal guards, and fail-closed streaming FIPS-180-4 SHA-256 verification |
 | `src/overlay.rs` | Software Direct2D/DirectWrite (`D2D1_RENDER_TARGET_TYPE_SOFTWARE`) Acrylic glassmorphism HUD toast and `● REC` live pill with explicit COM drop cleanup, Per-Monitor DPI, `rcWork` clamp, and `WDA_EXCLUDEFROMCAPTURE` |
 | `src/brand_icon.rs` | Procedural supersampled (4×4 `<= 32px` / 3×3 `> 32px`) SDF squircle brand & 3-state tray icon renderer (`.ico` / PNG / `HICON` generation) |
-| `src/sound.rs` | Procedural 48 kHz stereo PCM audio feedback ("Velvet Double Tap", live-rec tap, error tone) via `PlaySoundW` |
+| `src/sound.rs` | 12 built-in synthesized 48 kHz stereo PCM presets + unlimited custom audio sounds (pure-Rust WAV decoder & Windows Media Foundation `IMFSourceReader` fallback, 12 s cap, 16-entry LRU cache, portable relative paths) + 9 per-event trigger timings via `PlaySoundW` |
 | `src/i18n.rs` | 4-language (`JA` / `EN` / `ZH-CN` / `KO`) localization tables, OS language auto-detection, and per-locale DirectWrite/GDI font mapping |
