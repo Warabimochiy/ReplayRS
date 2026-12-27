@@ -26,7 +26,7 @@
 
 **ReplayRS** は、ゲームやデスクトップの決定的瞬間を **常駐負荷ほぼゼロ・アイドル時 SSD 書き込み完全ゼロ・アンチチート安全** で保存できる、Rust 製ネイティブ Windows インスタントリプレイ＆手動録画ツールです。
 
-キャプチャ〜NV12 変換〜HW エンコードを GPU メモリ（VRAM）上でゼロコピー完結させ、符号化ビットストリームのみを `Arc<[u8]>` RAM リングバッファに保持。設定 UI は別プロセスへ完全分離しているため、UI 終了時の常駐 CPU は **0.214%**（同一 PC 上の AMD Adrenalin `AMDRSServ` 比で **約 16 倍軽量**）に抑えています。
+キャプチャ〜NV12 変換〜HW エンコードを GPU メモリ（VRAM）上でゼロコピー完結させ、符号化ビットストリームのみをチャンクドスラブ (`Arc<SlabChunk>`) RAM リングバッファに保持。設定 UI は別プロセスへ完全分離しているため、UI 終了時の常駐 CPU は **0.214%**（同一 PC 上の AMD Adrenalin `AMDRSServ` 比で **約 16 倍軽量**）に抑えています。
 
 <div align="center">
   <img src="assets/benchmark_ja.svg" alt="ReplayRS v2.3.0 vs AMDRSServ パフォーマンス比較チャート" width="100%" />
@@ -105,7 +105,7 @@
 <details>
 <summary><strong>全機能の詳細仕様を展開する（解像度・ビットレート・リング設計・診断機能など）</strong></summary>
 
-- **解像度・フレームレート**: `Native` / `1440p` / `1080p` / `720p` / `Custom`（`320×240` 〜 `7680×4320`、NV12 偶数自動補正）。`15–120 fps` を高分解能 `CreateWaitableTimerExW`（`timeBeginPeriod` 不使用）＋Win11 EcoQoS 解除＋MMCSS リアルタイム優先度でペーシングし、60fps 超では NV12 GPU プールを自動で 5 → 7 スロットに拡張。
+- **解像度・フレームレート**: `Native` / `1440p` / `1080p` / `720p` / `Custom`（`320×240` 〜 `7680×4320`、NV12 偶数自動補正）。`15–120 fps` を高分解能 `CreateWaitableTimerExW`（`timeBeginPeriod` 不使用）＋Win11 EcoQoS 解除＋MMCSS リアルタイム優先度でペーシングし、60fps 超では NV12 GPU プールを自動で 6 → 8 スロットに拡張。
 - **HDR → SDR 変換**: DXGI 側は `IDXGIOutput5::DuplicateOutput1`（scRGB fp16 / 10-bit PQ）、WGC 側は `R16G16B16A16Float` を取得し、`ID3D11VideoContext1` で BT.709 Studio NV12 へハードウェア変換。
 - **レート制御 & リングバッファ (`src/ring_buffer.rs`)**: Peak-Constrained `VBR` / `CBR` / `Quality`、`2–150 Mbps`（デフォルト `25 Mbps`）、GOP `1–5 秒`（デフォルト `2 秒`）、保持時間 `5–600 秒`（デフォルト `60 秒`）＋推定 RAM リアルタイム表示。O(1) 償却 GOP アライン削除＆O(log N) 二分探索スナップショット。
 - **オーディオ詳細 (`src/audio.rs`)**: AAC-LC `96 / 128 / 160 / 192 kbps`、システム音／マイク独立ゲイン（`0–200%`）、ロックフリー共有メモリ (`Local\ReplayRS_Telemetry_V4`) 経由のリアルタイムステレオピーク VU メーター、位相連続リサンプラー (`NativeResamplerState`) ＆サラウンドダウンミックス内蔵。
@@ -136,8 +136,8 @@ flowchart TB
     VP["D3D11 VideoProcessor<br/>(GPU Crop / Scale / HDR→SDR → NV12 Pool 6–8)"]
     ENC["Async HW MFT Encoder · EcoQoS Off + MMCSS<br/>(AMD / NVIDIA / Intel / DX12 · SW Fallback)"]
     AUDIO["WASAPI Loopback & Mic · Lock-Free SPSC<br/>(2048f AAC-LC · Min-Depth PLL · Rational PTS)"]
-    RING["RAM Ring Buffer (Arc&lt;[u8]&gt;)<br/>0 ops / 0 B Idle SSD Writes"]
-    MUX["1-Pass Native FastStart MP4 Muxer<br/>(408.7 ms / 1.35 GiB · IMFSinkWriter Fallback)"]
+    RING["Chunked Slab RAM Ring (Arc&lt;SlabChunk&gt;)<br/>0 ops / 0 B Idle SSD Writes"]
+    MUX["1-Pass FastStart MP4 &amp; Crash-Resilient Hybrid MP4<br/>(408.7 ms / 1.35 GiB · Zero-Copy Soft-Remux)"]
     CAP -->|"VRAM Zero-Copy"| VP -->|"SlotLease / IMFTrackedSample"| ENC
     ENC --> RING
     AUDIO --> RING
@@ -159,7 +159,7 @@ flowchart TB
 | <img src="assets/app_preview_256.png" alt="Active Icon" width="68" /> | <img src="assets/icon_rec_preview_128.png" alt="Live Recording Icon" width="68" /> | <img src="assets/icon_pause_preview_128.png" alt="Paused Icon" width="68" /> |
 | オブシディアン＋ルビーコア | ルビー発光リム＋強調コア | ミュートグラファイト＋一時停止バー |
 
-カラーパレットや全 24 モジュールの詳細設計は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を参照してください。
+カラーパレットや `crates/replayrs-core` ＋全 26 モジュールの詳細設計は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を参照してください。
 
 ---
 
@@ -174,7 +174,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ 実機検証済 | Windows 11 Pro 26H2 (Build 26300) で全機能・プロファイリング確認 |
 | **OS** | Windows 10 (1809–22H2) | 🧪 実装済・実機未検証 | Build 判定・API フォールバック実装済。実機 Win10 総合検証は未実施 |
-| **アーキテクチャ** | x64 (`x86_64`) & x86 (`i686`) | ✅ 実機検証済 | 両ターゲット CI（`VCRUNTIME140` 依存ゼロ確認 + Linux Miri コア検証）＆ ユニットテスト 66/66（ルート 62 + `replayrs-core` 4）、x64 実機 E2E（HW + WinHTTP + Hybrid 修復/無劣化トリム `ffmpeg` 検証） |
+| **アーキテクチャ** | x64 (`x86_64`) & x86 (`i686`) | ✅ 実機検証済 | 両ターゲット CI（`VCRUNTIME140` 依存ゼロ確認 + Linux Miri コア検証）＆ ユニットテスト 69/69（ルート 65 + `replayrs-core` 4）、x64 実機 E2E（HW + WinHTTP + Hybrid 修復/無劣化トリム `ffmpeg` 検証） |
 | **アーキテクチャ** | ARM64 (`aarch64`) | ⚠️ 未検証 | Win11 ARM64 で x64 エミュレーション導入可。ネイティブビルド未検証 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 実機検証済 | Radeon RX 9070 XT で H.264 / HEVC / AV1 HW 録画・リプレイ確認（VRAM `93.89 MB`） |
 | **GPU** | NVIDIA (NVENC) | ✅ テスター検証済 | NVIDIA GeForce RTX 5070 Ti 環境でのテスター動作チェック完了 |
@@ -200,7 +200,7 @@ flowchart TB
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# ユニットテスト 66 件（ルート 62 + replayrs-core 4、ハードウェア非依存） / 実機 HW (10) + WinHTTP (1) E2E テスト 11 件
+# ユニットテスト 69 件（ルート 65 + replayrs-core 4、ハードウェア非依存） / 実機 HW (10) + WinHTTP (1) E2E テスト 11 件
 cargo test --workspace
 cargo test -- --ignored --test-threads=1
 

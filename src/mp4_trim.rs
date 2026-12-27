@@ -498,17 +498,20 @@ fn parse_mp4_moov(file: &mut File) -> Result<ParsedMp4, String> {
             .map_err(|e| format!("read box hdr: {}", e))?;
         let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
         let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
-        let size = if size32 == 1 {
+        let (min_hdr, size) = if size32 == 1 {
+            if cursor + 16 > file_len {
+                break;
+            }
             let mut ext = [0u8; 8];
             file.read_exact(&mut ext)
                 .map_err(|e| format!("read size64: {}", e))?;
-            u64::from_be_bytes(ext)
+            (16u64, u64::from_be_bytes(ext))
         } else if size32 == 0 {
-            file_len.saturating_sub(cursor)
+            (8u64, file_len.saturating_sub(cursor))
         } else {
-            size32
+            (8u64, size32)
         };
-        if size < 8 || cursor.saturating_add(size) > file_len {
+        if size < min_hdr || cursor.saturating_add(size) > file_len {
             break;
         }
         if &kind == b"ftyp" && size <= 1024 {
@@ -910,6 +913,9 @@ fn parse_trak(trak_body: &[u8], movie_timescale: u32, file_len: u64) -> Result<P
             return Err("stsc first_chunk is not monotonic".to_string());
         }
         for chunk_1 in first_chunk_1..next_chunk_1 {
+            if sample_offsets.len() >= sample_count {
+                break;
+            }
             let mut off = chunk_offsets[chunk_1 - 1];
             for _ in 0..spc {
                 let s_idx = sample_offsets.len();
@@ -1163,6 +1169,29 @@ mod tests {
             parsed_dst.tracks[0].sample_ctts,
             vec![1500, 3000, 0, 1500, 3000],
             "Trimmed B-frame MP4 must preserve exact ctts composition offsets"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mp4_trim_rejects_corrupt_size64_header_under_16_bytes() {
+        let dir = std::env::temp_dir().join("replayrs_mp4_trim_size64_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let bad = dir.join("bad_size64.mp4");
+
+        // size32 == 1 (64-bit extended box) with invalid size64 == 10 (< 16-byte header)
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1u32.to_be_bytes());
+        raw.extend_from_slice(b"moov");
+        raw.extend_from_slice(&10u64.to_be_bytes());
+        raw.extend_from_slice(&[0u8; 32]);
+        std::fs::write(&bad, &raw).unwrap();
+
+        assert!(
+            inspect_mp4_summary(&bad).is_err(),
+            "Corrupt 64-bit top-level box with size64 < 16 must be rejected cleanly"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

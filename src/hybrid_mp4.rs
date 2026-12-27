@@ -227,9 +227,8 @@ impl HybridMp4Writer {
         }
         let cur_pts_90k = pts_100ns_to_90k(rel_pts_100ns.max(0));
 
-        // Update previous pending video sample's exact duration before potentially flushing the GOP
-        if let Some(prev) = self.pending_v.last_mut() {
-            let prev_pts = self.last_v_pts_90k.unwrap_or(0);
+        // Update previous video sample's exact duration before potentially flushing the GOP
+        if let Some(prev_pts) = self.last_v_pts_90k {
             let raw = cur_pts_90k.saturating_sub(prev_pts) as i64;
             let snap_tol = (MOVIE_TIMESCALE / 1000).max(1) as i64;
             let delta = if self.exact_fps && (raw - self.nominal_v_delta_90k as i64).abs() <= snap_tol
@@ -238,7 +237,15 @@ impl HybridMp4Writer {
             } else {
                 raw.clamp(1, (MOVIE_TIMESCALE as i64) * 60) as u32
             };
-            prev.duration_90k = delta;
+            if let Some(prev) = self.pending_v.last_mut() {
+                prev.duration_90k = delta;
+            } else if delta > self.nominal_v_delta_90k {
+                // Previous frame was already flushed with nominal_v_delta_90k (e.g. 4 s safety flush);
+                // extend its progressive stts & advance next fragment's tfdt so VFR gaps never desync A/V.
+                let extra = delta - self.nominal_v_delta_90k;
+                self.v_index.extend_last_stts(extra);
+                self.v_decode_time_90k = self.v_decode_time_90k.saturating_add(extra as u64);
+            }
         }
 
         // Flush completed GOP fragment right before starting the new keyframe GOP
@@ -1884,6 +1891,76 @@ mod tests {
         assert!(
             repaired_bytes.windows(4).any(|w| w == b"elst"),
             "Repaired 2-track MP4 must reconstruct elst box for 500ms-late Track 2 from tfdt"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_mp4_preserves_video_vfr_gap_after_safety_flush() {
+        let dir = std::env::temp_dir().join("replayrs_hybrid_mp4_safety_flush_gap_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let out_clean = dir.join("clean.mp4");
+        let out_crash = dir.join("crash.mp4");
+
+        let meta = sample_meta(0);
+        let kf_pkt = EncodedVideoPacket {
+            data: PacketBytes::from([0, 0, 0, 1, 0x65, 0x88, 0x84, 0x11, 0x22].as_slice()),
+            pts_100ns: 0,
+            duration_100ns: 166_667,
+            is_keyframe: true,
+        };
+        let p_pkt = EncodedVideoPacket {
+            data: PacketBytes::from([0, 0, 0, 1, 0x41, 0x9A, 0x33, 0x44].as_slice()),
+            pts_100ns: 0,
+            duration_100ns: 166_667,
+            is_keyframe: false,
+        };
+
+        // 1. Clean finalize path: 240 frames without a second keyframe triggers the 4s safety flush,
+        //    followed immediately by a 500 ms VFR keepalive gap and 60 more frames -> expected total ~5.50 s.
+        let mut writer = HybridMp4Writer::create(&out_clean, meta.clone(), &kf_pkt).expect("create");
+        for f in 0..240i64 {
+            let pts = ((f as u128 * 10_000_000) / 60) as i64;
+            let pkt = if f == 0 { &kf_pkt } else { &p_pkt };
+            writer.push_video(pkt, pts).unwrap();
+        }
+        // pending_v is now empty due to 4s (240-frame) safety flush!
+        assert!(writer.pending_v.is_empty());
+        let gap_base_pts = ((239u128 * 10_000_000) / 60) as i64 + 5_000_000; // +500 ms VFR gap
+        for f in 0..60i64 {
+            let pts = gap_base_pts + ((f as u128 * 10_000_000) / 60) as i64;
+            writer.push_video(&p_pkt, pts).unwrap();
+        }
+        let dur_clean = writer.finalize().expect("finalize");
+        assert!(
+            (dur_clean - 5.4833).abs() < 0.05,
+            "Expected ~5.48s including post-safety-flush 500ms VFR gap, got {:.4}s",
+            dur_clean
+        );
+
+        // 2. Crash repair path must ALSO reconstruct the same 500 ms gap from next fragment's tfdt!
+        {
+            let mut w = HybridMp4Writer::create(&out_crash, meta, &kf_pkt).expect("create crash");
+            for f in 0..240i64 {
+                let pts = ((f as u128 * 10_000_000) / 60) as i64;
+                let pkt = if f == 0 { &kf_pkt } else { &p_pkt };
+                w.push_video(pkt, pts).unwrap();
+            }
+            for f in 0..60i64 {
+                let pts = gap_base_pts + ((f as u128 * 10_000_000) / 60) as i64;
+                w.push_video(&p_pkt, pts).unwrap();
+            }
+            w.flush_fragment().unwrap();
+            // Drop without finalize to simulate crash
+        }
+        let rep = repair_hybrid_mp4(&out_crash).expect("repair");
+        assert_eq!(rep.video_frames, 300);
+        assert!(
+            (rep.duration_sec - 5.4833).abs() < 0.05,
+            "Expected repaired duration ~5.48s from tfdt gap, got {:.4}s",
+            rep.duration_sec
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -26,7 +26,7 @@
 
 **ReplayRS**는 게임과 데스크톱의 결정적인 순간을 **거의 0에 가까운 상주 부하 · 유휴 시 SSD 쓰기 완전 0 · 안티치트 안전한 읽기 전용 캡처**로 저장할 수 있는 Rust 기반 네이티브 Windows 인스턴트 리플레이 및 수동 녹화 도구입니다.
 
-캡처부터 NV12 변환, 하드웨어 인코딩까지 GPU 메모리(VRAM) 내부에서 제로카피로 완결하며, 인코딩된 비트스트림만 `Arc<[u8]>` RAM 링 버퍼에 보관합니다. 설정 UI는 별도의 자식 프로세스로 완전히 분리되어 있어, UI를 닫았을 때 상주 데몬의 전체 CPU 사용률은 **0.214%**(동일 PC의 AMD Adrenalin `AMDRSServ` 대비 **약 16배 경량**)에 불과합니다.
+캡처부터 NV12 변환, 하드웨어 인코딩까지 GPU 메모리(VRAM) 내부에서 제로카피로 완결하며, 인코딩된 비트스트림만 청크 슬랩(`Arc<SlabChunk>`) RAM 링 버퍼에 보관합니다. 설정 UI는 별도의 자식 프로세스로 완전히 분리되어 있어, UI를 닫았을 때 상주 데몬의 전체 CPU 사용률은 **0.214%**(동일 PC의 AMD Adrenalin `AMDRSServ` 대비 **약 16배 경량**)에 불과합니다.
 
 <div align="center">
   <img src="assets/benchmark_ko.svg" alt="ReplayRS v2.3.0 vs AMDRSServ 성능 벤치마크 비교 차트" width="100%" />
@@ -105,7 +105,7 @@
 <details>
 <summary><strong>상세 기능 사양 펼치기 (해상도 · 비트레이트 · 링 버퍼 설계 · 진단 기능 등)</strong></summary>
 
-- **해상도 및 프레임 페이싱**: `Native` / `1440p` / `1080p` / `720p` / `Custom` (`320×240` – `7680×4320`, NV12 짝수 자동 정렬). 고정밀 `CreateWaitableTimerExW` (`timeBeginPeriod` 미사용)와 Win11 EcoQoS 해제 + MMCSS 실시간 우선순위로 `15–120 fps`를 제어하며, 60fps 초과 시 NV12 GPU 서피스 풀을 5슬롯에서 7슬롯으로 자동 확장합니다.
+- **해상도 및 프레임 페이싱**: `Native` / `1440p` / `1080p` / `720p` / `Custom` (`320×240` – `7680×4320`, NV12 짝수 자동 정렬). 고정밀 `CreateWaitableTimerExW` (`timeBeginPeriod` 미사용)와 Win11 EcoQoS 해제 + MMCSS 실시간 우선순위로 `15–120 fps`를 제어하며, 60fps 초과 시 NV12 GPU 서피스 풀을 6슬롯에서 8슬롯으로 자동 확장합니다.
 - **HDR → SDR 톤 매핑**: DXGI 측은 `IDXGIOutput5::DuplicateOutput1`(scRGB fp16 / 10-bit PQ), WGC 측은 `R16G16B16A16Float`를 캡처하여 `ID3D11VideoContext1`으로 BT.709 Studio NV12로 하드웨어 변환합니다.
 - **레이트 제어 & 링 버퍼 (`src/ring_buffer.rs`)**: Peak-Constrained `VBR` / `CBR` / `Quality`, `2–150 Mbps` (기본 `25 Mbps`), GOP `1–5초` (기본 `2초`), 리플레이 버퍼 길이 `5–600초` (기본 `60초`) 및 예상 RAM 사용량 실시간 표시. 분할 상환 O(1) GOP 정렬 제거 및 O(log N) 이진 탐색 스냅샷을 지원합니다.
 - **오디오 상세 (`src/audio.rs`)**: AAC-LC `96 / 128 / 160 / 192 kbps`, 시스템 오디오 / 마이크 독립 게인 (`0–200%`), 락프리 공유 메모리 (`Local\ReplayRS_Telemetry_V4`) 기반 실시간 스테레오 피크 VU 미터, 위상 연속 리샘플러 (`NativeResamplerState`) 및 서라운드 다운믹스를 내장합니다.
@@ -136,8 +136,8 @@ flowchart TB
     VP["D3D11 VideoProcessor<br/>(GPU 크롭 / 스케일 / HDR→SDR → NV12 풀 6–8)"]
     ENC["Async HW MFT Encoder · EcoQoS 해제 + MMCSS<br/>(AMD / NVIDIA / Intel / DX12 · SW 폴백)"]
     AUDIO["WASAPI Loopback & Mic · 락프리 SPSC<br/>(2048프레임 AAC-LC · 최소 깊이 PLL · 유리수 PTS)"]
-    RING["RAM Ring Buffer (Arc&lt;[u8]&gt;)<br/>0 ops / 0 B 유휴 SSD 쓰기"]
-    MUX["단일 패스 네이티브 FastStart MP4 먹서<br/>(408.7 ms / 1.35 GiB · IMFSinkWriter 폴백)"]
+    RING["Chunked Slab RAM Ring (Arc&lt;SlabChunk&gt;)<br/>0 ops / 0 B 유휴 SSD 쓰기"]
+    MUX["단일 패스 FastStart MP4 &amp; 크래시 내성 Hybrid MP4<br/>(408.7 ms / 1.35 GiB · 제로카피 Soft-Remux)"]
     CAP -->|"VRAM 제로카피"| VP -->|"SlotLease / IMFTrackedSample"| ENC
     ENC --> RING
     AUDIO --> RING
@@ -159,7 +159,7 @@ flowchart TB
 | <img src="assets/app_preview_256.png" alt="Active Icon" width="68" /> | <img src="assets/icon_rec_preview_128.png" alt="Live Recording Icon" width="68" /> | <img src="assets/icon_pause_preview_128.png" alt="Paused Icon" width="68" /> |
 | 옵시디언 + 루비 코어 | 발광 루비 림 + 강조 코어 | 차분한 그래파이트 + 일시 정지 바 |
 
-전체 컬러 토큰과 24개 모듈의 상세 설계는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)(영문)를 참고하세요.
+전체 컬러 토큰과 `crates/replayrs-core` + 26개 모듈의 상세 설계는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)(영문)를 참고하세요.
 
 ---
 
@@ -174,7 +174,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ 실기 검증됨 | Windows 11 Pro 26H2 (Build 26300)에서 전체 기능 및 프로파일링 확인 |
 | **OS** | Windows 10 (1809–22H2) | 🧪 구현됨 · 실기 미검증 | Build 판별 및 API 폴백 구현됨. 물리 Win10 PC 종합 검증 미실시 |
-| **아키텍처** | x64 (`x86_64`) & x86 (`i686`) | ✅ 실기 검증됨 | 양 타깃 CI (`VCRUNTIME140` 제로 검증 + Linux Miri 코어 검증) 및 66/66 워크스페이스 유닛 테스트 (루트 62 + `replayrs-core` 4), x64 실기 HW + `ffmpeg` E2E 검증 완료 |
+| **아키텍처** | x64 (`x86_64`) & x86 (`i686`) | ✅ 실기 검증됨 | 양 타깃 CI (`VCRUNTIME140` 제로 검증 + Linux Miri 코어 검증) 및 69/69 워크스페이스 유닛 테스트 (루트 65 + `replayrs-core` 4), x64 실기 HW + `ffmpeg` E2E 검증 완료 |
 | **아키텍처** | ARM64 (`aarch64`) | ⚠️ 미검증 | Win11 ARM64에서 x64 에뮬레이션으로 설치 가능. 네이티브 빌드 미검증 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 실기 검증됨 | Radeon RX 9070 XT에서 H.264 / HEVC / AV1 HW 녹화 및 리플레이 확인 (VRAM `93.89 MB`) |
 | **GPU** | NVIDIA (NVENC) | ✅ 테스터 검증됨 | NVIDIA GeForce RTX 5070 Ti 환경에서 테스터 동작 검증 완료 |
@@ -200,7 +200,7 @@ flowchart TB
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# 하드웨어 독립 워크스페이스 유닛 테스트 66건 (루트 62 + replayrs-core 4) / 실기 E2E 테스트 11건 (HW 10 + WinHTTP 1)
+# 하드웨어 독립 워크스페이스 유닛 테스트 69건 (루트 65 + replayrs-core 4) / 실기 E2E 테스트 11건 (HW 10 + WinHTTP 1)
 cargo test --workspace
 cargo test -- --ignored --test-threads=1
 

@@ -1018,6 +1018,60 @@ fn any_system_auto_pause(st: &DaemonState) -> bool {
     st.auto_paused_for_lock || st.auto_paused_for_suspend || st.auto_paused_for_battery
 }
 
+/// Pure state-machine transition for `WTS_SESSION_LOCK`:
+/// latches `lock` both when actively running AND when already paused by another system cause
+/// (e.g. `PBT_APMSUSPEND` arriving before `WTS_SESSION_LOCK` on lid-close), while never disturbing
+/// a manual user pause or an active live recording. Returns `true` if the engine should be paused.
+fn transition_on_session_lock(
+    engine_paused: bool,
+    has_live_rec: bool,
+    lock: &mut bool,
+    suspend: bool,
+    battery: bool,
+) -> bool {
+    if has_live_rec {
+        return false;
+    }
+    let any_sys = *lock || suspend || battery;
+    if !engine_paused || any_sys {
+        *lock = true;
+        return !engine_paused;
+    }
+    false
+}
+
+/// Pure state-machine transition for `PBT_APMRESUME*`:
+/// clears `suspend`, re-checks DC battery power if `auto_pause_on_battery` is enabled, and
+/// returns `(should_pause, should_resume)` without ever overriding a manual user pause or an
+/// active Windows Lock Screen latch.
+fn transition_on_system_resume(
+    engine_paused: bool,
+    has_live_rec: bool,
+    auto_pause_on_battery: bool,
+    on_battery: bool,
+    lock: bool,
+    suspend: &mut bool,
+    battery: &mut bool,
+) -> (bool, bool) {
+    let was_susp = *suspend;
+    *suspend = false;
+    if auto_pause_on_battery && on_battery && !has_live_rec {
+        if was_susp || !engine_paused || lock || *battery {
+            *battery = true;
+            return (!engine_paused, false);
+        }
+    } else if !on_battery && *battery {
+        *battery = false;
+        if !lock && engine_paused {
+            return (false, true);
+        }
+    }
+    if was_susp && !lock && !*battery {
+        return (false, true);
+    }
+    (false, false)
+}
+
 fn format_running_status_msg(st: &DaemonState, eng: &ReplayEngine) -> String {
     let lang = st.cfg.resolved_lang();
     let tr = i18n::strings(lang);
@@ -1126,9 +1180,15 @@ unsafe fn wnd_proc_inner(
                     if let Ok(mut guard) = s.try_borrow_mut() {
                         if let Some(st) = guard.as_mut() {
                             if let Some(ref eng) = st.engine {
-                                if !eng.is_paused() && st.live_rec.is_none() {
+                                let should_pause = transition_on_session_lock(
+                                    eng.is_paused(),
+                                    st.live_rec.is_some(),
+                                    &mut st.auto_paused_for_lock,
+                                    st.auto_paused_for_suspend,
+                                    st.auto_paused_for_battery,
+                                );
+                                if should_pause {
                                     eng.set_paused(true);
-                                    st.auto_paused_for_lock = true;
                                     st.last_status_msg =
                                         i18n::strings(st.cfg.resolved_lang()).status_paused.to_string();
                                     diag::log_info(
@@ -1180,14 +1240,17 @@ unsafe fn wnd_proc_inner(
                             }
                             if let Some(rec) = st.live_rec.take() {
                                 match rec.stop() {
-                                    Ok((p, dur)) => diag::log_info(
-                                        "power",
-                                        &format!(
-                                            "Finalized live Hybrid MP4 before sleep: {} ({:.1}s)",
-                                            p.display(),
-                                            dur
-                                        ),
-                                    ),
+                                    Ok((p, dur)) => {
+                                        st.last_saved = p.to_string_lossy().to_string();
+                                        diag::log_info(
+                                            "power",
+                                            &format!(
+                                                "Finalized live Hybrid MP4 before sleep: {} ({:.1}s)",
+                                                p.display(),
+                                                dur
+                                            ),
+                                        );
+                                    }
                                     Err(e) => diag::log_warn(
                                         "power",
                                         &format!("Live recording finalize on sleep failed: {}", e),
@@ -1212,9 +1275,24 @@ unsafe fn wnd_proc_inner(
                 STATE.with(|s| {
                     if let Ok(mut guard) = s.try_borrow_mut() {
                         if let Some(st) = guard.as_mut() {
-                            let was_susp_paused = st.auto_paused_for_suspend;
-                            st.auto_paused_for_suspend = false;
-                            if was_susp_paused && !any_system_auto_pause(st) {
+                            let on_bat = st.cfg.auto_pause_on_battery && is_on_battery_power();
+                            let eng_paused = st.engine.as_ref().map(|e| e.is_paused()).unwrap_or(true);
+                            let (should_pause, should_resume) = transition_on_system_resume(
+                                eng_paused,
+                                st.live_rec.is_some(),
+                                st.cfg.auto_pause_on_battery,
+                                on_bat,
+                                st.auto_paused_for_lock,
+                                &mut st.auto_paused_for_suspend,
+                                &mut st.auto_paused_for_battery,
+                            );
+                            if should_pause {
+                                if let Some(ref eng) = st.engine {
+                                    eng.set_paused(true);
+                                }
+                                st.last_status_msg =
+                                    i18n::strings(st.cfg.resolved_lang()).status_paused.to_string();
+                            } else if should_resume {
                                 if let Some(ref eng) = st.engine {
                                     eng.set_paused(false);
                                     st.last_status_msg = format_running_status_msg(st, eng);
@@ -3353,5 +3431,35 @@ mod tests {
 
         let _ = fs::remove_file(&txt_path);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn power_lock_battery_auto_pause_state_machine() {
+        // 1. Suspend -> Lock -> Wake (still locked) -> Unlock: must NOT resume until Unlock!
+        let (mut lock, mut susp, mut bat) = (false, true, false);
+        let should_pause_on_lock = transition_on_session_lock(true, false, &mut lock, susp, bat);
+        assert!(!should_pause_on_lock, "Already paused by suspend");
+        assert!(lock, "Lock latch must still be recorded over suspend auto-pause");
+        let (p_wake, r_wake) =
+            transition_on_system_resume(true, false, false, false, lock, &mut susp, &mut bat);
+        assert!(!p_wake && !r_wake, "Must stay paused on lock screen after wake");
+        assert!(!susp && lock);
+
+        // 2. Manual user pause -> Lock -> Unlock: lock must NOT latch or unpause on unlock!
+        let (mut lock2, susp2, bat2) = (false, false, false);
+        assert!(!transition_on_session_lock(true, false, &mut lock2, susp2, bat2));
+        assert!(!lock2, "Manual pause must not be converted into lock auto-pause");
+
+        // 3. Sleep on AC -> Unplug during sleep -> Wake on DC battery with auto_pause_on_battery=true
+        let (lock3, mut susp3, mut bat3) = (false, true, false);
+        let (p3, r3) =
+            transition_on_system_resume(true, false, true, true, lock3, &mut susp3, &mut bat3);
+        assert!(!p3 && !r3, "Must remain paused when waking onto DC battery");
+        assert!(!susp3 && bat3, "Battery latch must take over cleanly on wake");
+
+        // 4. Active live recording -> Lock must never pause recording
+        let (mut lock4, susp4, bat4) = (false, false, false);
+        assert!(!transition_on_session_lock(false, true, &mut lock4, susp4, bat4));
+        assert!(!lock4);
     }
 }

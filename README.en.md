@@ -26,7 +26,7 @@
 
 **ReplayRS** is a native Windows instant replay and live screen recorder written in Rust, engineered for **near-zero background overhead**, **zero idle SSD writes**, and **anti-cheat-safe read-only capture**.
 
-Frames travel from capture through NV12 conversion and hardware encoding entirely inside GPU memory (VRAM), storing only encoded bitstreams in an `Arc<[u8]>` RAM ring buffer. Because the settings UI runs in an isolated child process, the background daemon runs at **0.214% total CPU** when the UI is closed—**~16× lighter** than AMD Adrenalin's conventional `AMDRSServ` background replay service on the same PC.
+Frames travel from capture through NV12 conversion and hardware encoding entirely inside GPU memory (VRAM), storing only encoded bitstreams in a chunked slab (`Arc<SlabChunk>`) RAM ring buffer. Because the settings UI runs in an isolated child process, the background daemon runs at **0.214% total CPU** when the UI is closed—**~16× lighter** than AMD Adrenalin's conventional `AMDRSServ` background replay service on the same PC.
 
 <div align="center">
   <img src="assets/benchmark_en.svg" alt="ReplayRS v2.3.0 vs AMDRSServ Performance Benchmark Chart" width="100%" />
@@ -105,7 +105,7 @@ Extract a Portable ZIP from [GitHub Releases](https://github.com/Warabimochiy/Re
 <details>
 <summary><strong>Expand detailed feature specifications (resolutions, bitrates, ring design, diagnostics)</strong></summary>
 
-- **Resolutions & Pacing**: `Native` / `1440p` / `1080p` / `720p` / `Custom` (`320×240` – `7680×4320`, even-aligned for NV12). `15–120 fps` paced by high-resolution `CreateWaitableTimerExW` (zero `timeBeginPeriod(1)`) + Win11 EcoQoS opt-out + MMCSS real-time priority, dynamically expanding the NV12 GPU surface pool from 5 to 7 slots above 60 fps.
+- **Resolutions & Pacing**: `Native` / `1440p` / `1080p` / `720p` / `Custom` (`320×240` – `7680×4320`, even-aligned for NV12). `15–120 fps` paced by high-resolution `CreateWaitableTimerExW` (zero `timeBeginPeriod(1)`) + Win11 EcoQoS opt-out + MMCSS real-time priority, dynamically expanding the NV12 GPU surface pool from 6 to 8 slots above 60 fps.
 - **HDR → SDR Tone Mapping**: `IDXGIOutput5::DuplicateOutput1` (scRGB fp16 / 10-bit PQ) on DXGI and `R16G16B16A16Float` on WGC, hardware-converted to BT.709 Studio NV12 via `ID3D11VideoContext1`.
 - **Rate Control & Ring Buffer (`src/ring_buffer.rs`)**: Peak-Constrained `VBR` / `CBR` / `Quality`, `2–150 Mbps` (default `25 Mbps`), GOP `1–5 s` (default `2 s`), Replay Duration `5–600 s` (default `60 s`) with live RAM estimation. O(1) amortized GOP-aligned trimming and O(log N) binary-search snapshots.
 - **Audio Details (`src/audio.rs`)**: AAC-LC `96 / 128 / 160 / 192 kbps`, independent `0–200%` system/mic gain sliders, live stereo peak VU meters over lock-free shared memory (`Local\ReplayRS_Telemetry_V4`), and stateful phase-continuous Rust resampler (`NativeResamplerState`) + surround downmixer.
@@ -136,8 +136,8 @@ flowchart TB
     VP["D3D11 VideoProcessor<br/>(GPU Crop / Scale / HDR→SDR → NV12 Pool 6–8)"]
     ENC["Async HW MFT Encoder · EcoQoS Off + MMCSS<br/>(AMD / NVIDIA / Intel / DX12 · SW Fallback)"]
     AUDIO["WASAPI Loopback & Mic · Lock-Free SPSC<br/>(2048f AAC-LC · Min-Depth PLL · Rational PTS)"]
-    RING["RAM Ring Buffer (Arc&lt;[u8]&gt;)<br/>0 ops / 0 B Idle SSD Writes"]
-    MUX["1-Pass Native FastStart MP4 Muxer<br/>(408.7 ms / 1.35 GiB · IMFSinkWriter Fallback)"]
+    RING["Chunked Slab RAM Ring (Arc&lt;SlabChunk&gt;)<br/>0 ops / 0 B Idle SSD Writes"]
+    MUX["1-Pass FastStart MP4 &amp; Crash-Resilient Hybrid MP4<br/>(408.7 ms / 1.35 GiB · Zero-Copy Soft-Remux)"]
     CAP -->|"VRAM Zero-Copy"| VP -->|"SlotLease / IMFTrackedSample"| ENC
     ENC --> RING
     AUDIO --> RING
@@ -159,7 +159,7 @@ All icons are generated procedurally in Rust via a supersampled SDF squircle ren
 | <img src="assets/app_preview_256.png" alt="Active Icon" width="68" /> | <img src="assets/icon_rec_preview_128.png" alt="Live Recording Icon" width="68" /> | <img src="assets/icon_pause_preview_128.png" alt="Paused Icon" width="68" /> |
 | Obsidian + Ruby Core | Glowing Ruby Rim + Core | Muted Graphite + Pause Bars |
 
-For full color tokens, synchronization invariants, and all 24 module specs, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+For full color tokens, synchronization invariants, and all 26 module specs (+ `crates/replayrs-core`), see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -174,7 +174,7 @@ We explicitly distinguish **live-verified hardware** from **implemented but not 
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ Verified Live | Tested on Windows 11 Pro 26H2 (Build 26300) |
 | **OS** | Windows 10 (1809–22H2) | 🧪 Implemented / Unverified on HW | Build checks & API fallbacks implemented; physical Win10 host untested |
-| **Arch** | x64 (`x86_64`) & x86 (`i686`) | ✅ Verified Live | CI (zero `VCRUNTIME140` gate + Linux Miri core check) + 66/66 workspace unit tests (`62` root + `4` `replayrs-core`) on both targets; x64 live HW + `ffmpeg` E2E verified |
+| **Arch** | x64 (`x86_64`) & x86 (`i686`) | ✅ Verified Live | CI (zero `VCRUNTIME140` gate + Linux Miri core check) + 69/69 workspace unit tests (`65` root + `4` `replayrs-core`) on both targets; x64 live HW + `ffmpeg` E2E verified |
 | **Arch** | ARM64 (`aarch64`) | ⚠️ Unverified | Runs under Win11 x64 emulation; native ARM64 build untested |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ Verified Live | Verified H.264 / HEVC / AV1 HW capture on Radeon RX 9070 XT (`93.89 MB` VRAM) |
 | **GPU** | NVIDIA (NVENC) | ✅ Tester Verified | Tester verification completed on NVIDIA GeForce RTX 5070 Ti |
@@ -200,7 +200,7 @@ Prerequisites: **Rust (stable, edition 2021)** + **Visual Studio Build Tools (Wi
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# Run 66 hardware-independent workspace unit tests (62 root + 4 replayrs-core) / 11 live E2E tests (10 HW + 1 WinHTTP)
+# Run 69 hardware-independent workspace unit tests (65 root + 4 replayrs-core) / 11 live E2E tests (10 HW + 1 WinHTTP)
 cargo test --workspace
 cargo test -- --ignored --test-threads=1
 

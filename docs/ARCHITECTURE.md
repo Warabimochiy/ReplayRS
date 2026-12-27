@@ -43,7 +43,7 @@ Async Hardware MFT (AMD AMF / NVIDIA NVENC / Intel QSV / Microsoft DX12)
   │ Releases input sample → `TrackedSlotReleaser::Invoke` decrements slot reader count
   │ Emits encoded H.264 / HEVC / AV1 Annex-B / OBU bitstreams
   ▼
-ReplayRingBuffer (`Arc<[u8]>`)
+ReplayRingBuffer (`SlabPool` / `Arc<SlabChunk>`)
 ```
 
 ### Key Safety & Performance Invariants
@@ -126,13 +126,13 @@ All icons (`.ico`, titlebar, sidebar, and DPI-aware 3-state tray icons) are gene
 
 | Module | Responsibility |
 | --- | --- |
-| `src/main.rs` | Entry point, Per-Monitor V2 DPI setup, CLI flags (`--settings`, `--compat-report`, `--test-*`, `--gen-icons`), and 10 `#[ignore]` E2E tests (9 HW + 1 WinHTTP) |
+| `src/main.rs` | Entry point, Per-Monitor V2 DPI setup, CLI flags (`--settings`, `--compat-report`, `--test-*`, `--gen-icons`), and 11 `#[ignore]` E2E tests (10 HW + 1 WinHTTP) |
 | `src/engine.rs` | Top-level `ReplayEngine`, frame pacing loop, pause/resume clock compensation, `IDXGIDevice3::Trim()` idle management, auto-recovery, and `LiveRecordingHandle` |
 | `src/rt_prio.rs` | Windows 11 EcoQoS opt-out (`ProcessPowerThrottling StateMask=0`), RAII MMCSS (`Pro Audio` / `Capture`) thread priority guards, and opt-in mild `+1` `IDXGIDevice::SetGPUThreadPriority` |
 | `src/capture.rs` | DXGI Desktop Duplication (strict `capture_cursor` `LastPresentTime==0` gating), HDR `DuplicateOutput1`, D3D11 VideoProcessor NV12 conversion (6–8 pool), `CapturePoll::PoolExhausted`, `reuse_last_nv12()`, `Trim()`, `SlotLease` |
 | `src/wgc_capture.rs` | Windows Graphics Capture (Window & Monitor fallback), 2-slot frame pool, HDR fp16, `Trim()`, minimized deferral, exponential backoff, dynamic resize & post-restore re-attach |
-| `src/video_enc.rs` | Async HW & Sync SW Media Foundation MFT encoder (4–6 queue), `ICodecAPI::IsModifiable` hygiene, AMD CBR cap, `Speed`/`Balanced` preset, optional `DPB=1`, `TrackedSlotReleaser`, parameter-set re-injection, fault recovery |
-| `src/ring_buffer.rs` | `Arc<[u8]>` zero-copy RAM ring buffer, O(1) GOP trimming, O(log N) snapshots, live recording tap, 32-bit 768 MB ceiling |
+| `src/video_enc.rs` | Async HW & Sync SW Media Foundation MFT encoder (3–5 queue), BT.709 input/output color parity, `MftWatchdog` hang monitor, `ICodecAPI::IsModifiable` hygiene, AMD CBR cap, `Speed`/`Balanced` preset, optional `DPB=1`, `TrackedSlotReleaser`, parameter-set re-injection, fault recovery |
+| `src/ring_buffer.rs` | Chunked slab (`SlabPool` / `PacketBytes` `Arc<SlabChunk>`) zero-copy RAM ring buffer, O(1) GOP trimming, O(log N) snapshots, live recording tap, 32-bit 768 MiB & 64-bit 3 GiB ceilings |
 | `src/audio.rs` | Event-driven WASAPI loopback & mic capture, lock-free `SpscAudioRing`, 24-tick min-queue-depth PLL, discontinuity counter, rational AAC PTS, `IMMNotificationClient` switching, resampler & downmix |
 | `crates/replayrs-core` | Pure-Rust OS-independent workspace crate housing `SpscAudioRing` (`NonNull<i16>`) and `SlabPool` (`Arc<SlabChunk>` + `PacketBytes`), verified under Linux CI + Miri |
 | `src/hybrid_mp4.rs` | Pure-Rust crash-resilient Hybrid MP4 live recorder (1 s GOP `moof+mdat` flush, ms-level zero-copy progressive Soft-Remux with `co64`) and in-place `repair_hybrid_mp4()` crash recovery |
@@ -142,11 +142,11 @@ All icons (`.ico`, titlebar, sidebar, and DPI-aware 3-state tray icons) are gene
 | `src/app_detect.rs` | Foreground/target app friendly-name detection with handle-less `NtQuerySystemInformation(88)` fallback and safe Windows folder/filename sanitization |
 | `src/devices.rs` | Enumeration of DXGI monitors, capturable windows (including minimized fullscreen & virtual desktops), unified target matching, and WASAPI audio endpoints |
 | `src/region_select.rs` | Multi-monitor virtual-screen interactive drag-to-select overlay for Region capture |
-| `src/config.rs` | `AppConfig` schema (`EncoderQualityPreset`, `low_vram_dpb`, `gpu_priority_boost`), defaults, sanitization, `requires_engine_restart`, atomic TOML persistence, portable mode, autostart, legacy migration |
-| `src/compat.rs` | `RtlGetVersion` OS probe, `is_current_process_elevated()` UIPI check, DXGI GPU & HDR enumeration, Media Foundation MFT encoder matrix, disk free check, formatted compatibility reports |
-| `src/telemetry.rs` | Lock-free sequence-locked Windows Shared Memory (`Local\ReplayRS_Telemetry_V4`) for live metrics & stereo VU peaks |
+| `src/config.rs` | `AppConfig` schema (`EncoderQualityPreset`, `low_vram_dpb`, `gpu_priority_boost`, `quick_save_*`, `auto_pause_on_battery`), defaults, sanitization, `requires_engine_restart`, atomic TOML persistence, portable mode, autostart, legacy migration |
+| `src/compat.rs` | `RtlGetVersion` OS probe, `is_current_process_elevated()` UIPI check, MPO registry & Windows N Media Feature Pack probes, DXGI GPU & HDR enumeration, Media Foundation MFT encoder matrix, disk free check, formatted compatibility reports |
+| `src/telemetry.rs` | Lock-free sequence-locked Windows Shared Memory (`Local\ReplayRS_Telemetry_V4`, current-user SDDL DACL, finite bounds) for live metrics & stereo VU peaks |
 | `src/diag.rs` | Panic hook and UTF-8 char-boundary-safe rotating `diagnostic.log` (512 KB cap) |
-| `src/tray.rs` | Background daemon window, EcoQoS opt-out, dedicated `hotkey_listener` thread (`HWND_MESSAGE`) with fast direct `Arc<[u8]>` snapshot trigger, DPI-aware 3-state tray icon, context menu, IPC dispatch |
+| `src/tray.rs` | Background daemon window, EcoQoS opt-out, WTS lock/unlock & suspend/battery power lifecycle, dedicated `hotkey_listener` thread (`HWND_MESSAGE`) with fast direct `PacketBytes` (`Arc<SlabChunk>`) snapshot & Quick Save trigger, DPI-aware 3-state tray icon, context menu, IPC dispatch |
 | `src/ui.rs` | Isolated `eframe`/`egui` 7-page settings UI (Overview Bento Grid + Basic/Advanced), `Speed`/`Balanced`, `DPB=1`, opt-in GPU priority, `Ctrl+K` search, VU meters, recent clips, logs, updater |
 | `src/updater.rs` | Zero-dependency native Windows WinHTTP TLS 1.3 GitHub Releases updater with O(N) JSON parser (UTF-16 surrogates), path-traversal guards, and fail-closed streaming FIPS-180-4 SHA-256 verification |
 | `src/overlay.rs` | Software Direct2D/DirectWrite (`D2D1_RENDER_TARGET_TYPE_SOFTWARE`) Acrylic glassmorphism HUD toast and `● REC` live pill with explicit COM drop cleanup, Per-Monitor DPI, `rcWork` clamp, and `WDA_EXCLUDEFROMCAPTURE` |
