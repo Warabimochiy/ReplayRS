@@ -111,12 +111,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path release_stage\x64, release_stage\x86, release_out | Out-Null
 
           Copy-Item target\x86_64-pc-windows-msvc\release\ReplayRS.exe release_stage\x64\
-          Copy-Item README.md, README.en.md, README.zh-CN.md, README.ko.md, LICENSE release_stage\x64\
+          Copy-Item README.md, README.ja.md, README.zh-CN.md, README.ko.md, LICENSE release_stage\x64\
           Set-Content -Path release_stage\x64\portable.txt -Value "Portable mode enabled. Config and logs are stored in this folder."
           Compress-Archive -Path release_stage\x64\* -DestinationPath "release_out\ReplayRS-$tag-win64-portable.zip" -Force
 
           Copy-Item target\i686-pc-windows-msvc\release\ReplayRS.exe release_stage\x86\
-          Copy-Item README.md, README.en.md, README.zh-CN.md, README.ko.md, LICENSE release_stage\x86\
+          Copy-Item README.md, README.ja.md, README.zh-CN.md, README.ko.md, LICENSE release_stage\x86\
           Set-Content -Path release_stage\x86\portable.txt -Value "Portable mode enabled. Config and logs are stored in this folder."
           Compress-Archive -Path release_stage\x86\* -DestinationPath "release_out\ReplayRS-$tag-win86-portable.zip" -Force
 

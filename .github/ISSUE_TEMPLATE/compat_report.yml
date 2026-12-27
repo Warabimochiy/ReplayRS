@@ -21,6 +21,7 @@ body:
         - label: Windows 10 (1809 – 22H2)
         - label: 32-bit Windows (x86)
         - label: Bluetooth Headset (HFP / A2DP) or 5.1 / 7.1 Surround Audio
+        - label: Physical HID Gamepad Hotkey (Xbox / DualSense / Switch / HID)
         - label: Hybrid GPU Laptop (Optimus / Switchable Graphics)
 
   - type: dropdown

@@ -6,3 +6,6 @@ contact_links:
   - name: Architecture & Module Reference
     url: https://github.com/Warabimochiy/ReplayRS/blob/main/docs/ARCHITECTURE.md
     about: Inspect the zero-copy GPU pipeline, IPC design, and anti-cheat-safe API boundaries.
+  - name: Hardware Verification Matrix & Feature Discussions
+    url: https://github.com/Warabimochiy/ReplayRS/discussions
+    about: Share hardware test results (--compat-report) or discuss upcoming feature ideas.

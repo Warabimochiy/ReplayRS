@@ -14,7 +14,7 @@
 [![Dev](https://img.shields.io/badge/Dev-Human%20%2B%20AI-5E5CE6?style=flat)](#ai-辅助开发说明)
 [![License](https://img.shields.io/badge/License-MIT-A1A1AA?style=flat)](LICENSE)
 
-[日本語](README.md) · [English](README.en.md) · **简体中文** · [한국어](README.ko.md)
+[English](README.md) · [日本語](README.ja.md) · **简体中文** · [한국어](README.ko.md)
 
 [基准测试详情 (EN)](docs/BENCHMARKS.md) · [架构设计 (EN)](docs/ARCHITECTURE.md) · [更新日志 (EN)](CHANGELOG.md)
 
@@ -83,6 +83,19 @@
 ### 2. 便携版（不写入注册表）
 解压 [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) 中的便携版 ZIP（已内置 `portable.txt`），或在 `ReplayRS.exe` 所在目录中放置一个名为 **`portable.txt`** 的空文件即可启用。配置文件（`config.toml`）与诊断日志（`diagnostic.log`）将全部保存在同目录内，不修改任何 Windows 注册表项。
 
+### 3. Scoop（个人源）
+```powershell
+scoop bucket add replayrs https://github.com/Warabimochiy/scoop-bucket
+scoop install replayrs/replayrs
+```
+
+### 构建溯源校验（SLSA）与 SmartScreen 说明
+官方 GitHub Releases 附带 GitHub Actions 生成的 **SLSA Build Provenance Attestations**，运行前可使用以下命令验证：
+```powershell
+gh attestation verify ReplayRS-Setup.exe -R Warabimochiy/ReplayRS
+```
+> 未签名的 GitHub 发布文件首次运行可能触发 SmartScreen 提示，SHA-256 校验与误报说明请参阅 [SECURITY.md](SECURITY.md)。
+
 > **零依赖独立运行与自动更新说明**：自 `v2.3.0` 起，官方 Windows MSVC 构建版已静态链接 CRT（`+crt-static`），在纯净 Windows 环境中 **无需安装 `VCRUNTIME140.dll` / Visual C++ 可再发行程序包**（CI 通过 `dumpbin /dependents` 自动校验）。内置版本显示与一键 SHA-256 校验更新（安装向导支持 EN / JA / KO，应用界面完整支持简体中文）。
 
 ### 默认快捷键
@@ -109,7 +122,7 @@
 - **HDR → SDR 色调映射**：DXGI 路径使用 `IDXGIOutput5::DuplicateOutput1`（scRGB fp16 / 10-bit PQ），WGC 路径采集 `R16G16B16A16Float`，通过 `ID3D11VideoContext1` 在硬件端转换为 BT.709 Studio NV12。
 - **码率控制与环形缓冲（`src/ring_buffer.rs`）**：峰值受限 `VBR` / `CBR` / `Quality`，`2–150 Mbps`（默认 `25 Mbps`），GOP `1–5 秒`（默认 `2 秒`），回放缓冲时长 `5–600 秒`（默认 `60 秒`）并实时估算 RAM 占用。采用均摊 O(1) GOP 对齐淘汰与 O(log N) 二分查找快照切片。
 - **音频细节（`src/audio.rs`）**：AAC-LC `96 / 128 / 160 / 192 kbps`，系统声音 / 麦克风独立增益（`0–200%`），基于无锁共享内存（`Local\ReplayRS_Telemetry_V4`）的实时立体声峰值 VU 表，内置相位连续重采样器（`NativeResamplerState`）与多声道混缩。
-- **输出与单遍 FastStart（`src/mp4_fast.rs` / `src/muxer.rs` / `src/app_detect.rs`）**：按 `{输出目录}/{AppName}/{AppName}_YYYY-MM-DD_HH-MM-SS.mp4` 保存（安全过滤 Windows 保留名 `CON`/`NUL`、非法字符并自动处理重名冲突）。单遍直接顺序写出 `ftyp` + `moov` + 1 秒交错 `mdat`，支持在 Discord / X / YouTube 及浏览器中即点即播。
+- **输出与单遍 FastStart（`src/mp4_fast.rs` / `src/muxer.rs` / `src/app_detect.rs`）**：按 `{输出目录}/{AppName}/Replay_YYYY-MM-DD_HH-MM-SS.mp4` 保存（手动录制为 `Recording_YYYY-MM-DD_HH-MM-SS.mp4`；安全过滤 Windows 保留名 `CON`/`NUL`、非法字符并自动处理重名冲突）。单遍直接顺序写出 `ftyp` + `moov` + 1 秒交错 `mdat`，支持在 Discord / X / YouTube 及浏览器中即点即播。
 - **设置 UI 与诊断（`src/ui.rs` / `src/overlay.rs` / `src/sound.rs`）**：概览（Bento Grid 与最近保存片段列表）+ 基本设置（3 页）+ 高级设置（3 页）。内置系统兼容性预检、报告复制、配置导出/导入、保留路径、快捷键与语言的重置、512 KB UTF-8 安全轮转诊断日志查看器、Direct2D 亚克力透明浮层（停留期间 0 次重绘），以及无需外部 WAV 文件的程序化 48 kHz 立体声 PCM 提示音。
 
 </details>
@@ -174,7 +187,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **操作系统** | Windows 11 (x64) | ✅ 实机已验证 | 已在 Windows 11 Pro 26H2 (Build 26300) 完成全功能与性能采样验证 |
 | **操作系统** | Windows 10 (1809–22H2) | 🧪 已实现 · 实机未验证 | 已实现 Build 检测与 API 回退；尚未在物理 Win10 主机上全面测试 |
-| **架构** | x64 (`x86_64`) & x86 (`i686`) | ✅ 实机已验证 | 双目标 CI（零 `VCRUNTIME140` + 无头 WARP/CPU MFT E2E + Linux Miri 核心验证）与 **84/84** 工作区测试（根包 77 + `replayrs-core` 7）；x64 实机 HW + `ffmpeg` **13/13** E2E 已验证（含 Process Loopback、3 轨 MP4、单声道加速 RNNoise、GPU VP Discord 10MB / 64k 单声道 CBR、Hybrid 修复、无损剪辑与章节/EDL） |
+| **架构** | x64 (`x86_64`) & x86 (`i686`) | ✅ 实机已验证 | 双目标 CI（零 `VCRUNTIME140` + 无头 WARP/CPU MFT E2E + Linux Miri 核心验证）与 **96/96** 工作区测试（根包 89 + `replayrs-core` 7）；x64 实机 HW + `ffmpeg` **13/13** E2E 已验证（含 Process Loopback、3 轨 MP4、单声道加速 RNNoise、GPU VP Discord 10MB / 64k 单声道 CBR、Hybrid 修复、无损剪辑与章节/EDL） |
 | **架构** | ARM64 (`aarch64`) | ⚠️ 未验证 | 可在 Win11 ARM64 上通过 x64 模拟运行；原生 ARM64 构建未测试 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 实机已验证 | 已在 Radeon RX 9070 XT 上验证 H.264 / HEVC / AV1 硬件录制与回放（显存 `93.89 MB`） |
 | **GPU** | NVIDIA (NVENC) | ✅ 测试者已验证 | 已完成 NVIDIA GeForce RTX 5070 Ti 环境实机测试验证 |
@@ -184,10 +197,11 @@ flowchart TB
 | **采集** | HDR10 / scRGB → SDR 色调映射 | 🧪 已实现 · 实机未验证 | 已实现 `DuplicateOutput1` / WGC fp16；尚未连接物理 HDR 显示器验证 |
 | **音频** | WASAPI 环回、Process Loopback (Win11 24H2+)、麦克风 DSP/RNNoise、1/2/3 轨 AAC | ✅ 实机已验证 | 已在 Win11 Build 26300 上通过 HW E2E 与 `ffprobe` 验证 Process Loopback、3 轨 MP4（`Mixed`/`System`/`Mic`）与 RNNoise |
 | **音频** | 蓝牙 HFP / 5.1·7.1 环绕声转换 | 🧪 已单测 · 实机未验证 | 相位连续重采样与混缩已通过单元测试；物理蓝牙/环绕声设备未验证 |
+| **输入** | 物理 HID 手柄（RawInput 快捷键） | 🧪 已实现 · 实机未验证 | `WM_INPUT` + `HidP_GetUsages` 组合键检测已通过单元测试；物理 Xbox/DualSense/Switch 手柄未验证 |
 | **输出 / 分发** | MP4 FastStart 与通用安装包 | ✅ 实机已验证 | 已验证 `moov`/`stco`/`co64` 及 Inno Setup 6.7.3 安装与卸载 |
 | **不在支持范围** | Windows 7/8/8.1 · macOS/Linux · RTMP 推流 | ❌ 不支持 | 专为 Windows 10/11 原生本地录制设计 |
 
-> **欢迎提交实机报告**：如果你在 Intel GPU、HDR 显示器、Windows 10 或蓝牙 / 环绕声设备上进行了测试，欢迎通过 [Hardware Compatibility Report](https://github.com/Warabimochiy/ReplayRS/issues/new?template=compat_report.yml) 分享结果（可运行 `ReplayRS.exe --compat-report` 自动生成诊断摘要）。
+> **欢迎提交实机报告**：如果你在 Intel GPU、HDR 显示器、Windows 10、蓝牙 / 环绕声设备或物理 HID 手柄上进行了测试，欢迎通过 [Hardware Compatibility Report](https://github.com/Warabimochiy/ReplayRS/issues/new?template=compat_report.yml) 或 [GitHub Discussions](https://github.com/Warabimochiy/ReplayRS/discussions) 分享结果（可运行 `ReplayRS.exe --compat-report` 自动生成诊断摘要）。
 
 ---
 
@@ -200,7 +214,7 @@ flowchart TB
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# 运行 83 项工作区单元 + 无头 CI E2E 测试（根包 76 + replayrs-core 7）/ 13 项实机 E2E 测试（12 项 HW + 1 项 WinHTTP）
+# 运行 96 项工作区单元 + 无头 CI E2E 测试（根包 89 + replayrs-core 7）/ 13 项实机 E2E 测试（12 项 HW + 1 项 WinHTTP）
 cargo test --workspace
 cargo test -- --ignored --test-threads=1
 

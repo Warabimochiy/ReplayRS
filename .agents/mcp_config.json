@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "console-dev": {
+      "url": "https://console.dev/mcp"
+    }
+  }
+}

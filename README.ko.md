@@ -14,7 +14,7 @@
 [![Dev](https://img.shields.io/badge/Dev-Human%20%2B%20AI-5E5CE6?style=flat)](#ai-활용-안내)
 [![License](https://img.shields.io/badge/License-MIT-A1A1AA?style=flat)](LICENSE)
 
-[日本語](README.md) · [English](README.en.md) · [简体中文](README.zh-CN.md) · **한국어**
+[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · **한국어**
 
 [벤치마크 상세 (EN)](docs/BENCHMARKS.md) · [아키텍처 (EN)](docs/ARCHITECTURE.md) · [변경 이력 (EN)](CHANGELOG.md)
 
@@ -83,6 +83,19 @@
 ### 2. 포터블 모드 (레지스트리 변경 없음)
 [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases)의 포터블 ZIP(`portable.txt` 포함)을 압축 해제하거나, `ReplayRS.exe`와 같은 폴더에 빈 파일 <strong><code>portable.txt</code></strong>를 두기만 하면 활성화됩니다. 설정(`config.toml`)과 진단 로그(`diagnostic.log`)가 해당 폴더 안에 저장되며 Windows 레지스트리를 일절 수정하지 않습니다.
 
+### 3. Scoop (개인 버킷)
+```powershell
+scoop bucket add replayrs https://github.com/Warabimochiy/scoop-bucket
+scoop install replayrs/replayrs
+```
+
+### 빌드 출처 검증(SLSA) 및 SmartScreen 안내
+공식 GitHub Releases에는 GitHub Actions로 생성된 **SLSA Build Provenance Attestations**가 포함됩니다. 실행 전 다음 명령으로 검증할 수 있습니다:
+```powershell
+gh attestation verify ReplayRS-Setup.exe -R Warabimochiy/ReplayRS
+```
+> 미서명 GitHub 바이너리는 최초 실행 시 SmartScreen 경고가 표시될 수 있습니다. SHA-256 검증 및 오탐 대응은 [SECURITY.md](SECURITY.md)를 참고하세요.
+
 > **제로 의존 단독 실행 및 자동 업데이트 안내**: `v2.3.0`부터 공식 Windows MSVC 빌드는 CRT를 정적 링크(`+crt-static`)하므로 클린 Windows 환경에서도 **`VCRUNTIME140.dll` / Visual C++ 재배포 가능 패키지 설치가 필요 없습니다**(CI `dumpbin /dependents` 검증 통과). 앱 내부(**고급 → 시스템 및 진단**)에서 원클릭 최신 버전 확인 및 SHA-256 검증 업데이트를 지원합니다.
 
 ### 기본 단축키
@@ -109,7 +122,7 @@
 - **HDR → SDR 톤 매핑**: DXGI 측은 `IDXGIOutput5::DuplicateOutput1`(scRGB fp16 / 10-bit PQ), WGC 측은 `R16G16B16A16Float`를 캡처하여 `ID3D11VideoContext1`으로 BT.709 Studio NV12로 하드웨어 변환합니다.
 - **레이트 제어 & 링 버퍼 (`src/ring_buffer.rs`)**: Peak-Constrained `VBR` / `CBR` / `Quality`, `2–150 Mbps` (기본 `25 Mbps`), GOP `1–5초` (기본 `2초`), 리플레이 버퍼 길이 `5–600초` (기본 `60초`) 및 예상 RAM 사용량 실시간 표시. 분할 상환 O(1) GOP 정렬 제거 및 O(log N) 이진 탐색 스냅샷을 지원합니다.
 - **오디오 상세 (`src/audio.rs`)**: AAC-LC `96 / 128 / 160 / 192 kbps`, 시스템 오디오 / 마이크 독립 게인 (`0–200%`), 락프리 공유 메모리 (`Local\ReplayRS_Telemetry_V4`) 기반 실시간 스테레오 피크 VU 미터, 위상 연속 리샘플러 (`NativeResamplerState`) 및 서라운드 다운믹스를 내장합니다.
-- **출력 & 단일 패스 FastStart (`src/mp4_fast.rs` / `src/muxer.rs` / `src/app_detect.rs`)**: `{출력 폴더}/{AppName}/{AppName}_YYYY-MM-DD_HH-MM-SS.mp4` 형식으로 저장합니다(Windows 예약어 `CON`/`NUL`, 잘못된 문자 및 파일명 충돌 안전 처리). 단일 패스로 `ftyp` + `moov` + 1초 인터리브 `mdat`를 기록해 Discord / X / YouTube / 브라우저에서 즉시 스트리밍 재생할 수 있습니다.
+- **출력 & 단일 패스 FastStart (`src/mp4_fast.rs` / `src/muxer.rs` / `src/app_detect.rs`)**: `{출력 폴더}/{AppName}/Replay_YYYY-MM-DD_HH-MM-SS.mp4` 형식으로 저장합니다(수동 녹화: `Recording_YYYY-MM-DD_HH-MM-SS.mp4`; Windows 예약어 `CON`/`NUL`, 잘못된 문자 및 파일명 충돌 안전 처리). 단일 패스로 `ftyp` + `moov` + 1초 인터리브 `mdat`를 기록해 Discord / X / YouTube / 브라우저에서 즉시 스트리밍 재생할 수 있습니다.
 - **설정 UI & 진단 (`src/ui.rs` / `src/overlay.rs` / `src/sound.rs`)**: 개요 (Bento Grid · 최근 저장된 클립 목록) + 기본 설정 (3페이지) + 고급 설정 (3페이지). 시스템 호환성 사전 점검, 리포트 복사, 설정 내보내기/가져오기, 저장 경로·단축키·언어 유지 초기화, 512 KB UTF-8 안전 로테이션 진단 로그 뷰어, Direct2D 아크릴 유리 HUD (표시 유지 중 재그리기 0회), 외부 WAV 파일이 필요 없는 프로시저럴 48 kHz 스테레오 PCM 효과음을 제공합니다.
 
 </details>
@@ -174,7 +187,7 @@ flowchart TB
 | --- | --- | :---: | --- |
 | **OS** | Windows 11 (x64) | ✅ 실기 검증됨 | Windows 11 Pro 26H2 (Build 26300)에서 전체 기능 및 프로파일링 확인 |
 | **OS** | Windows 10 (1809–22H2) | 🧪 구현됨 · 실기 미검증 | Build 판별 및 API 폴백 구현됨. 물리 Win10 PC 종합 검증 미실시 |
-| **아키텍처** | x64 (`x86_64`) & x86 (`i686`) | ✅ 실기 검증됨 | 양 타깃 CI (`VCRUNTIME140` 제로 + 헤드리스 WARP/CPU MFT E2E + Linux Miri 코어 검증) 및 **84/84** 워크스페이스 테스트 (루트 77 + `replayrs-core` 7), x64 실기 HW + `ffmpeg` **13/13** E2E 검증 완료 (Process Loopback·3트랙 MP4·모노 고속 RNNoise·GPU VP Discord 10MB/64k 모노 CBR·Hybrid 복구·무손실 트림·챕터/EDL 포함) |
+| **아키텍처** | x64 (`x86_64`) & x86 (`i686`) | ✅ 실기 검증됨 | 양 타깃 CI (`VCRUNTIME140` 제로 + 헤드리스 WARP/CPU MFT E2E + Linux Miri 코어 검증) 및 **96/96** 워크스페이스 테스트 (루트 89 + `replayrs-core` 7), x64 실기 HW + `ffmpeg` **13/13** E2E 검증 완료 (Process Loopback·3트랙 MP4·모노 고속 RNNoise·GPU VP Discord 10MB/64k 모노 CBR·Hybrid 복구·무손실 트림·챕터/EDL 포함) |
 | **아키텍처** | ARM64 (`aarch64`) | ⚠️ 미검증 | Win11 ARM64에서 x64 에뮬레이션으로 설치 가능. 네이티브 빌드 미검증 |
 | **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 실기 검증됨 | Radeon RX 9070 XT에서 H.264 / HEVC / AV1 HW 녹화 및 리플레이 확인 (VRAM `93.89 MB`) |
 | **GPU** | NVIDIA (NVENC) | ✅ 테스터 검증됨 | NVIDIA GeForce RTX 5070 Ti 환경에서 테스터 동작 검증 완료 |
@@ -184,10 +197,11 @@ flowchart TB
 | **캡처** | HDR10 / scRGB → SDR 톤 매핑 | 🧪 구현됨 · 실기 미검증 | `DuplicateOutput1` / WGC fp16 구현됨. 물리 HDR 모니터 미검증 |
 | **오디오** | WASAPI 루프백 · Process Loopback (Win11 24H2+) · 마이크 DSP/RNNoise · 1/2/3트랙 AAC | ✅ 실기 검증됨 | Win11 Build 26300에서 Process Loopback · 3트랙 (`Mixed`/`System`/`Mic`) · RNNoise를 HW E2E 및 `ffprobe`로 검증 완료 |
 | **오디오** | 블루투스 HFP / 5.1·7.1 서라운드 변환 | 🧪 테스트됨 · 실기 미검증 | 위상 연속 리샘플러 및 다운믹스 유닛 테스트 완료. 실기 미검증 |
+| **입력** | 물리 HID 게임패드 (RawInput 단축키) | 🧪 구현됨 · 실기 미검증 | `WM_INPUT` + `HidP_GetUsages` 조합 감지는 유닛 테스트 완료. 물리 Xbox/DualSense/Switch 컨트롤러 미검증 |
 | **출력 / 배포** | MP4 FastStart & 통합 설치 파일 | ✅ 실기 검증됨 | `moov`/`stco`/`co64` 검증 및 Inno Setup 6.7.3 설치/제거 확인 |
 | **지원 제외** | Windows 7/8/8.1 · macOS/Linux · RTMP 송출 | ❌ 미지원 | Windows 10/11 네이티브 로컬 녹화 전용 설계 |
 
-> **실기 리포트 환영**: Intel GPU, HDR 모니터, Windows 10, 블루투스 / 서라운드 오디오 환경에서 테스트하셨다면 [Hardware Compatibility Report](https://github.com/Warabimochiy/ReplayRS/issues/new?template=compat_report.yml)로 결과를 공유해 주세요(`ReplayRS.exe --compat-report`로 진단 텍스트를 자동 생성할 수 있습니다).
+> **실기 리포트 환영**: Intel GPU, HDR 모니터, Windows 10, 블루투스 / 서라운드 오디오, 물리 HID 게임패드 환경에서 테스트하셨다면 [Hardware Compatibility Report](https://github.com/Warabimochiy/ReplayRS/issues/new?template=compat_report.yml) 또는 [GitHub Discussions](https://github.com/Warabimochiy/ReplayRS/discussions)로 결과를 공유해 주세요(`ReplayRS.exe --compat-report`로 진단 텍스트를 자동 생성할 수 있습니다).
 
 ---
 
@@ -200,7 +214,7 @@ flowchart TB
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# 워크스페이스 유닛 + 헤드리스 CI E2E 테스트 83건 (루트 76 + replayrs-core 7) / 실기 E2E 테스트 13건 (HW 12 + WinHTTP 1)
+# 워크스페이스 유닛 + 헤드리스 CI E2E 테스트 96건 (루트 89 + replayrs-core 7) / 실기 E2E 테스트 13건 (HW 12 + WinHTTP 1)
 cargo test --workspace
 cargo test -- --ignored --test-threads=1
 

@@ -1,0 +1,133 @@
+name: Archive GitHub Traffic & Release Stats
+
+on:
+  schedule:
+    # Weekly on Mondays at 00:00 UTC (09:00 JST)
+    - cron: '0 0 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  archive-stats:
+    name: Snapshot Repo Traffic & Download Counts to traffic-data
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout or initialize traffic-data branch
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Fetch stats & commit snapshot to orphan traffic-data branch
+        env:
+          GH_TOKEN: ${{ secrets.TRAFFIC_PAT || github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          DATE="$(date -u +%Y-%m-%d)"
+          STAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          OUT_DIR="$(mktemp -d)"
+          SNAP_FILE="$OUT_DIR/${DATE}.json"
+
+          REPO_JSON="$(gh api "repos/${REPO}")"
+          RELEASES_JSON="$(gh api "repos/${REPO}/releases?per_page=100")"
+
+          TRAFFIC_ACCESS="ok"
+          VIEWS_JSON="null"
+          CLONES_JSON="null"
+          REFERRERS_JSON="null"
+          PATHS_JSON="null"
+
+          if VIEWS_TMP="$(gh api "repos/${REPO}/traffic/views" 2>/dev/null)"; then
+            VIEWS_JSON="$VIEWS_TMP"
+            CLONES_JSON="$(gh api "repos/${REPO}/traffic/clones" 2>/dev/null || echo 'null')"
+            REFERRERS_JSON="$(gh api "repos/${REPO}/traffic/popular/referrers" 2>/dev/null || echo 'null')"
+            PATHS_JSON="$(gh api "repos/${REPO}/traffic/popular/paths" 2>/dev/null || echo 'null')"
+          else
+            TRAFFIC_ACCESS="requires_TRAFFIC_PAT"
+          fi
+
+          python3 - "$SNAP_FILE" "$STAMP" "$TRAFFIC_ACCESS" "$REPO_JSON" "$RELEASES_JSON" "$VIEWS_JSON" "$CLONES_JSON" "$REFERRERS_JSON" "$PATHS_JSON" <<'PY'
+          import json, sys
+          snap_file, stamp, traffic_access = sys.argv[1], sys.argv[2], sys.argv[3]
+          repo = json.loads(sys.argv[4])
+          releases = json.loads(sys.argv[5])
+          views = json.loads(sys.argv[6])
+          clones = json.loads(sys.argv[7])
+          referrers = json.loads(sys.argv[8])
+          paths = json.loads(sys.argv[9])
+
+          rel_summary = []
+          total_downloads = 0
+          for r in releases:
+              assets = []
+              for a in r.get("assets", []):
+                  dl = int(a.get("download_count", 0))
+                  total_downloads += dl
+                  assets.append({
+                      "name": a.get("name"),
+                      "download_count": dl,
+                      "size": a.get("size"),
+                  })
+              rel_summary.append({
+                  "tag_name": r.get("tag_name"),
+                  "published_at": r.get("published_at"),
+                  "assets": assets,
+              })
+
+          doc = {
+              "timestamp_utc": stamp,
+              "stars": repo.get("stargazers_count", 0),
+              "forks": repo.get("forks_count", 0),
+              "watchers": repo.get("subscribers_count", 0),
+              "open_issues": repo.get("open_issues_count", 0),
+              "total_release_downloads": total_downloads,
+              "releases": rel_summary,
+              "traffic_access": traffic_access,
+              "traffic": {
+                  "views": views,
+                  "clones": clones,
+                  "popular_referrers": referrers,
+                  "popular_paths": paths,
+              },
+          }
+          with open(snap_file, "w", encoding="utf-8") as f:
+              json.dump(doc, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git ls-remote --exit-code --heads origin traffic-data >/dev/null 2>&1; then
+            git fetch origin traffic-data
+            git checkout -B traffic-data origin/traffic-data
+          else
+            git checkout --orphan traffic-data
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+
+          mkdir -p snapshots
+          cp "$SNAP_FILE" "snapshots/${DATE}.json"
+          if [ ! -f README.md ]; then
+            python3 -c '
+open("README.md", "w", encoding="utf-8").write(
+"# ReplayRS Traffic & Release Stats Archive\n\n"
+"Automated weekly snapshots collected by `.github/workflows/traffic-archive.yml` "
+"so GitHub'\''s 14-day rolling Traffic window is preserved indefinitely without external analytics.\n\n"
+"- Release download counts and stars/forks are always recorded with the default `GITHUB_TOKEN`.\n"
+"- To also archive `traffic/views`, `traffic/clones`, `popular/referrers`, and `popular/paths`, "
+"add a repository secret named `TRAFFIC_PAT` with `Administration: Read` (fine-grained) or `repo` (classic) scope.\n"
+)
+'
+          fi
+
+          git add README.md "snapshots/${DATE}.json"
+          if git diff --cached --quiet; then
+            echo "No changes to commit for ${DATE}."
+          else
+            git commit -m "chore(stats): archive snapshot for ${DATE}"
+            git push origin traffic-data
+          fi
