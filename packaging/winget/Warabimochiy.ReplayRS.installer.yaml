@@ -9,9 +9,9 @@ UpgradeBehavior: install
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/Warabimochiy/ReplayRS/releases/download/v2.4.1/ReplayRS-Setup.exe
-    InstallerSha256: 91B68A9B9A8286219E3282EA7793DCF52C258D54340B0B869D049BE45CA37A45
+    InstallerSha256: BB94358C73762D2B546F2D33E060364A14B13BFA74F6719FA316112BA5A157B3
   - Architecture: x86
     InstallerUrl: https://github.com/Warabimochiy/ReplayRS/releases/download/v2.4.1/ReplayRS-Setup.exe
-    InstallerSha256: 91B68A9B9A8286219E3282EA7793DCF52C258D54340B0B869D049BE45CA37A45
+    InstallerSha256: BB94358C73762D2B546F2D33E060364A14B13BFA74F6719FA316112BA5A157B3
 ManifestType: installer
 ManifestVersion: 1.6.0
