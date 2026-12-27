@@ -219,9 +219,14 @@ pub struct Strings {
     pub ov_btn_refresh: &'static str,
     pub ov_clips_empty: &'static str,
     pub ov_btn_play: &'static str,
+    pub ov_btn_clip_tools: &'static str,
+    pub ov_menu_trim_30s: &'static str,
+    pub ov_menu_discord_10mb: &'static str,
+    pub ov_menu_discord_20mb: &'static str,
+    pub ov_menu_copy: &'static str,
+    pub ov_menu_chapters: &'static str,
+    pub ov_menu_edl: &'static str,
     pub ov_btn_reveal: &'static str,
-    pub ov_btn_copy: &'static str,
-    pub ov_btn_trim_30s: &'static str,
     pub ov_btn_delete: &'static str,
     pub ov_btn_delete_confirm: &'static str,
     pub toast_clip_copied: &'static str,
@@ -246,8 +251,6 @@ pub struct Strings {
     pub ovs_bookmark_off_hint: &'static str,
     pub tray_add_bookmark: &'static str,
     pub ov_title_bookmark: &'static str,
-    pub ov_btn_discord_10mb: &'static str,
-    pub ov_btn_discord_20mb: &'static str,
     pub ov_discord_compressing: &'static str,
     pub toast_discord_done: &'static str,
     pub toast_discord_failed: &'static str,
@@ -268,9 +271,7 @@ pub struct Strings {
     pub prv_card_profiles: &'static str,
     pub prv_profiles_hint: &'static str,
     pub prv_profiles_add: &'static str,
-    pub ov_btn_chapters: &'static str,
     pub toast_chapters_copied: &'static str,
-    pub ov_btn_edl: &'static str,
     pub toast_edl_exported: &'static str,
     pub ov_title_profile_changed: &'static str,
 
@@ -684,9 +685,14 @@ static JA: Strings = Strings {
     ov_btn_refresh: "再読み込み",
     ov_clips_empty: "まだ保存された MP4 クリップが見つかりません。ホットキーで保存するとここへ表示されます。",
     ov_btn_play: "再生",
+    ov_btn_clip_tools: "編集・共有",
+    ov_menu_trim_30s: "末尾30s 無劣化トリミング",
+    ov_menu_discord_10mb: "Discord 10MB 圧縮",
+    ov_menu_discord_20mb: "Discord 20MB 圧縮",
+    ov_menu_copy: "ファイルをコピー (Ctrl+V)",
+    ov_menu_chapters: "チャプターをコピー (YouTube用)",
+    ov_menu_edl: "EDL マーカーを書き出し",
     ov_btn_reveal: "フォルダ",
-    ov_btn_copy: "コピー",
-    ov_btn_trim_30s: "末尾30s",
     ov_btn_delete: "削除",
     ov_btn_delete_confirm: "削除確定",
     toast_clip_copied: "ファイルをクリップボードへコピーしました（Discord 等へ Ctrl+V で貼付可）",
@@ -711,8 +717,6 @@ static JA: Strings = Strings {
     ovs_bookmark_off_hint: "オフ（録画・バッファ中にハイライト位置へ MP4 チャプターマーカーを埋め込み）",
     tray_add_bookmark: "タイムラインにブックマーク追加",
     ov_title_bookmark: "ブックマーク追加",
-    ov_btn_discord_10mb: "10MB圧縮",
-    ov_btn_discord_20mb: "20MB圧縮",
     ov_discord_compressing: "Discord 用に自動圧縮中...",
     toast_discord_done: "Discord 用圧縮が完了し、クリップボードへコピーしました（Ctrl+V で貼付可）",
     toast_discord_failed: "Discord 圧縮に失敗しました",
@@ -733,9 +737,7 @@ static JA: Strings = Strings {
     prv_card_profiles: "アプリ別自動プロファイル",
     prv_profiles_hint: "前面アプリに応じて FPS・ビットレート・解像度・保持時間を自動切替します（3 秒安定後に適用・録画中は切替なし）。",
     prv_profiles_add: "+ プロファイル追加",
-    ov_btn_chapters: "チャプター",
     toast_chapters_copied: "YouTube 形式のチャプター一覧をクリップボードへコピーしました",
-    ov_btn_edl: "EDL",
     toast_edl_exported: "編集ソフト向け EDL チャプターファイルを保存しました",
     ov_title_profile_changed: "自動プロファイル切替",
 
@@ -832,7 +834,7 @@ static JA: Strings = Strings {
     ovs_out_dir_hint: "リプレイ・通常録画 MP4 ファイルの書き出し先",
     ovs_btn_browse: "参照...",
     ovs_toggle_org: "アプリ別にフォルダ自動分類",
-    ovs_org_hint_on: "例: VALORANT\\VALORANT_2026-12-15_02-35-18.mp4",
+    ovs_org_hint_on: "例: VALORANT\\Replay_2026-12-15_02-35-18.mp4",
     ovs_org_hint_off: "例: Replay_2026-12-15_02-35-18.mp4（保存先直下へ日時付きで保存）",
     ovs_proj_root_hint: "本アプリの配置・プロジェクトフォルダを開きます",
     ovs_btn_proj_root: "プロジェクトルートを開く",
@@ -1139,9 +1141,14 @@ static EN: Strings = Strings {
     ov_btn_refresh: "Refresh",
     ov_clips_empty: "No saved MP4 clips found yet. Press your save hotkey to capture a replay.",
     ov_btn_play: "Play",
+    ov_btn_clip_tools: "Tools",
+    ov_menu_trim_30s: "Trim Last 30s (Lossless)",
+    ov_menu_discord_10mb: "Compress to 10 MB (Discord)",
+    ov_menu_discord_20mb: "Compress to 20 MB (Discord)",
+    ov_menu_copy: "Copy Clip File (Ctrl+V)",
+    ov_menu_chapters: "Copy Chapters (YouTube)",
+    ov_menu_edl: "Export .edl Markers",
     ov_btn_reveal: "Folder",
-    ov_btn_copy: "Copy",
-    ov_btn_trim_30s: "Last 30s",
     ov_btn_delete: "Delete",
     ov_btn_delete_confirm: "Confirm",
     toast_clip_copied: "Copied clip file to clipboard (press Ctrl+V in Discord / Explorer)",
@@ -1166,8 +1173,6 @@ static EN: Strings = Strings {
     ovs_bookmark_off_hint: "Off (embed QuickTime/MP4 chapter markers at highlight moments during replay & live recording)",
     tray_add_bookmark: "Add Timeline Bookmark",
     ov_title_bookmark: "Bookmark Added",
-    ov_btn_discord_10mb: "10MB",
-    ov_btn_discord_20mb: "20MB",
     ov_discord_compressing: "Compressing for Discord...",
     toast_discord_done: "Discord clip ready & copied to clipboard (Ctrl+V to paste)",
     toast_discord_failed: "Discord compression failed",
@@ -1188,9 +1193,7 @@ static EN: Strings = Strings {
     prv_card_profiles: "Per-App Auto Profiles",
     prv_profiles_hint: "Automatically switch FPS, bitrate, resolution, or duration when a matching game is focused (3 s debounce; never interrupts live recording).",
     prv_profiles_add: "+ Add Profile",
-    ov_btn_chapters: "Chapters",
     toast_chapters_copied: "Copied YouTube chapter timestamps to clipboard",
-    ov_btn_edl: "EDL",
     toast_edl_exported: "Saved EDL chapter markers next to clip",
     ov_title_profile_changed: "Auto Profile Switched",
 
@@ -1287,7 +1290,7 @@ static EN: Strings = Strings {
     ovs_out_dir_hint: "Destination folder for saved MP4 clips",
     ovs_btn_browse: "Browse...",
     ovs_toggle_org: "Organize Into Per-App Subfolders",
-    ovs_org_hint_on: "Example: VALORANT\\VALORANT_2026-12-15_02-35-18.mp4",
+    ovs_org_hint_on: "Example: VALORANT\\Replay_2026-12-15_02-35-18.mp4",
     ovs_org_hint_off: "Example: Replay_2026-12-15_02-35-18.mp4 (directly in output folder)",
     ovs_proj_root_hint: "Open the installation / project root folder",
     ovs_btn_proj_root: "Open App Root",
@@ -1594,9 +1597,14 @@ static ZH_CN: Strings = Strings {
     ov_btn_refresh: "刷新",
     ov_clips_empty: "尚未发现已保存的 MP4 文件。按下快捷键保存回放后会显示在此处。",
     ov_btn_play: "播放",
+    ov_btn_clip_tools: "编辑/分享",
+    ov_menu_trim_30s: "截取末尾30秒（无损）",
+    ov_menu_discord_10mb: "Discord 10MB 压缩",
+    ov_menu_discord_20mb: "Discord 20MB 压缩",
+    ov_menu_copy: "复制剪辑文件 (Ctrl+V)",
+    ov_menu_chapters: "复制章节（YouTube格式）",
+    ov_menu_edl: "导出 .edl 标记文件",
     ov_btn_reveal: "文件夹",
-    ov_btn_copy: "复制",
-    ov_btn_trim_30s: "末30秒",
     ov_btn_delete: "删除",
     ov_btn_delete_confirm: "确认删除",
     toast_clip_copied: "已复制文件到剪贴板（可在 Discord / 资源管理器中按 Ctrl+V 粘贴）",
@@ -1621,8 +1629,6 @@ static ZH_CN: Strings = Strings {
     ovs_bookmark_off_hint: "关闭（在回放缓冲或实时录制中插入 MP4 章节标记）",
     tray_add_bookmark: "添加时间轴书签",
     ov_title_bookmark: "已添加书签",
-    ov_btn_discord_10mb: "10MB压缩",
-    ov_btn_discord_20mb: "20MB压缩",
     ov_discord_compressing: "正在为 Discord 自动压缩...",
     toast_discord_done: "Discord 压缩完成并已复制到剪贴板（可直接 Ctrl+V 粘贴）",
     toast_discord_failed: "Discord 压缩失败",
@@ -1643,9 +1649,7 @@ static ZH_CN: Strings = Strings {
     prv_card_profiles: "按应用自动配置文件",
     prv_profiles_hint: "前台切换到指定游戏时自动调整帧率、码率、分辨率或缓冲时长（3 秒防抖，录制中不打断）。",
     prv_profiles_add: "+ 添加配置",
-    ov_btn_chapters: "章节",
     toast_chapters_copied: "已将 YouTube 格式章节时间戳复制到剪贴板",
-    ov_btn_edl: "EDL",
     toast_edl_exported: "已在视频同目录保存 EDL 章节标记文件",
     ov_title_profile_changed: "已自动切换配置",
 
@@ -1742,7 +1746,7 @@ static ZH_CN: Strings = Strings {
     ovs_out_dir_hint: "回放和常规录制 MP4 文件的输出位置",
     ovs_btn_browse: "浏览...",
     ovs_toggle_org: "按应用自动创建子文件夹",
-    ovs_org_hint_on: "示例: VALORANT\\VALORANT_2026-12-15_02-35-18.mp4",
+    ovs_org_hint_on: "示例: VALORANT\\Replay_2026-12-15_02-35-18.mp4",
     ovs_org_hint_off: "示例: Replay_2026-12-15_02-35-18.mp4（直接保存在输出目录）",
     ovs_proj_root_hint: "打开程序所在根目录",
     ovs_btn_proj_root: "打开程序目录",
@@ -2049,9 +2053,14 @@ static KO: Strings = Strings {
     ov_btn_refresh: "새로 고침",
     ov_clips_empty: "아직 저장된 MP4 클립이 없습니다. 단축키로 리플레이를 저장하면 여기에 표시됩니다.",
     ov_btn_play: "재생",
+    ov_btn_clip_tools: "편집/공유",
+    ov_menu_trim_30s: "최근 30초 무손실 자르기",
+    ov_menu_discord_10mb: "Discord 10MB 압축",
+    ov_menu_discord_20mb: "Discord 20MB 압축",
+    ov_menu_copy: "클립 파일 복사 (Ctrl+V)",
+    ov_menu_chapters: "챕터 복사 (YouTube용)",
+    ov_menu_edl: "EDL 마커 내보내기",
     ov_btn_reveal: "폴더",
-    ov_btn_copy: "복사",
-    ov_btn_trim_30s: "최근30초",
     ov_btn_delete: "삭제",
     ov_btn_delete_confirm: "삭제 확인",
     toast_clip_copied: "클립 파일을 클립보드에 복사했습니다 (Discord 등에서 Ctrl+V로 붙여넣기 가능)",
@@ -2076,8 +2085,6 @@ static KO: Strings = Strings {
     ovs_bookmark_off_hint: "꺼짐 (리플레이·녹화 중 하이라이트 지점에 MP4 챕터 마커 삽입)",
     tray_add_bookmark: "타임라인 북마크 추가",
     ov_title_bookmark: "북마크 추가됨",
-    ov_btn_discord_10mb: "10MB압축",
-    ov_btn_discord_20mb: "20MB압축",
     ov_discord_compressing: "Discord용 자동 압축 중...",
     toast_discord_done: "Discord 압축 완료 및 클립보드 복사됨 (Ctrl+V 붙여넣기 가능)",
     toast_discord_failed: "Discord 압축 실패",
@@ -2098,9 +2105,7 @@ static KO: Strings = Strings {
     prv_card_profiles: "앱별 자동 프로필",
     prv_profiles_hint: "전면 실행 게임에 따라 FPS·비트레이트·해상도·길이를 자동 전환합니다 (3초 안정화, 녹화 중 중단 없음).",
     prv_profiles_add: "+ 프로필 추가",
-    ov_btn_chapters: "챕터",
     toast_chapters_copied: "YouTube 형식 챕터 타임스탬프를 클립보드에 복사했습니다",
-    ov_btn_edl: "EDL",
     toast_edl_exported: "클립 폴더에 EDL 챕터 마커 파일을 저장했습니다",
     ov_title_profile_changed: "자동 프로필 전환",
 
@@ -2197,7 +2202,7 @@ static KO: Strings = Strings {
     ovs_out_dir_hint: "리플레이 및 일반 녹화 MP4 저장 위치",
     ovs_btn_browse: "찾아보기...",
     ovs_toggle_org: "앱별 하위 폴더 자동 분류",
-    ovs_org_hint_on: "예: VALORANT\\VALORANT_2026-12-15_02-35-18.mp4",
+    ovs_org_hint_on: "예: VALORANT\\Replay_2026-12-15_02-35-18.mp4",
     ovs_org_hint_off: "예: Replay_2026-12-15_02-35-18.mp4 (출력 폴더에 직접 저장)",
     ovs_proj_root_hint: "앱 실행 파일이 있는 루트 폴더를 엽니다",
     ovs_btn_proj_root: "앱 폴더 열기",
@@ -2610,22 +2615,24 @@ mod tests {
             assert!(!s.tray_exit.is_empty());
             assert!(!s.dgn_card_compat.is_empty());
             assert!(!s.region_hint_drag.is_empty());
-            assert!(!s.ov_btn_copy.is_empty());
-            assert!(!s.ov_btn_trim_30s.is_empty());
+            assert!(!s.ov_btn_clip_tools.is_empty());
+            assert!(!s.ov_menu_trim_30s.is_empty());
+            assert!(!s.ov_menu_discord_10mb.is_empty());
+            assert!(!s.ov_menu_discord_20mb.is_empty());
+            assert!(!s.ov_menu_copy.is_empty());
+            assert!(!s.ov_menu_chapters.is_empty());
+            assert!(!s.ov_menu_edl.is_empty());
             assert!(!s.ov_btn_delete.is_empty());
             assert!(!s.toast_clip_deleted.is_empty());
             assert!(!s.dgn_btn_repair_mp4.is_empty());
             assert!(!s.aud_mic_dsp_toggle.is_empty());
             assert!(!s.prv_toggle_privacy_pause.is_empty());
             assert!(!s.ovs_bookmark_toggle.is_empty());
-            assert!(!s.ov_btn_discord_10mb.is_empty());
             assert!(!s.aud_pl_label.is_empty());
             assert!(!s.aud_mic_rnnoise_toggle.is_empty());
             assert!(!s.enc_track_three.is_empty());
             assert!(!s.ovs_gamepad_toggle.is_empty());
             assert!(!s.prv_card_profiles.is_empty());
-            assert!(!s.ov_btn_chapters.is_empty());
-            assert!(!s.ov_btn_edl.is_empty());
             assert!(!s.toast_edl_exported.is_empty());
             assert!(!s.ov_title_profile_changed.is_empty());
             assert!(!s.snd_preset_velvet_double.is_empty());

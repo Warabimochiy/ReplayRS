@@ -184,7 +184,7 @@ fn build_search_index(lang: ResolvedLang) -> Vec<SearchEntry> {
             card_key: "overview_clips",
             title: tr.ov_card_clips,
             desc: tr.ov_subtitle,
-            keywords: "clip recent mp4 play クリップ 再生 動画 履歴 片段 播放 클립 재생",
+            keywords: "clip recent mp4 play discord compress trim edl chapter copy delete クリップ 再生 動画 履歴 圧縮 トリミング チャプター コピー 削除 片段 播放 压缩 剪辑 클립 재생 압축 자르기",
         },
         SearchEntry {
             page: NavPage::Overview,
@@ -473,6 +473,9 @@ struct SettingsApp {
     applied_exclude_affinity: Option<bool>,
     cli_allow_capture: bool,
     custom_sound_exists_cache: std::collections::HashMap<String, (bool, Instant)>,
+    ime_composing: bool,
+    ime_active_this_frame: bool,
+    text_edit_focused: bool,
 }
 
 impl SettingsApp {
@@ -577,6 +580,9 @@ impl SettingsApp {
             applied_exclude_affinity: None,
             cli_allow_capture,
             custom_sound_exists_cache: std::collections::HashMap::new(),
+            ime_composing: false,
+            ime_active_this_frame: false,
+            text_edit_focused: false,
         };
         app.trigger_recent_clips_scan();
         if app.cfg.auto_check_updates {
@@ -913,7 +919,17 @@ impl Drop for SettingsApp {
 }
 
 impl eframe::App for SettingsApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.ime_active_this_frame = filter_ime_raw_events(
+            &mut raw_input.events,
+            &mut self.ime_composing,
+            self.text_edit_focused,
+            self.capture_target != HotkeyCaptureTarget::None,
+        );
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.text_edit_focused = false;
         self.ensure_native_chrome();
 
         // Reload dynamic CJK fonts if language changed externally (e.g., config import)
@@ -931,12 +947,18 @@ impl eframe::App for SettingsApp {
         self.last_frame_time = now;
 
         if self.capture_target == HotkeyCaptureTarget::None {
+            let allow_escape_clear = !self.ime_active_this_frame
+                && !self.ime_composing
+                && !ctx.memory(|m| m.any_popup_open());
             ctx.input(|i| {
                 if i.modifiers.ctrl && (i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::F))
                 {
                     self.focus_search_next = true;
                 }
-                if i.key_pressed(egui::Key::Escape) && !self.search_query.is_empty() {
+                if allow_escape_clear
+                    && i.key_pressed(egui::Key::Escape)
+                    && !self.search_query.is_empty()
+                {
                     self.search_query.clear();
                 }
             });
@@ -1389,6 +1411,8 @@ impl SettingsApp {
                         egui::TextEdit::singleline(&mut self.search_query)
                             .id(search_id)
                             .frame(false)
+                            .lock_focus(true)
+                            .return_key(None)
                             .desired_width(te_w)
                             .hint_text(
                                 egui::RichText::new(tr.search_placeholder)
@@ -1398,7 +1422,10 @@ impl SettingsApp {
                     );
                     if self.focus_search_next {
                         resp.request_focus();
+                        self.text_edit_focused = true;
                         self.focus_search_next = false;
+                    } else if resp.has_focus() {
+                        self.text_edit_focused = true;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2358,9 +2385,11 @@ impl SettingsApp {
                                     None,
                                 );
                                 ui.add_space(4.0);
+                                let display_name =
+                                    format_clip_display_name(&clip.app_name, &clip.file_name);
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(&clip.file_name)
+                                        egui::RichText::new(&display_name)
                                             .size(12.2)
                                             .color(TEXT_PRIMARY),
                                     )
@@ -2414,34 +2443,72 @@ impl SettingsApp {
                             .fill(ACCENT_BLUE_SOFT)
                             .stroke(Stroke::new(1.0_f32, ACCENT_BLUE_STROKE))
                             .rounding(Rounding::same(6.0))
-                            .min_size(Vec2::new(50.0, 24.0));
+                            .min_size(Vec2::new(50.0, 25.0));
                             if ui.add(play_btn).clicked() {
                                 tray::open_path(&clip.path.to_string_lossy());
                             }
-                            if subtle_chip_button(ui, tr.ov_btn_trim_30s).clicked() {
-                                clip_to_trim = Some(clip.path.clone());
+
+                            let menu_id = ui.make_persistent_id(("clip_tools_menu", &clip.path));
+                            let menu_open = ui.memory(|m| m.is_popup_open(menu_id));
+                            let tools_resp =
+                                dropdown_chip_button(ui, tr.ov_btn_clip_tools, menu_open);
+                            if tools_resp.clicked() {
+                                ui.memory_mut(|m| m.toggle_popup(menu_id));
                             }
-                            if !discord_busy {
-                                if subtle_chip_button(ui, tr.ov_btn_discord_10mb).clicked() {
-                                    clip_to_discord =
-                                        Some((clip.path.clone(), clip.file_name.clone(), 10));
-                                }
-                                if subtle_chip_button(ui, tr.ov_btn_discord_20mb).clicked() {
-                                    clip_to_discord =
-                                        Some((clip.path.clone(), clip.file_name.clone(), 20));
-                                }
-                            }
-                            if clip.has_chapters {
-                                if subtle_chip_button(ui, tr.ov_btn_chapters).clicked() {
-                                    clip_to_chapters = Some(clip.path.clone());
-                                }
-                                if subtle_chip_button(ui, tr.ov_btn_edl).clicked() {
-                                    clip_to_edl = Some(clip.path.clone());
-                                }
-                            }
-                            if subtle_chip_button(ui, tr.ov_btn_copy).clicked() {
-                                clip_to_copy = Some(clip.path.clone());
-                            }
+                            let est_h = if clip.has_chapters { 210.0 } else { 145.0 };
+                            let placement =
+                                if tools_resp.rect.bottom() + est_h > ui.ctx().screen_rect().bottom()
+                                {
+                                    egui::AboveOrBelow::Above
+                                } else {
+                                    egui::AboveOrBelow::Below
+                                };
+                            egui::popup::popup_above_or_below_widget(
+                                ui,
+                                menu_id,
+                                &tools_resp,
+                                placement,
+                                egui::popup::PopupCloseBehavior::CloseOnClick,
+                                |ui| {
+                                    ui.set_min_width(214.0);
+                                    ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                                    if clip_menu_item(ui, tr.ov_menu_trim_30s, true).clicked() {
+                                        clip_to_trim = Some(clip.path.clone());
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                    if clip_menu_item(ui, tr.ov_menu_discord_10mb, !discord_busy)
+                                        .clicked()
+                                    {
+                                        clip_to_discord =
+                                            Some((clip.path.clone(), clip.file_name.clone(), 10));
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                    if clip_menu_item(ui, tr.ov_menu_discord_20mb, !discord_busy)
+                                        .clicked()
+                                    {
+                                        clip_to_discord =
+                                            Some((clip.path.clone(), clip.file_name.clone(), 20));
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                    hairline_divider(ui, 3.0);
+                                    if clip_menu_item(ui, tr.ov_menu_copy, true).clicked() {
+                                        clip_to_copy = Some(clip.path.clone());
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                    if clip.has_chapters {
+                                        hairline_divider(ui, 3.0);
+                                        if clip_menu_item(ui, tr.ov_menu_chapters, true).clicked() {
+                                            clip_to_chapters = Some(clip.path.clone());
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                        if clip_menu_item(ui, tr.ov_menu_edl, true).clicked() {
+                                            clip_to_edl = Some(clip.path.clone());
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    }
+                                },
+                            );
+
                             if subtle_chip_button(ui, tr.ov_btn_reveal).clicked() {
                                 tray::reveal_in_explorer(&clip.path.to_string_lossy());
                             }
@@ -2453,7 +2520,7 @@ impl SettingsApp {
                             .fill(ACCENT_RED_SOFT)
                             .stroke(Stroke::new(1.0_f32, ACCENT_RED.gamma_multiply(0.45)))
                             .rounding(Rounding::same(6.0))
-                            .min_size(Vec2::new(46.0, 24.0));
+                            .min_size(Vec2::new(46.0, 25.0));
                             if ui.add(del_btn).clicked() {
                                 next_pending_delete = Some(Some(clip.path.clone()));
                             }
@@ -3177,10 +3244,14 @@ impl SettingsApp {
                     setting_row(ui, tr.aud_pl_target_label, "Discord / Spotify / Game.exe", |ui| {
                         ui.horizontal_wrapped(|ui| {
                             let te_w = ui.available_width().clamp(130.0, 180.0);
-                            ui.add(
+                            let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.cfg.process_loopback_target_exe)
+                                    .lock_focus(true)
                                     .desired_width(te_w),
                             );
+                            if resp.has_focus() {
+                                self.text_edit_focused = true;
+                            }
                             if subtle_chip_button(ui, "Discord").clicked() {
                                 self.cfg.process_loopback_target_exe = "Discord".to_string();
                             }
@@ -3469,11 +3540,15 @@ impl SettingsApp {
                         }
                     }
                     let te_w = ui.available_width().clamp(110.0, 290.0);
-                    ui.add(
+                    let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.cfg.output_dir)
+                            .lock_focus(true)
                             .desired_width(te_w)
                             .margin(Margin::symmetric(8.0, 5.0)),
                     );
+                    if resp.has_focus() {
+                        self.text_edit_focused = true;
+                    }
                 });
             });
 
@@ -3831,10 +3906,14 @@ impl SettingsApp {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 6.0;
                                             let name_w = (row_w * 0.34).clamp(108.0, 176.0);
-                                            ui.add(
+                                            let resp = ui.add(
                                                 egui::TextEdit::singleline(&mut entry.name)
+                                                    .lock_focus(true)
                                                     .desired_width(name_w),
                                             );
+                                            if resp.has_focus() {
+                                                self.text_edit_focused = true;
+                                            }
                                             let mid_w = (row_w - name_w - 92.0).max(56.0);
                                             ui.allocate_ui_with_layout(
                                                 Vec2::new(mid_w, 22.0),
@@ -4445,10 +4524,14 @@ impl SettingsApp {
                 ui.add_space(6.0);
                 setting_row(ui, tr.prv_privacy_apps_label, "", |ui| {
                     let te_w = ui.available_width().clamp(160.0, 340.0);
-                    ui.add(
+                    let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.cfg.privacy_auto_pause_apps)
+                            .lock_focus(true)
                             .desired_width(te_w),
                     );
+                    if resp.has_focus() {
+                        self.text_edit_focused = true;
+                    }
                 });
             }
         });
@@ -4508,11 +4591,15 @@ impl SettingsApp {
                                         .color(TEXT_SECONDARY),
                                 );
                                 let exe_w = (ui.available_width() - 56.0).clamp(130.0, 260.0);
-                                ui.add(
+                                let resp = ui.add(
                                     egui::TextEdit::singleline(&mut prof.process_exe)
+                                        .lock_focus(true)
                                         .hint_text("Game.exe")
                                         .desired_width(exe_w),
                                 );
+                                if resp.has_focus() {
+                                    self.text_edit_focused = true;
+                                }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -5383,6 +5470,198 @@ fn subtle_chip_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         .rounding(Rounding::same(7.0))
         .min_size(Vec2::new(0.0, 25.0));
     ui.add(btn)
+}
+
+fn dropdown_chip_button(ui: &mut egui::Ui, label: &str, is_open: bool) -> egui::Response {
+    let font_id = FontId::new(11.5, FontFamily::Proportional);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, TEXT_PRIMARY);
+    let desired = Vec2::new((galley.size().x + 34.0).max(76.0), 25.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let (fill, stroke, text_col) = if is_open {
+        (ACCENT_BLUE_SOFT, ACCENT_BLUE_STROKE, ACCENT_BLUE)
+    } else if resp.hovered() {
+        (BG_CONTROL_HOVER, BORDER_STRONG, TEXT_PRIMARY)
+    } else {
+        (BG_CONTROL, BORDER_HAIRLINE, TEXT_PRIMARY)
+    };
+    ui.painter()
+        .rect(rect, Rounding::same(7.0), fill, Stroke::new(1.0_f32, stroke));
+    let text_pos = Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(text_pos, galley, text_col);
+    let cx = rect.right() - 12.0;
+    let cy = rect.center().y;
+    let chev_pts = if is_open {
+        [
+            Pos2::new(cx - 3.6, cy + 1.6),
+            Pos2::new(cx, cy - 2.0),
+            Pos2::new(cx + 3.6, cy + 1.6),
+        ]
+    } else {
+        [
+            Pos2::new(cx - 3.6, cy - 1.6),
+            Pos2::new(cx, cy + 2.0),
+            Pos2::new(cx + 3.6, cy - 1.6),
+        ]
+    };
+    let chev_stroke = Stroke::new(1.3_f32, text_col);
+    ui.painter().line_segment([chev_pts[0], chev_pts[1]], chev_stroke);
+    ui.painter().line_segment([chev_pts[1], chev_pts[2]], chev_stroke);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn clip_menu_item(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let desired = Vec2::new(ui.available_width().max(210.0), 26.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    if enabled && resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, Rounding::same(5.0), BG_CONTROL_HOVER);
+    }
+    let text_col = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
+    let font_id = FontId::new(11.8, FontFamily::Proportional);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font_id, text_col);
+    let text_pos = Pos2::new(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(text_pos, galley, text_col);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+fn filter_ime_raw_events(
+    events: &mut Vec<egui::Event>,
+    ime_composing: &mut bool,
+    text_edit_focused: bool,
+    capturing_hotkey: bool,
+) -> bool {
+    if capturing_hotkey {
+        *ime_composing = false;
+        return false;
+    }
+
+    let mut saw_ime_event = false;
+    let mut next_composing = *ime_composing;
+    let mut saw_plain_text = false;
+    let mut window_lost_focus = false;
+
+    for ev in events.iter() {
+        match ev {
+            egui::Event::Ime(egui::ImeEvent::Enabled) => {
+                saw_ime_event = true;
+                next_composing = true;
+            }
+            egui::Event::Ime(egui::ImeEvent::Preedit(s)) => {
+                saw_ime_event = true;
+                next_composing = !s.is_empty();
+            }
+            egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled) => {
+                saw_ime_event = true;
+                next_composing = false;
+            }
+            egui::Event::Text(s) if !s.is_empty() => {
+                saw_plain_text = true;
+            }
+            egui::Event::WindowFocused(false) => {
+                window_lost_focus = true;
+                next_composing = false;
+            }
+            _ => {}
+        }
+    }
+
+    if !text_edit_focused || window_lost_focus || (saw_plain_text && !saw_ime_event) {
+        *ime_composing = false;
+    }
+
+    let was_composing = *ime_composing;
+    let ime_active_this_frame = was_composing || saw_ime_event;
+
+    *ime_composing = if !text_edit_focused || window_lost_focus {
+        false
+    } else if saw_ime_event {
+        next_composing
+    } else {
+        was_composing
+    };
+
+    if !text_edit_focused && !ime_active_this_frame {
+        return false;
+    }
+
+    events.retain(|ev| match ev {
+        egui::Event::Key { key, modifiers, .. } => {
+            if modifiers.ctrl || modifiers.alt || modifiers.command || modifiers.mac_cmd {
+                true
+            } else if text_edit_focused && *key == egui::Key::Tab {
+                false
+            } else if ime_active_this_frame {
+                false
+            } else {
+                true
+            }
+        }
+        _ => true,
+    });
+
+    ime_active_this_frame
+}
+
+fn format_clip_display_name(app_name: &str, file_name: &str) -> String {
+    let trimmed = app_name.trim();
+    if trimmed.is_empty() {
+        return file_name.to_string();
+    }
+
+    let compact: String = trimmed.chars().filter(|c| *c != ' ').collect();
+    let candidates: [&str; 2] = [trimmed, compact.as_str()];
+
+    for prefix in candidates {
+        if prefix.is_empty() {
+            continue;
+        }
+        let mut p_chars = prefix.chars();
+        let mut f_chars = file_name.chars();
+        let mut matched_bytes = 0usize;
+        let mut matched_all = true;
+        loop {
+            match (p_chars.next(), f_chars.next()) {
+                (Some(pc), Some(fc)) => {
+                    if pc.eq_ignore_ascii_case(&fc) {
+                        matched_bytes += fc.len_utf8();
+                    } else {
+                        matched_all = false;
+                        break;
+                    }
+                }
+                (None, _) => break,
+                (Some(_), None) => {
+                    matched_all = false;
+                    break;
+                }
+            }
+        }
+        if !matched_all {
+            continue;
+        }
+        let rest = &file_name[matched_bytes..];
+        let Some(first_sep) = rest.chars().next() else {
+            continue;
+        };
+        if !matches!(first_sep, '_' | '-' | ' ' | '.') {
+            continue;
+        }
+        let stripped = rest.trim_start_matches(['_', '-', ' ']);
+        let stem = match stripped.rfind('.') {
+            Some(dot) => &stripped[..dot],
+            None => stripped,
+        };
+        if !stem.is_empty() {
+            return stripped.to_string();
+        }
+    }
+
+    file_name.to_string()
 }
 
 fn pill_button(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
@@ -7184,6 +7463,9 @@ mod tests {
             applied_exclude_affinity: None,
             cli_allow_capture: true,
             custom_sound_exists_cache: std::collections::HashMap::new(),
+            ime_composing: false,
+            ime_active_this_frame: false,
+            text_edit_focused: false,
         };
         app.cfg.system_audio_device_id = "dev1".to_string();
         app.cfg.mic_audio_device_id = "mic1".to_string();
@@ -7439,6 +7721,9 @@ mod tests {
             applied_exclude_affinity: None,
             cli_allow_capture: true,
             custom_sound_exists_cache: std::collections::HashMap::new(),
+            ime_composing: false,
+            ime_active_this_frame: false,
+            text_edit_focused: false,
         };
 
         const WIN_W: f32 = 860.0;
@@ -7522,5 +7807,316 @@ mod tests {
             "Adversarial 860px overflows:\n{}",
             failures.join("\n")
         );
+
+        // Verify clip tools dropdown popup opens cleanly within 860px across all 4 locales
+        let menu_id = egui::Id::new(("clip_tools_menu", &app.recent_clips[0].path));
+        for (lang_enum, resolved) in [
+            (Language::Ja, ResolvedLang::Ja),
+            (Language::En, ResolvedLang::En),
+            (Language::ZhCn, ResolvedLang::ZhCn),
+            (Language::Ko, ResolvedLang::Ko),
+        ] {
+            app.cfg.language = lang_enum;
+            app.loaded_font_lang = resolved;
+            app.search_query.clear();
+            install_fonts_for_lang(&ctx, resolved);
+            ctx.memory_mut(|m| m.open_popup(menu_id));
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(WIN_W, WIN_H)));
+            let mut content_max_x = 0.0f32;
+            let _ = ctx.run(raw, |ctx| {
+                egui::SidePanel::left("test_sb_pop")
+                    .exact_width(240.0)
+                    .resizable(false)
+                    .frame(egui::Frame::none().inner_margin(Margin::symmetric(14.0, 14.0)))
+                    .show(ctx, |ui| app.draw_sidebar(ui));
+                egui::TopBottomPanel::bottom("test_ft_pop")
+                    .exact_height(56.0)
+                    .frame(egui::Frame::none().inner_margin(Margin::symmetric(22.0, 10.0)))
+                    .show(ctx, |ui| app.draw_footer(ui));
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none().inner_margin(Margin::symmetric(26.0, 20.0)))
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                content_max_x = ui.scope(|ui| app.draw_overview_bento(ui)).response.rect.right();
+                            });
+                    });
+            });
+            assert!(
+                content_max_x <= WIN_W - 25.0,
+                "{:?} / overview+popup overflowed: {:.1}",
+                resolved,
+                content_max_x
+            );
+            ctx.memory_mut(|m| m.close_popup());
+        }
+    }
+
+    #[test]
+    fn clip_display_name_strips_redundant_folder_prefix_safely() {
+        assert_eq!(
+            format_clip_display_name("VALORANT", "VALORANT_2026-12-26_22-28-14.mp4"),
+            "2026-12-26_22-28-14.mp4"
+        );
+        assert_eq!(
+            format_clip_display_name("valorant", "VALORANT-2026-12-26.mp4"),
+            "2026-12-26.mp4"
+        );
+        assert_eq!(
+            format_clip_display_name("unknown", "unknown_replay_2026.12.27-21.45.mp4"),
+            "replay_2026.12.27-21.45.mp4"
+        );
+        assert_eq!(
+            format_clip_display_name("Street Fighter 6", "StreetFighter6_2026-12-27_04-22-18.mp4"),
+            "2026-12-27_04-22-18.mp4"
+        );
+        assert_eq!(
+            format_clip_display_name("VALORANT", "Replay_2026-12-28_06-45-00.mp4"),
+            "Replay_2026-12-28_06-45-00.mp4"
+        );
+        assert_eq!(
+            format_clip_display_name("VALORANT", "VALORANT.mp4"),
+            "VALORANT.mp4"
+        );
+        assert_eq!(
+            format_clip_display_name("VALORANT", "VALORANT_.mp4"),
+            "VALORANT_.mp4"
+        );
+        assert_eq!(
+            format_clip_display_name("ストリートファイター6", "ストリートファイター6_2026-12-28_01-02-03.mp4"),
+            "2026-12-28_01-02-03.mp4"
+        );
+        assert_eq!(
+            format_clip_display_name("원신", "원신-클립.mp4"),
+            "클립.mp4"
+        );
+        assert_eq!(
+            format_clip_display_name("原神", "原神 精彩时刻.mp4"),
+            "精彩时刻.mp4"
+        );
+        assert_eq!(
+            format_clip_display_name("", "Replay_2026-12-28.mp4"),
+            "Replay_2026-12-28.mp4"
+        );
+    }
+
+    #[test]
+    fn ime_raw_event_filter_and_search_bar_tab_conversion_preserve_focus() {
+        let key_ev = |key: egui::Key, modifiers: egui::Modifiers| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        // 1. Hotkey capture bypasses IME filtering completely
+        let mut composing = true;
+        let mut evs = vec![key_ev(egui::Key::Tab, egui::Modifiers::NONE)];
+        assert!(!filter_ime_raw_events(&mut evs, &mut composing, true, true));
+        assert!(!composing);
+        assert_eq!(evs.len(), 1);
+
+        // 2. Tab passes through when no TextEdit is focused
+        let mut evs = vec![key_ev(egui::Key::Tab, egui::Modifiers::NONE)];
+        assert!(!filter_ime_raw_events(&mut evs, &mut composing, false, false));
+        assert_eq!(evs.len(), 1);
+
+        // 3. Post-commit / Frame-1 Tab while TextEdit is focused is stripped; Ctrl+K passes
+        let mut evs = vec![
+            key_ev(egui::Key::Tab, egui::Modifiers::NONE),
+            key_ev(egui::Key::K, egui::Modifiers::CTRL),
+        ];
+        assert!(!filter_ime_raw_events(&mut evs, &mut composing, true, false));
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(
+            evs[0],
+            egui::Event::Key {
+                key: egui::Key::K,
+                ..
+            }
+        ));
+
+        // 4. Safety valve resets stuck ime_composing on plain Event::Text or WindowFocused(false)
+        composing = true;
+        let mut evs = vec![egui::Event::Text("a".to_string())];
+        assert!(!filter_ime_raw_events(&mut evs, &mut composing, true, false));
+        assert!(!composing);
+
+        composing = true;
+        let mut evs = vec![egui::Event::WindowFocused(false)];
+        assert!(!filter_ime_raw_events(&mut evs, &mut composing, true, false));
+        assert!(!composing);
+
+        // 5. Full headless egui multi-frame IME simulation on Search Bar
+        let ctx = egui::Context::default();
+        configure_apple_theme(&ctx);
+        install_fonts_for_lang(&ctx, ResolvedLang::Ja);
+        let brand_icon = ctx.load_texture(
+            "test_ime_brand",
+            egui::ColorImage::new([8, 8], Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        let cfg = AppConfig::default();
+        let mut app = SettingsApp {
+            cfg: cfg.clone(),
+            saved_cfg: cfg.clone(),
+            loaded_font_lang: ResolvedLang::Ja,
+            config_mtime: None,
+            page: NavPage::Overview,
+            search_query: String::new(),
+            focus_search_next: true,
+            highlight_card: None,
+            scroll_to_highlight: false,
+            monitors: vec![],
+            windows: vec![],
+            render_devices: vec![],
+            capture_devices: vec![],
+            is_portable: false,
+            compat: None,
+            brand_icon,
+            total_system_ram_mb: 32768.0,
+            telemetry: None,
+            live: TelemetrySnapshot::default(),
+            daemon_running: true,
+            last_poll: Instant::now(),
+            last_frame_time: Instant::now(),
+            meter_sys_l: MeterSmoothed::default(),
+            meter_sys_r: MeterSmoothed::default(),
+            meter_mic_l: MeterSmoothed::default(),
+            meter_mic_r: MeterSmoothed::default(),
+            recent_clips: vec![],
+            clips_rx: None,
+            pending_delete_clip: None,
+            last_seen_saved: String::new(),
+            diag_logs: vec![],
+            last_log_refresh: Instant::now(),
+            toast_msg: None,
+            confirm_reset: false,
+            capture_target: HotkeyCaptureTarget::None,
+            capture_armed_at: Instant::now(),
+            capture_latches_flushed: false,
+            hk_conflict: compute_hotkey_conflicts_with_probe(
+                &cfg,
+                &cfg,
+                &TelemetrySnapshot::default(),
+                true,
+                ResolvedLang::Ja,
+                |_| false,
+            ),
+            region_rx: None,
+            discord_job: None,
+            update_check_rx: None,
+            update_dl_rx: None,
+            update_checking: false,
+            update_info: None,
+            update_error: None,
+            update_dl_progress: None,
+            update_dl_verifying: false,
+            update_dl_done_msg: None,
+            native_hwnd: None,
+            applied_exclude_affinity: None,
+            cli_allow_capture: true,
+            custom_sound_exists_cache: std::collections::HashMap::new(),
+            ime_composing: false,
+            ime_active_this_frame: false,
+            text_edit_focused: false,
+        };
+
+        let mut search_id = egui::Id::NULL;
+        let run_step = |app: &mut SettingsApp, mut events: Vec<egui::Event>, search_id: &mut egui::Id| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(990.0, 690.0)));
+            raw.events = std::mem::take(&mut events);
+            app.ime_active_this_frame = filter_ime_raw_events(
+                &mut raw.events,
+                &mut app.ime_composing,
+                app.text_edit_focused,
+                false,
+            );
+            let _ = ctx.run(raw, |ctx| {
+                app.text_edit_focused = false;
+                let allow_esc = !app.ime_active_this_frame
+                    && !app.ime_composing
+                    && !ctx.memory(|m| m.any_popup_open());
+                ctx.input(|i| {
+                    if allow_esc && i.key_pressed(egui::Key::Escape) && !app.search_query.is_empty()
+                    {
+                        app.search_query.clear();
+                    }
+                });
+                egui::SidePanel::left("test_ime_sb")
+                    .exact_width(240.0)
+                    .resizable(false)
+                    .frame(egui::Frame::none().inner_margin(Margin::symmetric(14.0, 14.0)))
+                    .show(ctx, |ui| {
+                        *search_id = ui.make_persistent_id("sidebar_search_input");
+                        app.draw_sidebar(ui);
+                    });
+            });
+        };
+
+        // Frame 1: request focus
+        run_step(&mut app, vec![], &mut search_id);
+        assert!(ctx.memory(|m| m.has_focus(search_id)));
+        assert!(app.text_edit_focused);
+
+        // Frame 2: IME start + preedit "おん"
+        run_step(
+            &mut app,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Enabled),
+                egui::Event::Ime(egui::ImeEvent::Preedit("おん".to_string())),
+            ],
+            &mut search_id,
+        );
+        assert_eq!(app.search_query, "おん");
+        assert!(app.ime_composing);
+
+        // Frame 3: Tab candidate conversion -> "音声" (Tab MUST NOT steal focus!)
+        run_step(
+            &mut app,
+            vec![
+                key_ev(egui::Key::Tab, egui::Modifiers::NONE),
+                egui::Event::Ime(egui::ImeEvent::Preedit("音声".to_string())),
+            ],
+            &mut search_id,
+        );
+        assert_eq!(app.search_query, "音声");
+        assert!(ctx.memory(|m| m.has_focus(search_id)));
+        assert!(app.ime_composing);
+
+        // Frame 4: Escape during IME composition MUST NOT clear search or lose focus
+        run_step(
+            &mut app,
+            vec![key_ev(egui::Key::Escape, egui::Modifiers::NONE)],
+            &mut search_id,
+        );
+        assert_eq!(app.search_query, "音声");
+        assert!(ctx.memory(|m| m.has_focus(search_id)));
+
+        // Frame 5: Enter commit -> MUST preserve focus and committed text
+        run_step(
+            &mut app,
+            vec![
+                key_ev(egui::Key::Enter, egui::Modifiers::NONE),
+                egui::Event::Ime(egui::ImeEvent::Commit("音声".to_string())),
+                egui::Event::Ime(egui::ImeEvent::Disabled),
+            ],
+            &mut search_id,
+        );
+        assert_eq!(app.search_query, "音声");
+        assert!(ctx.memory(|m| m.has_focus(search_id)));
+        assert!(!app.ime_composing);
+
+        // Frame 6: Escape after IME commit clears search query normally
+        run_step(
+            &mut app,
+            vec![key_ev(egui::Key::Escape, egui::Modifiers::NONE)],
+            &mut search_id,
+        );
+        assert!(app.search_query.is_empty());
     }
 }

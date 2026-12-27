@@ -136,6 +136,23 @@ fn check_disk_space(dir: &Path, required_bytes: u64, lang: ResolvedLang) -> Resu
     Ok(())
 }
 
+fn resolve_output_dir_and_head(
+    output_dir: &str,
+    default_head: &str,
+    app_subfolder: Option<&str>,
+) -> (PathBuf, String) {
+    let head = if default_head.trim().is_empty() {
+        "Replay".to_string()
+    } else {
+        default_head.trim().to_string()
+    };
+    let target_dir = match app_subfolder {
+        Some(app) if !app.trim().is_empty() => Path::new(output_dir).join(app.trim()),
+        _ => PathBuf::from(output_dir),
+    };
+    (target_dir, head)
+}
+
 /// Zero-reencode passthrough remux of RAM ReplaySnapshot directly into an MP4 file,
 /// with optional Web/SNS FastStart (`moov`-before-`mdat`) optimization.
 pub fn save_snapshot_to_mp4(
@@ -150,10 +167,7 @@ pub fn save_snapshot_to_mp4(
         return Err("Replay buffer has no video frames yet".to_string());
     }
 
-    let (target_dir, file_head) = match app_subfolder {
-        Some(app) if !app.trim().is_empty() => (Path::new(output_dir).join(app), app.to_string()),
-        _ => (PathBuf::from(output_dir), prefix.to_string()),
-    };
+    let (target_dir, file_head) = resolve_output_dir_and_head(output_dir, prefix, app_subfolder);
 
     fs::create_dir_all(&target_dir).map_err(|e| format!("Failed to create output folder: {}", e))?;
 
@@ -539,12 +553,8 @@ pub fn run_live_mp4_recording(
     lang: ResolvedLang,
     rx: Receiver<LivePacket>,
 ) -> Result<(PathBuf, f64), String> {
-    let (target_dir, file_head) = match app_subfolder {
-        Some(app) if !app.trim().is_empty() => {
-            (Path::new(output_dir).join(app), format!("{}_REC", app))
-        }
-        _ => (PathBuf::from(output_dir), "Recording".to_string()),
-    };
+    let (target_dir, file_head) =
+        resolve_output_dir_and_head(output_dir, "Recording", app_subfolder);
 
     fs::create_dir_all(&target_dir).map_err(|e| format!("Failed to create output folder: {}", e))?;
     check_disk_space(&target_dir, 256 * 1024 * 1024, lang)?;
@@ -1304,5 +1314,25 @@ mod tests {
         assert!(verify_mp4_is_faststart(&mp4_eof).unwrap());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_output_dir_and_head_avoids_repeating_app_name() {
+        let (dir, head) = resolve_output_dir_and_head("F:\\Video", "Replay", Some("VALORANT"));
+        assert_eq!(dir, Path::new("F:\\Video").join("VALORANT"));
+        assert_eq!(head, "Replay");
+
+        let (dir_live, head_live) =
+            resolve_output_dir_and_head("F:\\Video", "Recording", Some(" VALORANT "));
+        assert_eq!(dir_live, Path::new("F:\\Video").join("VALORANT"));
+        assert_eq!(head_live, "Recording");
+
+        let (dir_flat, head_flat) = resolve_output_dir_and_head("F:\\Video", "MyClip", None);
+        assert_eq!(dir_flat, PathBuf::from("F:\\Video"));
+        assert_eq!(head_flat, "MyClip");
+
+        let (dir_empty, head_empty) = resolve_output_dir_and_head("F:\\Video", "   ", Some("   "));
+        assert_eq!(dir_empty, PathBuf::from("F:\\Video"));
+        assert_eq!(head_empty, "Replay");
     }
 }
