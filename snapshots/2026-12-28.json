@@ -1,0 +1,251 @@
+{
+  "timestamp_utc": "2026-12-28T05:48:31Z",
+  "stars": 2,
+  "forks": 1,
+  "watchers": 0,
+  "open_issues": 0,
+  "total_release_downloads": 98,
+  "releases": [
+    {
+      "tag_name": "v2.4.1",
+      "published_at": "2026-12-27T21:54:31Z",
+      "assets": [
+        {
+          "name": "ReplayRS-Setup.exe",
+          "download_count": 3,
+          "size": 6826882
+        },
+        {
+          "name": "ReplayRS-v2.4.1-win64-portable.zip",
+          "download_count": 1,
+          "size": 3400135
+        },
+        {
+          "name": "ReplayRS-v2.4.1-win86-portable.zip",
+          "download_count": 1,
+          "size": 3181022
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "download_count": 3,
+          "size": 287
+        }
+      ]
+    },
+    {
+      "tag_name": "v2.4.0",
+      "published_at": "2026-12-27T17:41:28Z",
+      "assets": [
+        {
+          "name": "ReplayRS-Setup.exe",
+          "download_count": 1,
+          "size": 6719100
+        },
+        {
+          "name": "ReplayRS-v2.4.0-win64-portable.zip",
+          "download_count": 1,
+          "size": 3320380
+        },
+        {
+          "name": "ReplayRS-v2.4.0-win86-portable.zip",
+          "download_count": 1,
+          "size": 3097371
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "download_count": 2,
+          "size": 287
+        }
+      ]
+    },
+    {
+      "tag_name": "v2.3.0",
+      "published_at": "2026-12-21T17:52:57Z",
+      "assets": [
+        {
+          "name": "ReplayRS-Setup.exe",
+          "download_count": 19,
+          "size": 6018600
+        },
+        {
+          "name": "ReplayRS-v2.3.0-win64-portable.zip",
+          "download_count": 6,
+          "size": 2683814
+        },
+        {
+          "name": "ReplayRS-v2.3.0-win86-portable.zip",
+          "download_count": 1,
+          "size": 2676878
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "download_count": 5,
+          "size": 287
+        }
+      ]
+    },
+    {
+      "tag_name": "v2.2.0",
+      "published_at": "2026-12-19T12:36:07Z",
+      "assets": [
+        {
+          "name": "ReplayRS-Setup.exe",
+          "download_count": 11,
+          "size": 5881840
+        },
+        {
+          "name": "ReplayRS-v2.2.0-win64-portable.zip",
+          "download_count": 5,
+          "size": 2588943
+        },
+        {
+          "name": "ReplayRS-v2.2.0-win86-portable.zip",
+          "download_count": 1,
+          "size": 2588611
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "download_count": 2,
+          "size": 287
+        }
+      ]
+    },
+    {
+      "tag_name": "v2.1.1",
+      "published_at": "2026-12-16T16:11:10Z",
+      "assets": [
+        {
+          "name": "ReplayRS-Setup.exe",
+          "download_count": 4,
+          "size": 5821500
+        },
+        {
+          "name": "ReplayRS-v2.1.1-win64-portable.zip",
+          "download_count": 2,
+          "size": 2547792
+        },
+        {
+          "name": "ReplayRS-v2.1.1-win86-portable.zip",
+          "download_count": 1,
+          "size": 2544339
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "download_count": 2,
+          "size": 287
+        }
+      ]
+    },
+    {
+      "tag_name": "v2.1.0",
+      "published_at": "2026-12-16T15:14:24Z",
+      "assets": [
+        {
+          "name": "ReplayRS-Setup.exe",
+          "download_count": 1,
+          "size": 5809650
+        },
+        {
+          "name": "ReplayRS-v2.1.0-win64-portable.zip",
+          "download_count": 1,
+          "size": 2536964
+        },
+        {
+          "name": "ReplayRS-v2.1.0-win86-portable.zip",
+          "download_count": 1,
+          "size": 2533374
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "download_count": 1,
+          "size": 287
+        }
+      ]
+    },
+    {
+      "tag_name": "v2.0.2",
+      "published_at": "2026-12-16T14:39:17Z",
+      "assets": [
+        {
+          "name": "ReplayRS-Setup.exe",
+          "download_count": 1,
+          "size": 5768909
+        },
+        {
+          "name": "ReplayRS-v2.0.2-win64-portable.zip",
+          "download_count": 1,
+          "size": 2506990
+        },
+        {
+          "name": "ReplayRS-v2.0.2-win86-portable.zip",
+          "download_count": 1,
+          "size": 2501418
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "download_count": 1,
+          "size": 287
+        }
+      ]
+    },
+    {
+      "tag_name": "v2.0.1",
+      "published_at": "2026-12-16T14:05:22Z",
+      "assets": [
+        {
+          "name": "ReplayRS-Setup.exe",
+          "download_count": 1,
+          "size": 5770067
+        },
+        {
+          "name": "ReplayRS-v2.0.1-win64-portable.zip",
+          "download_count": 1,
+          "size": 2507368
+        },
+        {
+          "name": "ReplayRS-v2.0.1-win86-portable.zip",
+          "download_count": 1,
+          "size": 2501772
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "download_count": 1,
+          "size": 287
+        }
+      ]
+    },
+    {
+      "tag_name": "v2.0.0",
+      "published_at": "2026-12-16T10:03:45Z",
+      "assets": [
+        {
+          "name": "ReplayRS-Setup.exe",
+          "download_count": 4,
+          "size": 5753861
+        },
+        {
+          "name": "ReplayRS-v2.0.0-win64-portable.zip",
+          "download_count": 3,
+          "size": 2495442
+        },
+        {
+          "name": "ReplayRS-v2.0.0-win86-portable.zip",
+          "download_count": 3,
+          "size": 2491093
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "download_count": 4,
+          "size": 290
+        }
+      ]
+    }
+  ],
+  "traffic_access": "requires_TRAFFIC_PAT",
+  "traffic": {
+    "views": null,
+    "clones": null,
+    "popular_referrers": null,
+    "popular_paths": null
+  }
+}
