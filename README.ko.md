@@ -14,7 +14,7 @@
 [![Dev](https://img.shields.io/badge/Dev-Human%20%2B%20AI-5E5CE6?style=flat)](#ai-활용-안내)
 [![License](https://img.shields.io/badge/License-MIT-A1A1AA?style=flat)](LICENSE)
 
-[English](README.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · **한국어**
+[日本語](README.md) · [English](README.en.md) · [简体中文](README.zh-CN.md) · **한국어**
 
 [벤치마크 상세 (EN)](docs/BENCHMARKS.md) · [아키텍처 (EN)](docs/ARCHITECTURE.md) · [변경 이력 (EN)](CHANGELOG.md)
 

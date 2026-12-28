@@ -4,147 +4,147 @@
 
 # ReplayRS
 
-**Ultra-Lightweight Zero-Copy GPU Hardware Instant Replay & Screen Recorder for Windows**
+**Windows 向け 超軽量・ゼロコピー GPU ハードウェア インスタントリプレイ＆画面録画ツール**
 
 [![CI](https://github.com/Warabimochiy/ReplayRS/actions/workflows/ci.yml/badge.svg)](https://github.com/Warabimochiy/ReplayRS/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0A84FF?style=flat)](https://www.microsoft.com/windows)
 [![Arch](https://img.shields.io/badge/Arch-x64%20%7C%20x86-26262C?style=flat)](docs/ARCHITECTURE.md)
 [![Rust](https://img.shields.io/badge/Rust-2021-DEA584?style=flat&logo=rust)](https://www.rust-lang.org/)
-[![UI](https://img.shields.io/badge/UI-JA%20%7C%20EN%20%7C%20ZH--CN%20%7C%20KO-30D158?style=flat)](#features-at-a-glance)
-[![Dev](https://img.shields.io/badge/Dev-Human%20%2B%20AI-5E5CE6?style=flat)](#ai-assisted-development)
+[![UI](https://img.shields.io/badge/UI-JA%20%7C%20EN%20%7C%20ZH--CN%20%7C%20KO-30D158?style=flat)](#主な機能まとめ)
+[![Dev](https://img.shields.io/badge/Dev-Human%20%2B%20AI-5E5CE6?style=flat)](#ai-の活用について)
 [![License](https://img.shields.io/badge/License-MIT-A1A1AA?style=flat)](LICENSE)
 
-[日本語](README.ja.md) · **English** · [简体中文](README.zh-CN.md) · [한국어](README.ko.md)
+**日本語** · [English](README.en.md) · [简体中文](README.zh-CN.md) · [한국어](README.ko.md)
 
-[Benchmarks](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Changelog](CHANGELOG.md)
+[ベンチマーク詳細 (EN)](docs/BENCHMARKS.md) · [アーキテクチャ (EN)](docs/ARCHITECTURE.md) · [更新履歴 (EN)](CHANGELOG.md)
 
 </div>
 
 ---
 
-## ~16× Lighter Than Conventional Instant Replay
+## 従来方式より約 16 倍軽量な常駐パフォーマンス
 
-**ReplayRS** is a native Windows instant replay and live screen recorder written in Rust, engineered for **near-zero background overhead**, **zero idle SSD writes**, and **anti-cheat-safe read-only capture**.
+**ReplayRS** は、ゲームやデスクトップの決定的瞬間を **常駐負荷ほぼゼロ・アイドル時 SSD 書き込み完全ゼロ・アンチチート安全** で保存できる、Rust 製ネイティブ Windows インスタントリプレイ＆手動録画ツールです。
 
-Frames travel from capture through NV12 conversion and hardware encoding entirely inside GPU memory (VRAM), storing only encoded bitstreams in a chunked slab (`Arc<SlabChunk>`) RAM ring buffer. Because the settings UI runs in an isolated child process, the background daemon runs at **0.214% total CPU** when the UI is closed—**~16× lighter** than AMD Adrenalin's conventional `AMDRSServ` background replay service on the same PC.
+キャプチャ〜NV12 変換〜HW エンコードを GPU メモリ（VRAM）上でゼロコピー完結させ、符号化ビットストリームのみをチャンクドスラブ (`Arc<SlabChunk>`) RAM リングバッファに保持。設定 UI は別プロセスへ完全分離しているため、UI 終了時の常駐 CPU は **0.214%**（同一 PC 上の AMD Adrenalin `AMDRSServ` 比で **約 16 倍軽量**）に抑えています。
 
 <div align="center">
-  <img src="assets/benchmark_en.svg" alt="ReplayRS v2.4.1 vs AMDRSServ Performance Benchmark Chart" width="100%" />
+  <img src="assets/benchmark_ja.svg" alt="ReplayRS v2.4.1 vs AMDRSServ パフォーマンス比較チャート" width="100%" />
 </div>
 
-> **Testbed (same host)**: Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / Dual DisplayPort (`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` Portrait)  
-> **Identical Capture Profile**: `2560×1440@60fps`, HEVC `30 Mbps`, `360 s` RAM buffer, `192 kbps` audio (AMD `HKCU:\Software\AMD\DVR` sampled live for 31.40 s on `2026-12-27`; ReplayRS 10 s sample + saved clip analysis)
+> **測定環境（同一 PC）**: Windows 11 Pro 26H2 (Build 26300) / AMD Ryzen 7 5700X3D (8C/16T) / Radeon RX 9070 XT / Dual DisplayPort (`2560×1440@200Hz` 125% DPI 10-bit SDR + `1080×1920@180Hz` 縦画面)  
+> **録画プロファイル（双方同一設定）**: `2560×1440@60fps`・HEVC `30 Mbps`・`360 秒` RAM バッファ・音声 192 kbps（AMD 側 `HKCU:\Software\AMD\DVR` は `2026-12-27` に 31.40 秒間実測、`ReplayRS` は 10 秒間サンプリング＋実機保存クリップ解析）
 
-| Metric | Conventional (`AMDRSServ` / Adrenalin) | `ReplayRS v2.4.1` (UI Closed) | `ReplayRS v2.4.1` (UI Visible-Silent) |
+| 計測項目 | 従来 (`AMDRSServ` / Adrenalin) | `ReplayRS v2.4.1` (UI クローズ) | `ReplayRS v2.4.1` (UI 表示・無音) |
 | --- | :---: | :---: | :---: |
-| **Daemon CPU (1-Core Equiv.)** | `37.76–55.6%` (`38.71%` w/ `AMDRSSrcExt`) | **`3.42%`** (~11×–16× lighter) | `5.43%` |
-| **Daemon CPU (Total 16T)** | `2.36–3.5%` | **`0.214%`** | `0.339%` |
-| **Dedicated VRAM (1440p60 HEVC)** | `1,855.09 MB` (full suite **`2,365.32 MB`**) | **`93.89 MB`** (**~20×–25× less**) | Software D2D HUD leak: **`0.00 MB`** |
-| **GPU `Video Codec Engine` (1440p60 HEVC)** | `68.26%` avg (max `69.56%`) | **`13.03%`** (Active) / **`0.72–1.34%`** (5 s Static ref.) | **~5×–95× lower** than AMD |
-| **GPU `3D` / `Compute` Engine** | `Compute`: `1.90%` (`3D`: `0.00%`) | `3D`: **`0.52%`** (Active desktop) | `0.01%` in `v2.1.1` static measurement |
-| **360 s / 1.35 GiB FastStart Save Time** | Non-FastStart (`moov` at EOF, unmeasured) | **`402.3 ms` (`3,429.3 MiB/s`)** | **~10× faster** vs. `v2.1.1` (`4.2–4.7 s`) |
-| **MP4 Container / `stts` / AAC Drift** | `moov` at EOF · no `colr`/`pasp` · `stts=45` (`16.602–16.667 ms`, `>17.5 ms = 0`)\* | **`moov@32` · `stts=1` (`10,814f`) · `0.000 ms/hr`**\*\* | `pasp` · `colr` · `hvcC` · `esds` verified |
-| **6-Min 1440p60 HEVC Peak IDR (1 s GOP)** | `2,174.5 KB` (`avg 957.3 KB`, `10.4 Mbps` desktop)\* | **`1,355 KB` (`avg 623 KB`, `30 Mbps` gameplay)**† | **`-37.7%` peak spike** (1.0 s VBV smoothing) |
-| **Win11 EcoQoS / Runtime Dependency** | `Ctrl=0x0` (default) · `VCRUNTIME140` + `80` Qt6 + WebEngine | **`StateMask=0x0` (opt-out) / Zero `VCRUNTIME140`** | Static CRT (`+crt-static`) standalone binary |
-| **Idle SSD Writes** | `0 ops / 0 B` (RAM buffer mode) | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
-| **Settings UI CPU / Memory** | `0.000%` / `502.86 MB` WS (`992.78 MB` Priv + `404.76 MB` VRAM, always resident) | **`0.000%` / `0 MB`** (closed) | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
-| **Private RAM / Handles / Threads** | `854.4 MB` / `2,147` / `112` (suite `2.10 GB` / `8,428` / `297`) | `~82–87 MB` WS / **`1,333` handles** | — |
-| **Install / Binary Size** | `559.6 MB` (`CNext` dir, `258` DLLs in UI) | **`6.8 MB`** single `.exe` (incl. embedded RNNoise) | **~82× smaller** |
+| **常駐デーモン CPU（1 コア換算）** | `37.76–55.6%`（`AMDRSSrcExt` 込 `38.71%`） | **`3.42%`**（約 11〜16 倍軽量） | `5.43%` |
+| **常駐デーモン CPU（全 16 スレッド）** | `2.36–3.5%` | **`0.214%`** | `0.339%` |
+| **常駐専用 VRAM（1440p60 HEVC）** | `1,855.09 MB`（スイート全体 **`2,365.32 MB`**） | **`93.89 MB`**（**約 20〜25 分の 1**） | ソフトウェア D2D HUD リーク **`0.00 MB`** |
+| **GPU `Video Codec Engine`（1440p60 HEVC）** | `68.26%`（最大 `69.56%`） | **`13.03%`**（アクティブ） / **`0.72–1.34%`**（5 秒静止参考値） | AMD 比 **約 5〜95 分の 1** |
+| **GPU `3D` / `Compute` エンジン使用率** | `Compute`: `1.90%`（`3D`: `0.00%`） | `3D`: **`0.52%`**（デスクトップ更新あり） | `v2.1.1` 完全静止計測では `0.01%` |
+| **360 秒 / 1.35 GiB FastStart 保存時間** | 非 FastStart（末尾 `moov`・未計測） | **`402.3 ms` (`3,429.3 MiB/s`)** | `v2.1.1` (`4.2–4.7 s`) 比 **約 10 倍高速**（1 パス MP4） |
+| **MP4 構造 / `stts` / AAC ドリフト** | 末尾 `moov`・`colr`/`pasp` なし・`stts=45`（`16.602–16.667 ms`, `>17.5 ms = 0`）\* | **`moov@32`・`stts=1`（`10,814f`）・`0.000 ms/hr`**\*\* | `pasp`・`colr`・`hvcC`・`esds` 準拠 |
+| **6 分 1440p60 HEVC ピーク IDR（1 秒 GOP）** | `2,174.5 KB`（平均 `957.3 KB`・デスクトップ `10.4 Mbps`）\* | **`1,355 KB`（平均 `623 KB`・ゲーム `30 Mbps`）**† | **ピーク `-37.7%`**（1.0 秒 VBV 平滑化） |
+| **Win11 EcoQoS / 外部ランタイム依存** | `Ctrl=0x0`（既定）・`VCRUNTIME140`＋Qt6 80 個＋WebEngine | **`StateMask=0x0`（解除済）/ `VCRUNTIME140` 依存ゼロ** | `+crt-static` 単体実行可能 |
+| **アイドル時 SSD 書き込み** | `0 ops / 0 B`（RAM バッファ時） | **`0 ops / 0 B`** | **`0 ops / 0 B`** |
+| **設定 UI CPU / メモリ** | `0.000%` / `502.86 MB` WS（`992.78 MB` Priv＋`404.76 MB` VRAM 常駐） | **`0.000%` / `0 MB`**（未起動） | **`0.000%`** / **`88.7–98.0 MB`** (JA) · **`91.1 MB`** (ZH-CN) |
+| **常駐 Private RAM / ハンドル / スレッド** | `854.4 MB` / `2,147` / `112`（全体 `2.10 GB` / `8,428` / `297`） | `~82–87 MB` WS / **`1,333` ハンドル** | — |
+| **インストール / バイナリ容量** | `559.6 MB`（`CNext`・UI 258 DLL ロード） | **`6.8 MB`** 単体 `.exe`（RNNoise 内蔵） | **約 82 分の 1** |
 
-<sub>\* AMD sample: `unknown_replay_2026.12.27-21.45.mp4` (`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB, `>17.5 ms = 0`, 361 IDR). \*\* ReplayRS 3-min clip (MP4 container & `stts` inspection): `VALORANT_2026-12-26_22-28-14.mp4` (1440p60 HEVC / 180.23 s, `>17.5 ms = 0`). † ReplayRS 6-min clip (Peak IDR measurement): live `Muse Dash` gameplay (`2560×1440@60fps` HEVC `30 Mbps` / `360 s` / `21,640` frames / `1 s` GOP, `v2.1.1`, `1.0 s` VBV smoothing). Full 4-process breakdown in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).</sub>
+<sub>\* AMD サンプル: `unknown_replay_2026.12.27-21.45.mp4`（`2560×1440@60fps` HEVC / 360.0 s / 447.4 MB、`>17.5 ms = 0`、361 IDR）。 \*\* ReplayRS 3 分実録画（MP4 コンテナ・`stts` 検証用）: `VALORANT_2026-12-26_22-28-14.mp4`（1440p60 HEVC / 180.23 s、`>17.5 ms = 0`）。 † ReplayRS 6 分実録画（ピーク IDR 計測用）: `Muse Dash` 実プレイ（`2560×1440@60fps` HEVC `30 Mbps` / 360 s / `21,640` フレーム / 1 秒 GOP・`v2.1.1` 実測、1.0 秒 VBV 平滑化）。全 4 プロセス内訳は [docs/BENCHMARKS.md](docs/BENCHMARKS.md) を参照。</sub>
 
 <details>
-<summary><strong>Expand version-by-version optimization history (Prototype → v1.0 → v2.0.0 → v2.4.1)</strong></summary>
+<summary><strong>バージョン別の最適化推移を見る（プロトタイプ → v1.0 → v2.0.0 → v2.4.1）</strong></summary>
 
-| Metric | Previous / Baseline | `ReplayRS v2.4.1` | Improvement |
+| 項目 | 従来 / 旧バージョン | `ReplayRS v2.4.1` | 改善幅 |
 | --- | :---: | :---: | :---: |
-| Capture Daemon CPU (Spin-loop → `v1.0` → `v2.4.1`) | `~20%` (1C) → `7.20%` (`0.45%` total) | **`3.42%`** (`0.214%` total) | **`-52.4%` vs. `v1.0`** |
-| Idle Disk Writes (`v1.0` initial → `v2.4.1`) | `5 ops / 5 s` (status file writes) | **`0 ops / 0 B`** | **Zero idle SSD writes** |
-| Dedicated VRAM (`v2.2.0` → `v2.4.1`) | `127.88 MB` (NV12 12–16 / WGC 3) | **`93.89 MB`** (NV12 6–8 / WGC 2) | **`-33.99 MB` (`-26.6%`)** |
-| 1440p60 HEVC Active / Static VCN | `38.0–38.9%` (constant) | **Active `13.03%` / 5 s Static `0.72–1.34%`** | **`-66%` to `-98%`** |
-| 360 s / 1.35 GiB FastStart Save | `4.2–4.7 s` (`IMFSinkWriter` + 2-pass rewrite) | **`402.3 ms` (`3,429.3 MiB/s`)** (1-pass `mp4_fast`) | **~10× faster (instant save)** |
-| MP4 `stts` Entries / AAC PTS Drift | `20,951` entries / `5.625 ms/hr` | **`1` entry (`16.667 ms`) / `0.000 ms/hr`** | **Exact rational PTS + SPSC audio** |
-| Settings UI Idle CPU / Working Set | `~9.3%` (1C) / JA `144.3 MB` · ZH `212.7 MB` | **`0.000%`** / **JA `88.7–98.0 MB`** · **ZH `91.1 MB`** | **Zero idle repaints / `-32%` to `-57%`** |
-| Audio Clock-Drift & Win11 Scheduling | Mutex queue / default EcoQoS | **Lock-free SPSC + min-depth PLL / `StateMask=0`** | **Zero-lock audio & no E-core throttle** |
+| キャプチャ常駐 CPU（スピンループ試作 → `v1.0` → `v2.4.1`） | `~20%` (1C) → `7.20%` (`0.45%` 全) | **`3.42%`** (`0.214%` 全) | **`v1.0` 比 `-52.4%`** |
+| アイドル時ディスク書き込み（`v1.0` 初期 → `v2.4.1`） | `5 ops / 5 s`（ステータス書込） | **`0 ops / 0 B`** | **書き込み完全ゼロ化** |
+| 常駐専用 VRAM（`v2.2.0` → `v2.4.1`） | `127.88 MB`（NV12 12–16 / WGC 3） | **`93.89 MB`**（NV12 6–8 / WGC 2） | **`-33.99 MB` (`-26.6%`)** |
+| 1440p60 HEVC アクティブ / 静止時 VCN | `38.0–38.9%`（常時） | **アクティブ `13.03%` / 5 秒静止 `0.72–1.34%`** | **`-66%` 〜 `-98%`** |
+| 360 秒 / 1.35 GiB FastStart 保存 | `4.2–4.7 s` (`IMFSinkWriter` + 2 パス書換) | **`402.3 ms` (`3,429.3 MiB/s`)**（1 パス `mp4_fast`） | **約 10 倍高速（保存遅延解消）** |
+| MP4 `stts` エントリ / AAC PTS ドリフト | `20,951` 件 / `5.625 ms/hr` | **`1` 件（`16.667 ms` 固定）/ `0.000 ms/hr`** | **有理数グリッド PTS ＋ SPSC 音声** |
+| 設定 UI アイドル CPU / Working Set | `~9.3%` (1C) / JA `144.3 MB` · ZH `212.7 MB` | **`0.000%`** / **JA `88.7–98.0 MB`** · **ZH `91.1 MB`** | **アイドル再描画ゼロ / `-32%〜-57%`** |
+| 音声クロックドリフト保護 & Win11 制御 | Mutex キュー / 既定 EcoQoS | **ロックフリー SPSC + 最小深度 PLL / `StateMask=0`** | **音飛び抑止・Eコア固定防止** |
 
-See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete benchmark methodology and architectural breakdown.
+全計測データと最適化の仕組みは [docs/BENCHMARKS.md](docs/BENCHMARKS.md) を参照してください。
 
 </details>
 
 ---
 
-## Installation & Quick Start
+## インストールとクイックスタート
 
-### 1. Universal Installer (Recommended)
-1. Download and run **`ReplayRS-Setup.exe`** (`~6.4 MiB`) from [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases).
-2. Requires no administrator privileges and automatically installs the native x64 or x86 binary for your OS.
-3. ReplayRS stays unobtrusively in the system tray—**single-click** the tray icon to open Settings.
+### 1. インストーラー版（推奨）
+1. [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) から **`ReplayRS-Setup.exe`**（約 `6.4 MiB`）をダウンロードして実行します。
+2. 管理者権限不要で導入でき、OS に合わせて 64-bit / 32-bit バイナリを自動選択します。
+3. 起動後はシステムトレイに常駐し、トレイアイコンを **左クリック 1 回** で設定画面が開きます。
 
-### 2. Portable Mode (Zero Registry Writes)
-Extract a Portable ZIP from [GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) (`portable.txt` pre-included), or place an empty **`portable.txt`** file beside `ReplayRS.exe`. Configuration (`config.toml`) and logs (`diagnostic.log`) stay self-contained in that folder with zero Windows Registry modifications.
+### 2. ポータブル版（レジストリ無変更）
+[GitHub Releases](https://github.com/Warabimochiy/ReplayRS/releases) のポータブル ZIP（`portable.txt` 同梱）を展開するか、`ReplayRS.exe` と同じフォルダに空ファイル **`portable.txt`** を置くだけで有効化されます。設定 (`config.toml`) と診断ログ (`diagnostic.log`) が同フォルダに完結し、Windows レジストリを一切変更しません。
 
-### 3. Scoop (Personal Bucket)
+### 3. Scoop（公式個人バケット）
 ```powershell
 scoop bucket add replayrs https://github.com/Warabimochiy/scoop-bucket
 scoop install replayrs/replayrs
 ```
 
-### Verify Build Provenance & SmartScreen Note
-Official GitHub Releases include **SLSA Build Provenance Attestations** generated by GitHub Actions. Verify any downloaded asset before running:
+### ビルド来歴検証（SLSA）と SmartScreen について
+公式 GitHub Releases には GitHub Actions による **SLSA Build Provenance Attestations** が付与されています。ダウンロード後は以下で真正性を検証できます：
 ```powershell
 gh attestation verify ReplayRS-Setup.exe -R Warabimochiy/ReplayRS
 ```
-> Unsigned GitHub binaries may trigger a Windows Defender SmartScreen prompt on first run—see [SECURITY.md](SECURITY.md) for SHA-256 verification and false-positive transparency.
+> 未署名の GitHub 配布バイナリは初回起動時に SmartScreen 警告が出る場合があります。SHA-256 検証および誤検知対応は [SECURITY.md](SECURITY.md) を参照してください。
 
-> **Zero-Dependency Standalone Binary & Auto-Update**: Starting with `v2.3.0`, official Windows MSVC builds statically link the CRT (`+crt-static`), so **`VCRUNTIME140.dll` / Visual C++ Redistributable is NOT required** on clean Windows installs (enforced in CI via `dumpbin /dependents`). Built-in version checking and one-click SHA-256-verified updates are available under **Advanced → System & Diagnostics**.
+> **ランタイム不要（ゼロ依存単体配布）・自動アップデート**: `v2.3.0` 以降は Windows MSVC 静的 CRT リンク（`+crt-static`）により **`VCRUNTIME140.dll` / VC++ 再頒布可能パッケージの事前導入は不要** です（CI の `dumpbin /dependents` で自動検証）。アプリ内（詳細設定 → システム ＆ 診断）からワンクリックで最新版の確認・SHA-256 検証付き更新が可能です。
 
-### Default Hotkeys
-- **`Ctrl + Shift + F10`**: Save instant replay immediately
-- **`Ctrl + Alt + F9`**: Start / stop live manual recording (zero extra GPU encoding cost)
+### デフォルトホットキー
+- **`Ctrl + Shift + F10`**: インスタントリプレイを即座に保存
+- **`Ctrl + Alt + F9`**: ライブ手動録画の開始／停止（追加 GPU エンコード負荷ゼロ）
 
 ---
 
-## Features at a Glance
+## 主な機能まとめ
 
-| Area | Highlights |
+| カテゴリ | 主な機能 |
 | --- | --- |
-| **Capture** | Full Monitor (`DXGI` instant cursor retry + automatic `WGC` fallback on hybrid GPUs) · Per-Window (**Minimized exclusive-fullscreen `[Min]` & Virtual Desktop discovery for PUBG etc.** / deferred WGC attach & auto re-attach) · Multi-monitor mixed-DPI interactive Region crop · Hardware HDR→SDR tone mapping · `15–120 fps` |
-| **Encoding & Buffer** | **AV1 / HEVC / H.264** · Multi-vendor HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · **EcoQoS opt-out (`StateMask=0`) + MMCSS (`Capture`/`Pro Audio`) + opt-in `+1` GPU priority** · Compact NV12 pool (`6–8`, queue `3–5`) & WGC `2` buffers (`93.89 MB` VRAM) · `ICodecAPI::IsModifiable` hygiene / `Speed`·`Balanced` / optional `DPB=1` · **Smart Idle VFR (`Trim()`)** · Exact rational `60.000 fps` · `5–600 s` RAM buffer |
-| **Audio** | Event-driven **WASAPI** + **Handle-less Process Loopback (Per-App Audio Isolation / Exclude Discord·Spotify, Win11 24H2+ official + pre-24H2 OBS #8064 guard)** · **Lock-free SPSC ring (`32,768` samples) + 22 ms min-depth EMA drift PLL + exact rational AAC PTS (`0.000 ms/hr`)** · **Pure-Rust Mic DSP (80 Hz HPF + opt-in Pure-Rust RNNoise AI denoiser + 150 ms Noise Gate + Compressor / Limiter)** · **ISO 1 / 2 / 3-Track AAC-LC (3-track: Track 1 `Mixed Audio` default=1 + `System Audio` + `Microphone`)** · Auto device hot-switch · BT HFP & 5.1/7.1 resampler |
-| **Saving & Live Rec** | **Pure-Rust 1-Pass FastStart MP4** (`1.35 GiB` in **`402–422 ms`**) · **Crash-Resilient Pure-Rust Hybrid MP4 Live Rec** (1 s GOP flush + ms-level zero-copy Soft-Remux + Repair UI) · **Chunked Slab Ring (`Arc<SlabChunk>`, >99% fewer allocs)** · **Secondary Quick Save, Timeline Bookmarks (MP4 chapters + YouTube copy), Zero-Polling RawInput Gamepad Hotkeys & Per-App Auto Profiles (3 s debounce)** · **Lossless 1 s GOP trim, GPU `ID3D11VideoProcessor` Discord 10/20 MiB Auto-Compression (`1.15–1.31 s`) & `CF_HDROP` clipboard copy** · Sleep/Lock/Battery/Privacy auto-pause & 5 s MFT hang watchdog |
-| **UI, HUD, Tray & Updates** | 7-page Apple HIG × Fluent 2 × Linear dark UI (`Ctrl+K` multilingual search & live non-disruptive config reload) · **Built-in version display & WinHTTP + SHA-256 auto-updater** · **Software Direct2D** Acrylic HUD toast & `● REC` pill (`0.00 MB` VRAM leak · `WDA_EXCLUDEFROMCAPTURE` default ON) · Self-healing 3-state tray · **12 built-in notification sounds + unlimited custom SFX (WAV/MP3/FLAC/etc.) + 9 per-event trigger timings** |
-| **i18n & Migration** | **4-language runtime hot-reload** (`Auto` / `JA` / `EN` / `ZH-CN` / `KO`) · Portable mode · Transparent legacy `AmdReplayRS` config & autostart migration |
+| **キャプチャ** | モニター全体 (`DXGI` カーソル即時リトライ + Hybrid GPU 時 `WGC` 自動フォールバック) · 特定ウィンドウ (**PUBG 等の排他フルスクリーン最小化 `[Min]`・仮想デスクトップ検出** / WGC 遅延アタッチ＆復帰自動再接続) · マルチモニター対応ドラッグ範囲指定 (`Region`) · ハードウェア HDR→SDR トーンマッピング · `15–120 fps` |
+| **エンコード & バッファ** | **AV1 / HEVC / H.264** · マルチベンダー HW MFT (`AMD` / `NVIDIA` / `Intel` / `Microsoft DX12`) · **EcoQoS 解除 (`StateMask=0`) + MMCSS + オプション `+1` GPU 優先度** · 最小化 NV12 プール (`6–8`, キュー `3–5`) & WGC `2` バッファ (`93.89 MB` VRAM) · **BT.709 入出力色空間一致 + 5 秒 MFT ハング監視 + TDR HRESULT 診断** · **チャンクドスラブリングバッファ (`Arc<SlabChunk>`, 割当 >99% 削減)** · **深部静止時 DXGI C-State 省電力 (`Trim()` 併用)** · `5–600 秒` RAM バッファ |
+| **オーディオ** | イベント駆動 **WASAPI** ＋ **ハンドルレス Process Loopback（アプリ別音声分離／Discord・Spotify 除外・Win11 24H2+ 公式対応）** · **ロックフリー SPSC リング (`32,768` サンプル) + 22 ms 最小深度 EMA ドリフト PLL + 有理数 AAC PTS (`0.000 ms/hr`)** · **純 Rust マイク DSP（80 Hz HPF + オプション純 Rust RNNoise AI 降噪 + 150 ms ゲート + コンプ/リミッター）** · **ISO 準拠 1 / 2 / 3 トラック AAC-LC（3 トラック: Track 1 合成 default=1 ＋ ゲーム ＋ マイク分離）** · 既定デバイス自動追従 · BT HFP / 5.1・7.1 リサンプラー |
+| **保存 & 手動録画** | **Rust 製 1 パス FastStart MP4**（1.35 GiB を **`402–422 ms`** で即時保存） · **クラッシュ耐性 Pure-Rust Hybrid MP4 手動録画**（1 秒 GOP 順次フラッシュ・停止 ms 級ゼロコピー Soft-Remux・未完了修復 UI） · **第 2 クイック保存・タイムラインブックマーク（MP4 チャプター埋込＋YouTube 形式コピー）・RawInput ゲームパッドホットキー（ゼロポーリング）・アプリ別自動プロファイル（3 秒防振）** · **無劣化 1 秒 GOP トリミング・GPU `VideoProcessor` 加速 Discord 10/20 MiB 自動圧縮（`1.15–1.31 s`）・`CF_HDROP` クリップボードコピー** · スリープ/ロック/バッテリー/プライバシー保護自動一時停止 |
+| **UI・HUD・トレイ・更新** | Apple HIG × Fluent 2 × Linear 思想の 7 ページ設定 UI (`Ctrl+K` 多言語検索・ライブ反映) · **アプリ内バージョン表示＆WinHTTP＋SHA-256 自動アップデート** · **ソフトウェア Direct2D** Acrylic 通知 HUD & `● REC` ピル（VRAM リーク `0.00 MB`・映り込み防止デフォルト ON） · 3 状態トレイ自動復旧 · **12 種内蔵通知音＋無制限カスタム効果音 (WAV/MP3/FLAC 等)＋9 タイミング個別設定** |
+| **多言語 & 移行** | **4 言語ランタイム即時切替** (`Auto` / `JA` / `EN` / `ZH-CN` / `KO`) · ポータブルモード · 旧 `AmdReplayRS` からの設定＆自動起動の透過マイグレーション |
 
 <details>
-<summary><strong>Expand detailed feature specifications (resolutions, bitrates, ring design, diagnostics)</strong></summary>
+<summary><strong>全機能の詳細仕様を展開する（解像度・ビットレート・リング設計・診断機能など）</strong></summary>
 
-- **Resolutions & Pacing**: `Native` / `1440p` / `1080p` / `720p` / `Custom` (`320×240` – `7680×4320`, even-aligned for NV12). `15–120 fps` paced by high-resolution `CreateWaitableTimerExW` (zero `timeBeginPeriod(1)`) + Win11 EcoQoS opt-out + MMCSS real-time priority, dynamically expanding the NV12 GPU surface pool from 6 to 8 slots above 60 fps.
-- **HDR → SDR Tone Mapping**: `IDXGIOutput5::DuplicateOutput1` (scRGB fp16 / 10-bit PQ) on DXGI and `R16G16B16A16Float` on WGC, hardware-converted to BT.709 Studio NV12 via `ID3D11VideoContext1`.
-- **Rate Control & Ring Buffer (`src/ring_buffer.rs`)**: Peak-Constrained `VBR` / `CBR` / `Quality`, `2–150 Mbps` (default `25 Mbps`), GOP `1–5 s` (default `2 s`), Replay Duration `5–600 s` (default `60 s`) with live RAM estimation. O(1) amortized GOP-aligned trimming and O(log N) binary-search snapshots.
-- **Audio Details (`src/audio.rs`)**: AAC-LC `96 / 128 / 160 / 192 kbps`, independent `0–200%` system/mic gain sliders, live stereo peak VU meters over lock-free shared memory (`Local\ReplayRS_Telemetry_V4`), and stateful phase-continuous Rust resampler (`NativeResamplerState`) + surround downmixer.
-- **Output & 1-Pass FastStart (`src/mp4_fast.rs` / `src/muxer.rs` / `src/app_detect.rs`)**: Saves to `{OutputDir}/{AppName}/Replay_YYYY-MM-DD_HH-MM-SS.mp4` (live recordings: `Recording_YYYY-MM-DD_HH-MM-SS.mp4`) with safe reserved-name/Unicode sanitization and collision numbering. Streams `ftyp` + `moov` + 1 s interleaved `mdat` in a single pass for instant playback on Discord, X, YouTube, and browsers.
-- **Settings UI & Diagnostics (`src/ui.rs` / `src/overlay.rs` / `src/sound.rs`)**: Overview Bento Grid (status, live VU meters, recent clips) + Basic (3 pages) + Advanced (3 pages), Compatibility Preflight, Export/Import config, path/hotkey/language-preserving reset, 512 KB UTF-8-safe rotating `diagnostic.log` viewer, zero-idle-redraw Direct2D Acrylic HUD, and procedural 48 kHz stereo PCM audio cues with zero external WAV assets.
+- **解像度・フレームレート**: `Native` / `1440p` / `1080p` / `720p` / `Custom`（`320×240` 〜 `7680×4320`、NV12 偶数自動補正）。`15–120 fps` を高分解能 `CreateWaitableTimerExW`（`timeBeginPeriod` 不使用）＋Win11 EcoQoS 解除＋MMCSS リアルタイム優先度でペーシングし、60fps 超では NV12 GPU プールを自動で 6 → 8 スロットに拡張。
+- **HDR → SDR 変換**: DXGI 側は `IDXGIOutput5::DuplicateOutput1`（scRGB fp16 / 10-bit PQ）、WGC 側は `R16G16B16A16Float` を取得し、`ID3D11VideoContext1` で BT.709 Studio NV12 へハードウェア変換。
+- **レート制御 & リングバッファ (`src/ring_buffer.rs`)**: Peak-Constrained `VBR` / `CBR` / `Quality`、`2–150 Mbps`（デフォルト `25 Mbps`）、GOP `1–5 秒`（デフォルト `2 秒`）、保持時間 `5–600 秒`（デフォルト `60 秒`）＋推定 RAM リアルタイム表示。O(1) 償却 GOP アライン削除＆O(log N) 二分探索スナップショット。
+- **オーディオ詳細 (`src/audio.rs`)**: AAC-LC `96 / 128 / 160 / 192 kbps`、システム音／マイク独立ゲイン（`0–200%`）、ロックフリー共有メモリ (`Local\ReplayRS_Telemetry_V4`) 経由のリアルタイムステレオピーク VU メーター、位相連続リサンプラー (`NativeResamplerState`) ＆サラウンドダウンミックス内蔵。
+- **出力 & 1 パス FastStart (`src/mp4_fast.rs` / `src/muxer.rs` / `src/app_detect.rs`)**: `{出力先}/{AppName}/Replay_YYYY-MM-DD_HH-MM-SS.mp4` 形式（手動録画は `Recording_YYYY-MM-DD_HH-MM-SS.mp4`）で保存（Windows 予約語 `CON`/`NUL` や不正文字・同名衝突を安全処理）。1 パスで `ftyp`＋`moov`＋1 秒インターリーブ `mdat` を書き出し、Discord / X / YouTube / ブラウザでの即座のストリーミング再生に対応。
+- **設定 UI & 診断 (`src/ui.rs` / `src/overlay.rs` / `src/sound.rs`)**: Overview (Bento Grid・最近保存したクリップ一覧) + Basic (3 画面) + Advanced (3 画面)。システム互換性プリフライト、レポートコピー、設定エクスポート/インポート、保存先・ホットキー・言語保持リセット、512 KB ローテーション診断ログビューア、Direct2D 透過ガラス HUD（ホールド中再描画 0 回）、外部 WAV 不要のプロシージャル 48 kHz ステレオ PCM 効果音。
 
 </details>
 
 ---
 
-## Anti-Cheat Safety & Privacy
+## アンチチート安全性とプライバシー設計
 
-Designed from day one to coexist safely with kernel-level competitive anti-cheat systems (**Vanguard, Ricochet, Easy Anti-Cheat, BattlEye**):
+競技系 FPS のカーネルレベル・アンチチート（**Vanguard / Ricochet / Easy Anti-Cheat / BattlEye** 等）環境でも安心して常駐できるよう、**読み取り専用の標準 Windows API のみ** で設計しています。
 
-- **Zero DLL Injection & Zero API Hooking**: Never injects overlay DLLs or hooks DirectX `Present()` inside game processes. Capture relies exclusively on standard Windows compositor APIs (`DXGI Desktop Duplication`, `WGC`) and user-mode `WASAPI`.
-- **Zero Game Memory Reads & Zero Kernel Drivers**: Per-app folder naming and window listing use `GetForegroundWindow` and minimal-privilege `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW`. When kernel anti-cheat denies `OpenProcess`, ReplayRS falls back to **read-only, handle-less `NtQuerySystemInformation(SystemProcessIdInformation)`** to resolve the executable name without ever opening a process handle (and falls back cleanly to the window title or `"Desktop"`). Never requests `PROCESS_VM_READ` or debugging privileges.
-- **Zero Telemetry & Zero Third-Party HTTP Crates**: Zero analytics or tracking of any kind. The only optional network request is checking/downloading official GitHub Releases via native Windows **WinHTTP (TLS 1.3, HTTPS-only redirects)** with fail-closed streaming **SHA-256** verification—disable *"Automatically check for updates"* in Settings for 100% offline operation.
-- **Capture Exclusion (Default ON)**: `WDA_EXCLUDEFROMCAPTURE` keeps the settings window, notification HUD, and `● REC` pill invisible to recordings and screen shares.
+- **DLL インジェクション 0 / API フック 0**: ゲームプロセスへのオーバーレイ注入や DirectX `Present()` フックを一切行いません。映像取得は Windows コンポジタ標準の `DXGI Desktop Duplication` / `WGC`、音声取得は `WASAPI` のみを使用します。
+- **ゲームメモリ読み取り 0 / カーネルドライバ 0**: アプリ別フォルダ自動整理やウィンドウ一覧取得では `GetForegroundWindow` と最小権限 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW` を使用し、アンチチート保護プロセスで `OpenProcess` が拒否された場合は **プロセスハンドルを一切開かない読み取り専用 `NtQuerySystemInformation(SystemProcessIdInformation)`** で実行ファイル名のみを解決（それでも取得不可ならウィンドウタイトルまたは `"Desktop"` へ安全フォールバック）します。`PROCESS_VM_READ` 等は一切要求しません。
+- **テレメトリ 0・外部 HTTP クレート 0**: 解析・利用状況の送信は一切行いません。唯一の外部通信は任意（オプトアウト可能）な最新版確認・公式 GitHub Releases 取得のみで、Windows 標準 **WinHTTP（TLS 1.3・HTTPS 専用リダイレクト）＋フェイルクローズ SHA-256 検証** により完結します。設定画面で「起動時に最新版を自動確認」を OFF にすれば 100% オフラインで動作します。
+- **録画映り込み防止（デフォルト ON）**: 設定ウィンドウ・通知 HUD・`● REC` ピルすべてに `WDA_EXCLUDEFROMCAPTURE` を適用し、録画や画面共有に映り込みません。
 
 ---
 
-## Architecture & Visual Identity
+## アーキテクチャ & ビジュアルアイデンティティ
 
 ```mermaid
 flowchart TB
-  subgraph Daemon["ReplayRS.exe (Background Daemon · 0.214% CPU)"]
+  subgraph Daemon["ReplayRS.exe (常駐デーモン · CPU 0.214%)"]
     CAP["DXGI / WGC Capture<br/>(BGRA / HDR fp16 / 10-bit PQ)"]
     VP["D3D11 VideoProcessor<br/>(GPU Crop / Scale / HDR→SDR → NV12 Pool 6–8)"]
     ENC["Async HW MFT Encoder · EcoQoS Off + MMCSS<br/>(AMD / NVIDIA / Intel / DX12 · SW Fallback)"]
@@ -155,103 +155,103 @@ flowchart TB
     ENC --> RING
     AUDIO --> RING
     RING -->|"Save Hotkey (&lt; 1 ms Zero-Copy)"| MUX
-    RING -.->|"LivePacket Tap (Zero Extra GPU Cost · Video + Audio)"| MUX
+    RING -.->|"LivePacket Tap (追加GPU負荷ゼロ · 映像+音声)"| MUX
   end
 
-  subgraph UI["ReplayRS.exe --settings (Isolated UI Child · 0 MB Closed)"]
+  subgraph UI["ReplayRS.exe --settings (分離 UI 子プロセス · 終了時 0 MB)"]
     GUI["eframe / egui 7-Page Dark UI<br/>Bento Grid · VU Meters · Logs"]
   end
 
   Daemon <-->|"Win32 IPC (WM_APP+*) + Lock-Free Shared Memory"| UI
 ```
 
-All icons are generated procedurally in Rust via a supersampled SDF squircle renderer (`superellipse n = 4.6`, `src/brand_icon.rs`) with zero external raster assets:
+アイコンは外部ラスタ画像を使わず、Rust 内の **スーパーサンプリング SDF（超楕円 `n = 4.6`）レンダラー** (`src/brand_icon.rs`) で全サイズ・3 状態をプロシージャル生成しています。
 
-| Active / Standby | Live Recording | Paused |
+| 通常 / リプレイ待機 (`Active`) | ライブ手動録画中 (`LiveRecording`) | 一時停止中 (`Paused`) |
 | :---: | :---: | :---: |
 | <img src="assets/app_preview_256.png" alt="Active Icon" width="68" /> | <img src="assets/icon_rec_preview_128.png" alt="Live Recording Icon" width="68" /> | <img src="assets/icon_pause_preview_128.png" alt="Paused Icon" width="68" /> |
-| Obsidian + Ruby Core | Glowing Ruby Rim + Core | Muted Graphite + Pause Bars |
+| オブシディアン＋ルビーコア | ルビー発光リム＋強調コア | ミュートグラファイト＋一時停止バー |
 
-For full color tokens, synchronization invariants, and all 27 module specs (+ `crates/replayrs-core`), see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+カラーパレットや `crates/replayrs-core` ＋全 27 モジュールの詳細設計は [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) を参照してください。
 
 ---
 
-## Compatibility & Verification Matrix
+## 対応状況・検証マトリクス
 
-We explicitly distinguish **live-verified hardware** from **implemented but not yet verified on physical hardware**.
+**実機で動作確認済みの項目**と**実装済みだが物理実機での検証が未完了の項目**を明確に区別しています。
 
-- **OS**: Windows 10 (1809 / Build 17763+) or Windows 11 (WGC: 1903+ / `WDA_EXCLUDEFROMCAPTURE`: 2004+ / WGC borderless: Build 20348+)
-- **Architecture**: x64 (`x86_64`) and x86 (`i686`, `/LARGEADDRESSAWARE`)
+- **必須 OS**: Windows 10 (1809 / Build 17763+) または Windows 11（WGC: 1903+ / 映り込み防止: 2004+ / WGC 枠なし: Build 20348+）
+- **対応アーキテクチャ**: x64 (`x86_64`) / x86 (`i686` 32-bit, `/LARGEADDRESSAWARE`)
 
-| Area | Item | Status | Notes |
+| カテゴリ | 項目 | ステータス | 詳細 |
 | --- | --- | :---: | --- |
-| **OS** | Windows 11 (x64) | ✅ Verified Live | Tested on Windows 11 Pro 26H2 (Build 26300) |
-| **OS** | Windows 10 (1809–22H2) | 🧪 Implemented / Unverified on HW | Build checks & API fallbacks implemented; physical Win10 host untested |
-| **Arch** | x64 (`x86_64`) & x86 (`i686`) | ✅ Verified Live | CI (zero `VCRUNTIME140` gate + headless WARP/CPU-MFT E2E + Linux Miri core check) + **96/96** workspace tests (`89` root + `7` `replayrs-core`) on both targets; x64 live HW + `ffmpeg` **13/13** E2E verified (incl. Win11 24H2+ Process Loopback, 3-track MP4, mono-fast RNNoise, GPU VP Discord 10 MiB / 64k mono CBR, Hybrid repair, lossless trim & chapters/EDL) |
-| **Arch** | ARM64 (`aarch64`) | ⚠️ Unverified | Runs under Win11 x64 emulation; native ARM64 build untested |
-| **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ Verified Live | Verified H.264 / HEVC / AV1 HW capture on Radeon RX 9070 XT (`93.89 MB` VRAM) |
-| **GPU** | NVIDIA (NVENC) | ✅ Tester Verified | Tester verification completed on NVIDIA GeForce RTX 5070 Ti |
-| **GPU** | Intel (QSV) | 🧪 Implemented / Unverified on HW | PCI ID (`0x8086`), MFT vendor selection & `IsModifiable` hygiene implemented; physical HW untested |
-| **GPU** | CPU Software H.264 Fallback | ✅ Verified Live | Verified via `hw_e2e_software_cpu_fallback_h264` |
-| **Capture** | DXGI / Region / WGC Window & Monitor | ✅ Verified Live | Verified on `2560×1440@200Hz` (125% DPI) + `1080×1920` |
-| **Capture** | HDR10 / scRGB → SDR Tone Mapping | 🧪 Implemented / Unverified on HW | `DuplicateOutput1` & WGC fp16 implemented; physical HDR display untested |
-| **Audio** | WASAPI Loopback, Process Loopback (Win11 24H2+), Mic DSP/RNNoise, 1/2/3-Track AAC | ✅ Verified Live | Live-verified Process Loopback, 3-track ISO ordering (`Mixed`/`System`/`Mic`) & RNNoise on Win11 Build 26300 via HW E2E + `ffprobe` |
-| **Audio** | Bluetooth HFP / 5.1–7.1 Surround Fallback | 🧪 Unit-Tested / Unverified on HW | Resampler & surround downmix unit-tested; physical BT/surround HW untested |
-| **Input** | Physical HID Gamepads (RawInput Hotkey) | 🧪 Implemented / Unverified on HW | `WM_INPUT` + `HidP_GetUsages` chord tracker unit-tested; physical Xbox/DualSense/Switch controllers untested |
-| **Output** | MP4 FastStart & Universal Installer | ✅ Verified Live | Verified `moov`/`stco`/`co64` & Inno Setup 6.7.3 install/uninstall |
-| **Out of Scope** | Windows 7/8/8.1, Linux/macOS, RTMP | ❌ Not Supported | Windows 10/11 native recorder only |
+| **OS** | Windows 11 (x64) | ✅ 実機検証済 | Windows 11 Pro 26H2 (Build 26300) で全機能・プロファイリング確認 |
+| **OS** | Windows 10 (1809–22H2) | 🧪 実装済・実機未検証 | Build 判定・API フォールバック実装済。実機 Win10 総合検証は未実施 |
+| **アーキテクチャ** | x64 (`x86_64`) & x86 (`i686`) | ✅ 実機検証済 | 両ターゲット CI（`VCRUNTIME140` ゼロ確認 + ヘッドレス WARP+CPU MFT E2E + Linux Miri コア検証）＆ ユニットテスト **96/96**（ルート 89 + `replayrs-core` 7）、x64 実機 E2E **13/13**（Process Loopback・3 トラック MP4・モノラル高速 RNNoise・GPU VP Discord 10MB 圧縮/64k モノラル CBR・Hybrid 修復・無劣化トリム・MP4 チャプター/EDL `ffmpeg` 検証） |
+| **アーキテクチャ** | ARM64 (`aarch64`) | ⚠️ 未検証 | Win11 ARM64 で x64 エミュレーション導入可。ネイティブビルド未検証 |
+| **GPU** | AMD Radeon (AMF / DX12 MFT) | ✅ 実機検証済 | Radeon RX 9070 XT で H.264 / HEVC / AV1 HW 録画・リプレイ確認（VRAM `93.89 MB`） |
+| **GPU** | NVIDIA (NVENC) | ✅ テスター検証済 | NVIDIA GeForce RTX 5070 Ti 環境でのテスター動作チェック完了 |
+| **GPU** | Intel (QSV) | 🧪 実装済・実機未検証 | PCI ID (`0x8086`) ＆ MFT ベンダー選択・`IsModifiable` 準拠は実装・テスト済。実機未検証 |
+| **GPU** | CPU ソフトウェア H.264 | ✅ 実機検証済 | `hw_e2e_software_cpu_fallback_h264` で MP4 生成確認済 |
+| **キャプチャ** | DXGI / Region / WGC Window & Monitor | ✅ 実機検証済 | 2560×1440@200Hz (125% DPI) + 1080×1920 環境で検証済 |
+| **キャプチャ** | HDR10 / scRGB → SDR トーンマッピング | 🧪 実装済・実機未検証 | `DuplicateOutput1` / WGC fp16 実装済。物理 HDR モニター未検証 |
+| **オーディオ** | WASAPI ループバック・Process Loopback (Win11 24H2+)・マイク DSP/RNNoise・1/2/3 トラック AAC | ✅ 実機検証済 | Win11 Build 26300 で Process Loopback 起動・3 トラック (`Mixed`/`System`/`Mic`)・RNNoise を HW E2E ＆ `ffprobe` で検証済 |
+| **オーディオ** | Bluetooth HFP / 5.1・7.1 サラウンド変換 | 🧪 テスト済・実機未検証 | 位相連続リサンプラー＆ダウンミックスはユニットテスト済。実機未検証 |
+| **入力** | 物理 HID ゲームパッド（RawInput ホットキー） | 🧪 実装済・実機未検証 | `WM_INPUT` + `HidP_GetUsages` 同時押し判定はユニットテスト済。物理 Xbox/DualSense/Switch 実機未検証 |
+| **出力 / 配布** | MP4 FastStart & Universal Installer | ✅ 実機検証済 | `moov`/`stco`/`co64` 検証＆Inno Setup 6.7.3 導入・削除確認 |
+| **対象外** | Windows 7/8/8.1・macOS/Linux・RTMP 配信 | ❌ 非対応 | Windows 10/11 ネイティブ録画専用設計 |
 
-> **Hardware reports welcome**: If you test on Intel GPUs, HDR monitors, Windows 10, Bluetooth/surround devices, or physical HID gamepads, please share a quick report via [Hardware Compatibility Report](https://github.com/Warabimochiy/ReplayRS/issues/new?template=compat_report.yml) or join the Hardware Verification Matrix in [GitHub Discussions](https://github.com/Warabimochiy/ReplayRS/discussions) (`ReplayRS.exe --compat-report`).
+> **実機レポート歓迎**: Intel GPU、HDR モニター、Windows 10、Bluetooth / サラウンド環境、物理 HID ゲームパッドでの動作報告を [Hardware Compatibility Report](https://github.com/Warabimochiy/ReplayRS/issues/new?template=compat_report.yml) または [GitHub Discussions](https://github.com/Warabimochiy/ReplayRS/discussions) からお寄せください（`ReplayRS.exe --compat-report` で診断テキストを自動出力できます）。
 
 ---
 
-## Building from Source, Testing & CLI
+## ソースからのビルド・テスト & CLI
 
-Prerequisites: **Rust (stable, edition 2021)** + **Visual Studio Build Tools (Windows MSVC)** (for `llvm-mingw`, see [`.cargo/config.toml.example`](.cargo/config.toml.example)). **Inno Setup 6** (6.6+ recommended) is only required to build the installer.
+前提: **Rust (stable, edition 2021)** + **Visual Studio Build Tools (Windows MSVC)**（`llvm-mingw` 設定例は [`.cargo/config.toml.example`](.cargo/config.toml.example)）。インストーラー生成時のみ **Inno Setup 6**（6.6+ 推奨）。
 
 ```powershell
-# Build x64 & x86 release binaries (Windows MSVC)
+# 64-bit / 32-bit リリースビルド（MSVC 標準）
 cargo build --release --target x86_64-pc-windows-msvc
 cargo build --release --target i686-pc-windows-msvc
 
-# Run 96 workspace unit + headless CI E2E tests (89 root + 7 replayrs-core) / 13 live E2E tests (12 HW + 1 WinHTTP)
+# ユニット＋ヘッドレス CI E2E テスト 96 件（ルート 89 + replayrs-core 7） / 実機 HW (12) + WinHTTP (1) E2E テスト 13 件
 cargo test --workspace
 cargo test -- --ignored --test-threads=1
 
-# Build Universal Installer (dist\ReplayRS-Setup.exe)
+# ユニバーサルインストーラー生成（dist\ReplayRS-Setup.exe）
 ISCC.exe /DX64ExePath="..\target\x86_64-pc-windows-msvc\release\ReplayRS.exe" `
          /DX86ExePath="..\target\i686-pc-windows-msvc\release\ReplayRS.exe" `
          installer\ReplayRS.iss
 ```
 
 <details>
-<summary><strong>Expand CLI options reference</strong></summary>
+<summary><strong>上級者・検証向け CLI オプション一覧を見る</strong></summary>
 
-| Command | Description |
+| オプション | 説明 |
 | --- | --- |
-| `ReplayRS.exe` | Launch the background tray daemon |
-| `ReplayRS.exe --settings [--tab <page>] [--search <query>] [--lang <auto\|ja\|en\|zh\|ko>] [--allow-capture]` | Launch the isolated Settings UI directly |
-| `ReplayRS.exe --compat-report [--out <path>] [--lang <auto\|ja\|en\|zh\|ko>]` | Print or save OS, GPU, MFT encoder & free-disk compatibility report |
-| `ReplayRS.exe --test-overlay [--with-pill] [--allow-capture] [--lang <auto\|ja\|en\|zh\|ko>]` | Preview Acrylic HUD toast (and optional `● REC` pill) |
-| `ReplayRS.exe --test-record [h264\|hevc\|av1] [secs] [out_dir] [report]` | Run automated replay capture & MP4 save E2E test |
-| `ReplayRS.exe --test-targets [out_dir] [report]` | Run automated Region & WGC Window capture test |
-| `ReplayRS.exe --gen-icons [out_dir]` | Regenerate procedural `.ico` and preview PNG assets |
-| `ReplayRS.exe --refresh-shell-icons` | Notify Windows Explorer to refresh the shell icon cache |
+| `ReplayRS.exe` | 常駐デーモン（システムトレイ）を起動 |
+| `ReplayRS.exe --settings [--tab <page>] [--search <query>] [--lang <auto\|ja\|en\|zh\|ko>] [--allow-capture]` | 設定 UI を直接起動（タブ・検索語・一時言語・録画除外解除を指定可） |
+| `ReplayRS.exe --compat-report [--out <path>] [--lang <auto\|ja\|en\|zh\|ko>]` | OS・GPU・MFT エンコーダ・空き容量のシステム互換性レポートを出力 |
+| `ReplayRS.exe --test-overlay [--with-pill] [--allow-capture] [--lang <auto\|ja\|en\|zh\|ko>]` | Acrylic HUD トースト（および `● REC` ピル）の表示テスト |
+| `ReplayRS.exe --test-record [h264\|hevc\|av1] [secs] [out_dir] [report]` | 指定コーデックでの自動リプレイ録画＆MP4 保存 E2E テスト |
+| `ReplayRS.exe --test-targets [out_dir] [report]` | Region ＆ WGC Window キャプチャの自動テスト |
+| `ReplayRS.exe --gen-icons [out_dir]` | ブランドアイコン（`.ico` / プレビュー PNG）を再生成 |
+| `ReplayRS.exe --refresh-shell-icons` | Windows シェルアイコンキャッシュの更新を通知 |
 
 </details>
 
 ---
 
-## AI-Assisted Development
+## AI の活用について
 
-**ReplayRS** is actively developed with the assistance of **AI coding and documentation tools**.
+ReplayRS の開発では、**AI（生成 AI / コーディング支援エージェント）を積極的に活用**しています。
 
-- **Human Direction**: Requirements, product and UX direction, architectural trade-offs, live Windows 11 hardware testing and profiling, and final review are directed by the author (`warabiy`).
-- **AI Assistance**: Used for Rust implementation across low-level Windows APIs (DXGI, WGC, Media Foundation, WASAPI, Win32/Direct2D), profiling-driven optimization, 4-language localization, and documentation.
-- **Verification**: All published metrics and working claims are backed by automated unit tests (x64/x86 CI), live hardware E2E tests, and measured profiling; anything not yet tested on physical hardware is explicitly marked in the verification matrix above.
+- **人間の役割**: 要件定義、設計方針・UI/UX の方向性決定、実機 Windows 11 環境での動作検証・プロファイリング確認、最終レビューおよびリリース判断は作者 (`warabiy`) が主導しています。
+- **AI の役割**: Rust による実装（DXGI / WGC / Media Foundation / WASAPI / Win32 UI）、プロファイリングに基づくボトルネック解析と最適化、4 言語ローカライズ、およびドキュメント作成の支援に使用しています。
+- **品質担保**: すべての変更について自動ユニットテスト（x64 / x86 CI）、実機ハードウェア E2E テスト、および実測プロファイリングで検証した内容のみを記載しています。実機未検証の機能については上記の検証マトリクスで明示しています。
 
 ---
 
-## License
+## ライセンス
 
-Released under the [MIT License](LICENSE) (`Copyright (c) 2026 warabiy`).
+[MIT License](LICENSE)（`Copyright (c) 2026 warabiy`）の下で公開されています。

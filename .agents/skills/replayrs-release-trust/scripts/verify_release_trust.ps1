@@ -71,13 +71,13 @@ if (Get-Command gh -ErrorAction SilentlyContinue) {
 
 # 4. Check README.md language & key trust files
 $readmePath = Join-Path $repoRoot 'README.md'
-$readme = Get-Content $readmePath -Raw
-if ($readme -match 'Ultra-Lightweight Zero-Copy GPU' -and $readme -match 'gh attestation verify') {
-    Check-Ok "Root README.md is English and includes SLSA verification command"
+$readme = Get-Content $readmePath -Raw -Encoding UTF8
+if ($readme -match '\u30bc\u30ed\u30b3\u30d4\u30fc GPU' -and $readme -match 'gh attestation verify') {
+    Check-Ok "Root README.md is Japanese and includes SLSA verification command"
 } else {
-    Check-Fail "Root README.md missing English lead or SLSA verification command"
+    Check-Fail "Root README.md missing Japanese lead or SLSA verification command"
 }
-foreach ($f in @('README.ja.md', 'README.zh-CN.md', 'README.ko.md', 'SECURITY.md', 'CODE_OF_CONDUCT.md', '.github\workflows\traffic-archive.yml')) {
+foreach ($f in @('README.en.md', 'README.zh-CN.md', 'README.ko.md', 'SECURITY.md', 'CODE_OF_CONDUCT.md', '.github\workflows\traffic-archive.yml')) {
     if (Test-Path (Join-Path $repoRoot $f)) {
         Check-Ok "Required trust/i18n file exists: $f"
     } else {
@@ -85,13 +85,13 @@ foreach ($f in @('README.ja.md', 'README.zh-CN.md', 'README.ko.md', 'SECURITY.md
     }
 }
 
-# 5. Check stale README.en.md links
-$staleHits = Select-String -Path (Join-Path $repoRoot 'README*.md'), (Join-Path $repoRoot '.github\workflows\*.yml') -Pattern 'README\.en\.md' -ErrorAction SilentlyContinue
+# 5. Check stale README.ja.md links
+$staleHits = Select-String -Path (Join-Path $repoRoot 'README*.md'), (Join-Path $repoRoot '.github\workflows\*.yml') -Pattern 'README\.ja\.md' -ErrorAction SilentlyContinue
 if ($staleHits) {
     $hitList = ($staleHits | ForEach-Object { "$($_.Filename):$($_.LineNumber)" }) -join ', '
-    Check-Fail "Stale README.en.md references found: $hitList"
+    Check-Fail "Stale README.ja.md references found: $hitList"
 } else {
-    Check-Ok "Zero stale README.en.md references"
+    Check-Ok "Zero stale README.ja.md references"
 }
 
 # 6. Optional quick check for msix-store feature on x64
